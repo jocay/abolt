@@ -1,0 +1,42 @@
+#!/system/bin/sh
+[ "$(/system/bin/id -u)" = 0 ] || { echo "abolt requires local root" >&2; exit 1; }
+umask 077
+PATH=/system/bin:/system/xbin
+export PATH
+BIN=${0%/*}
+RUNDIR="$BIN/../runtime"
+BB=/data/adb/ksu/bin/busybox
+
+case "${1:-}" in
+  panel-off)
+    [ "$#" -eq 2 ] || { echo "Usage: abolt panel-off SECONDS (5-120)" >&2; exit 2; }
+    # Limit length before doing numeric comparisons in the shell.
+    case "$2" in
+      ''|*[!0-9]*|0*|????*) echo "SECONDS must be an integer from 5 to 120" >&2; exit 2 ;;
+    esac
+    [ "$2" -ge 5 ] && [ "$2" -le 120 ] || exit 2
+    [ ! -e "$BIN/../disable" ] && [ ! -e "$BIN/../remove" ] || exit 1
+    mkdir -p "$RUNDIR" || exit 1
+    # The worker survives the calling shell and does both the power-off and timed rollback.
+    [ -x "$BB" ] || { echo "KernelSU Next BusyBox not found" >&2; exit 1; }
+    for applet in nohup flock timeout; do
+      "$BB" --list | grep -qx "$applet" ||
+        { echo "Required BusyBox applet is unavailable: $applet" >&2; exit 1; }
+    done
+    "$BB" nohup /system/bin/sh "$BIN/panel-lease.sh" "$2" \
+      </dev/null >>"$RUNDIR/panel.log" 2>&1 &
+    printf 'Panel test requested. Follow the result in %s/panel.log\n' "$RUNDIR"
+    ;;
+  panel-restore)
+    [ "$#" -eq 1 ] || exit 2
+    /system/bin/cmd display power-reset 0
+    ;;
+  status|launch|frame|controls|tap|back|wake-for)
+    export CLASSPATH="$BIN/core-bridge.jar"
+    exec /system/bin/app_process /system/bin dev.abolt.bridge.Main "$@"
+    ;;
+  *)
+    echo "Usage: abolt {status|launch PACKAGE/ACTIVITY|frame|controls|tap X Y|back|panel-off SECONDS|panel-restore}" >&2
+    exit 2
+    ;;
+esac
