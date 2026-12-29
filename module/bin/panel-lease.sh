@@ -14,14 +14,21 @@ case "$seconds" in ''|*[!0-9]*|0*|????*) exit 2 ;; esac
 [ "$seconds" -ge 5 ] && [ "$seconds" -le 120 ] || exit 2
 
 log() { printf '%s %s\n' "$(date '+%F %T')" "$*"; }
+# Android mksh sets FD_CLOEXEC on exec-opened FDs >= 3; 9>&9 passes fd 9 to flock.
 exec 9>"$RUNDIR/panel.lock" || exit 1
-"$BB" flock -n 9 || { log "Another panel test is active or the lock failed"; exit 1; }
+"$BB" flock -n 9 9>&9 || { log "Another panel test is active or the lock failed"; exit 1; }
 [ ! -e "$MODDIR/disable" ] && [ ! -e "$MODDIR/remove" ] || exit 1
+
+# /system/bin/cmd forwards fds 0/1/2 over Binder to system_server, which SELinux
+# denies writing to panel.log (system_file). Always bind cmd stdio to /dev/null.
+display_cmd() {
+  "$BB" timeout 4 /system/bin/cmd display "$@" </dev/null >/dev/null 2>/dev/null
+}
 
 restore() {
   trap '' TERM INT
   for attempt in 1 2 3; do
-    if "$BB" timeout 4 /system/bin/cmd display power-reset 0; then
+    if display_cmd power-reset 0; then
       log "Panel power reset requested (attempt $attempt)"
       return 0
     fi
@@ -32,8 +39,12 @@ restore() {
 }
 
 # Require that the exact recovery command works before requesting panel power off.
-"$BB" timeout 4 /system/bin/cmd display power-reset 0 ||
-  { log "Preflight reset failed; panel-off skipped"; exit 1; }
+display_cmd power-reset 0
+rc=$?
+if [ "$rc" -ne 0 ]; then
+  log "Preflight reset failed (rc=$rc); panel-off skipped"
+  exit 1
+fi
 "$BB" timeout 8 /system/bin/sh "$BIN/abolt" wake-for "$((seconds + 28))" ||
   { log "Bridge wake lease failed; panel-off skipped"; exit 1; }
 [ ! -e "$MODDIR/disable" ] && [ ! -e "$MODDIR/remove" ] || exit 1
@@ -41,8 +52,10 @@ restore() {
 # Install the exit handler before the only panel-off in the module.
 trap 'restore' EXIT
 trap 'exit 1' TERM INT
-if ! "$BB" timeout 4 /system/bin/cmd display power-off 0; then
-  log "Panel power-off command failed; restoring"
+display_cmd power-off 0
+rc=$?
+if [ "$rc" -ne 0 ]; then
+  log "Panel power-off command failed (rc=$rc); restoring"
   exit 1
 fi
 log "Panel power-off requested; reset is scheduled after $seconds seconds"

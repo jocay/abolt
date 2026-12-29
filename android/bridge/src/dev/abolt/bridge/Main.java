@@ -41,6 +41,7 @@ import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -370,13 +371,48 @@ public final class Main {
                     throw new IllegalStateException("Package already has a running task on display " + taskDisplay);
                 }
             }
+            // Never inherit log file FDs into /system/bin/cmd: Binder transfers fds 0/1/2
+            // to system_server, which SELinux denies writing to module system_file logs.
+            File devNull = new File("/dev/null");
             Process child = new ProcessBuilder("/system/bin/cmd", "activity", "start-activity",
                     "--user", "0", "--display", Integer.toString(target), "-a", Intent.ACTION_MAIN,
                     "-n", component.flattenToString())
-                    .redirectOutput(new File("/dev/null")).redirectError(ProcessBuilder.Redirect.INHERIT).start();
+                    .redirectInput(devNull)
+                    .redirectOutput(devNull)
+                    .start();
+            ByteArrayOutputStream errBuf = new ByteArrayOutputStream();
+            Thread drain = new Thread(() -> {
+                byte[] chunk = new byte[512];
+                try (InputStream err = child.getErrorStream()) {
+                    int n;
+                    while ((n = err.read(chunk)) != -1) {
+                        synchronized (errBuf) {
+                            if (errBuf.size() < 4096) {
+                                errBuf.write(chunk, 0, Math.min(n, 4096 - errBuf.size()));
+                            }
+                        }
+                    }
+                } catch (IOException ignored) {
+                }
+            }, "abolt-cmd-err");
+            drain.setDaemon(true);
+            drain.start();
             try {
                 if (!child.waitFor(8, TimeUnit.SECONDS)) throw new IOException("Activity launch timed out");
-                if (child.exitValue() != 0) throw new IOException("Activity manager returned " + child.exitValue());
+                try {
+                    drain.join(500);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                String stderr;
+                synchronized (errBuf) {
+                    stderr = new String(errBuf.toByteArray(), StandardCharsets.UTF_8).trim();
+                }
+                if (!stderr.isEmpty()) System.err.println(stderr);
+                if (child.exitValue() != 0) {
+                    throw new IOException("Activity manager returned " + child.exitValue()
+                            + (stderr.isEmpty() ? "" : ": " + stderr));
+                }
             } finally {
                 if (child.isAlive()) child.destroyForcibly();
             }
@@ -385,18 +421,28 @@ public final class Main {
                 requireUnlockedOwner();
                 List<?> after = runningTasks();
                 boolean foundOnTarget = false;
+                ComponentName observedTop = null;
                 for (Object task : after) {
                     if (!hasPackage(task, component.getPackageName())) continue;
                     if (taskDisplay(task) != target) {
                         throw new IllegalStateException("Package observed on the wrong display. No fallback attempted");
                     }
                     ActivityManager.RunningTaskInfo info = (ActivityManager.RunningTaskInfo) task;
-                    if (info.topActivity != null && info.topActivity.getPackageName().equals(component.getPackageName())
-                            && (boolean) task.getClass().getField("isVisible").get(task)) {
+                    if ((boolean) task.getClass().getField("isVisible").get(task)) {
                         foundOnTarget = true;
+                        // Prefer a task whose topActivity belongs to the launched package, but
+                        // accept cross-package top activities (such as runtime permission prompts)
+                        // stacked on the launched package's visible task on the target display.
+                        if (observedTop == null || (info.topActivity != null
+                                && info.topActivity.getPackageName().equals(component.getPackageName()))) {
+                            observedTop = info.topActivity;
+                        }
                     }
                 }
-                if (foundOnTarget) return new JSONObject().put("display_id", target).put("component", name);
+                if (foundOnTarget) {
+                    return new JSONObject().put("display_id", target).put("component", name)
+                            .put("top_activity", observedTop == null ? JSONObject.NULL : observedTop.flattenToShortString());
+                }
                 SystemClock.sleep(100);
             } while (SystemClock.elapsedRealtime() < deadline);
             throw new IllegalStateException("Package was not observed in a visible task on the target display");

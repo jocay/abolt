@@ -21,7 +21,7 @@ $ctl = '/data/adb/modules/abolt/bin/abolt'
 adb shell "su -c '$ctl status'"
 adb shell "su -c '$ctl launch com.android.settings/.Settings'"
 adb shell "su -c '$ctl controls'"
-cmd.exe /d /c "adb exec-out su -c '$ctl frame' > p0a-lit.png"
+cmd.exe /d /c "adb exec-out su 0 $ctl frame > p0a-lit.png"
 ~~~
 
 Windows PowerShell 5.1 的普通重定向会破坏二进制输出，示例用 `cmd.exe` 原样保存 PNG。如果本机 ADB 连接多台设备，请显式指定目标。把下面的 `X Y` 换成从副屏 PNG 或控件树确认的坐标。
@@ -47,7 +47,7 @@ adb shell "su -c '/system/bin/cmd display power-reset 0'"
 ~~~powershell
 adb shell "su -c '$ctl panel-off 15'"
 adb shell "su -c '$ctl status'"
-cmd.exe /d /c "adb exec-out su -c '$ctl frame' > p0a-dark.png"
+cmd.exe /d /c "adb exec-out su 0 $ctl frame > p0a-dark.png"
 adb shell "su -c '$ctl controls'"
 adb shell "su -c 'cat /data/adb/modules/abolt/runtime/panel.log'"
 ~~~
@@ -61,18 +61,25 @@ adb shell "su -c 'cat /data/adb/modules/abolt/runtime/panel.log'"
 
 ## 真机验收表
 
-当前为待验收基线。目标系统为 LineageOS 23.2（Android 16）+ KernelSU Next 3.4.0。
+目标系统为 LineageOS 23.2（Android 16 / SDK 36）+ KernelSU Next 3.4.0，SELinux 保持 `Enforcing`。
+
+- **小米 11 实测环境**：`M2011K2C`，`LineageOS 23.2-20261111-NIGHTLY-venus`（`BP4A.251205.006`，SDK 36），内核 `5.4.302-qgki`，KernelSU Next `3.4.0`，SELinux `Enforcing`。
 
 | 场景 | 预期或记录内容 | LG G8 / 4.14 | 小米 11 / 5.4 |
 | --- | --- | --- | --- |
-| 启动并首次解锁 | 模块自启，桥接持有一个非零显示 ID | 待验证 | 待验证 |
-| 正常亮屏 | 普通 App 定向运行，PNG 与控件树正常，点击返回只作用于副屏 | 待验证 | 待验证 |
-| 客户端断开与重连 | 副屏 ID、任务与画面保持 | 待验证 | 待验证 |
-| 面板手动断电，系统保持可交互 | 主屏肉眼黑屏，副屏状态、取帧、控件与输入仍可用 | 待验证 | 待验证 |
-| 物理触摸和双击唤醒 | 记录有无误触、焦点切换、面板重新亮起 | 待验证 | 待验证 |
-| 自动和手动恢复 | 面板回到系统当前电源状态，记录恢复耗时 | 待验证 | 待验证 |
-| 常规锁屏 | 状态可区分，控件、画面和动作在锁定期间被拒绝 | 待验证 | 待验证 |
-| 重启后未首次解锁（BFU） | 记录桥接是否可查询，记录 USB 是否可用；观察与操作不可用 | 待验证 | 待验证 |
-| 普通 App 的页面跳转 | 记录是否离开副屏、转向物理屏或被系统拒绝 | 待验证 | 待验证 |
+| 启动并首次解锁 | 模块自启，桥接持有一个非零显示 ID | 待验证 | 通过：`service.sh` 开机自启 `abolt-bridge`（`u:r:ksu:s0`），创建虚拟屏 `display_id=2`（重启桥接后为 `3`），`display_valid=true` |
+| 正常亮屏 | 普通 App 定向运行，PNG 与控件树正常，点击返回只作用于副屏 | 待验证 | 通过：计算器定向运行于副屏，720×1280 PNG 与无障碍控件树准确，`tap`（`7+8=15`）与菜单 `back` 仅作用于副屏，主屏未跳转；同包已在主屏运行时按预期拒绝 |
+| 客户端断开与重连 | 副屏 ID、任务与画面保持 | 待验证 | 通过：多次独立 CLI 调用后 `display_id`、前台任务与界面状态均保持 |
+| 面板手动断电，系统保持可交互 | 主屏肉眼黑屏，副屏状态、取帧、控件与输入仍可用 | 待验证 | 通过：`panel-off 15` 后主屏肉眼全黑（SF `powerMode=Off`，`primary_logical_display_state=1`），副屏保持 `powerMode=On`、`virtual_display_state=2`、`interactive=true`、`wake_lease_held=true`；黑屏期间完成 `+7=`（`20→27`）、菜单 `back`、控件读取与取帧（`frame_sequence` 持续增长） |
+| 物理触摸和双击唤醒 | 记录有无误触、焦点切换、面板重新亮起 | 待验证 | 通过：黑屏期间持续物理滑动与双击均无误触、无焦点切换、未亮屏；`InputReader` 将 `fts` 置为 `DISABLED`，驱动捕获的 `double tap` 未解除面板断电（仍不视为满足跨机型部署要求，P0b 仍需独立防护） |
+| 自动和手动恢复 | 面板回到系统当前电源状态，记录恢复耗时 | 待验证 | 通过：15 秒自动触发 `power-reset 0`（attempt 1 成功）并迅速亮屏；SF 断电约 177 ms、恢复约 153 ms；手动 `$ctl panel-restore` 返回 0 |
+| 常规锁屏 | 状态可区分，控件、画面和动作在锁定期间被拒绝 | 待验证 | 通过：`interactive=false`、`credential_storage_unlocked=true`、`keyguard_locked=true`、`device_locked=true`；`launch`/`controls`/`frame` 均被拒绝 |
+| 重启后未首次解锁（BFU） | 记录桥接是否可查询，记录 USB 是否可用；观察与操作不可用 | 待验证 | 通过：重启未解锁下 `abolt-bridge` 自启成功（`display_id=2`），持久 TCP ADB 在线可查 `status`（`credential_storage_unlocked=false`、`keyguard_locked=true`、`device_locked=true`）；`launch`/`controls`/`frame`/`tap`/`back`/`wake-for` 全部被拒绝（USB BFU 未单测） |
+| 普通 App 的页面跳转 | 记录是否离开副屏、转向物理屏或被系统拒绝 | 待验证 | 通过：计算器→`Licenses`、文件管理器 `LauncherActivity`→`FilesActivity`、浏览器菜单、时钟首次启动→系统权限弹窗 `GrantPermissionsActivity` 均留在副屏、主屏零跳转 |
+
+> 小米 11 验收过程中发现并修复的三个真机问题：
+> 1. SELinux `Enforcing` 下 `/system/bin/cmd` 通过 Binder 向 `system_server` 传递日志 FD（`u:object_r:system_file:s0`）会被拒绝并返回退出码 `2`，已改为隔离 `cmd` 的 stdio（[Main.java](../android/bridge/src/dev/abolt/bridge/Main.java)、[panel-lease.sh](../module/bin/panel-lease.sh)、[abolt](../module/bin/abolt)、[action.sh](../module/action.sh)）。
+> 2. Android `mksh` 对 `exec 9>...` 默认加 `FD_CLOEXEC` 导致 `busybox flock -n 9` 报 `Bad file descriptor`，已在 [panel-lease.sh](../module/bin/panel-lease.sh) 改为 `flock -n 9 9>&9`。
+> 3. App 首次启动立即顶出跨包权限弹窗（如 `GrantPermissionsActivity`）时，原 `launch` 只校验 `topActivity` 包名会误报超时，已在 [Main.java](../android/bridge/src/dev/abolt/bridge/Main.java) 改为按目标包可见任务栈（`baseActivity`/`topActivity`）判定，并在响应中返回实际 `top_activity`。
 
 调试优先查看 `/data/adb/modules/abolt/runtime/bridge.log` 和 `panel.log`。如果 ROM 拒绝 Binder 调用或出现 SELinux 拒绝，先记录异常和必要的权限诊断，不修改全局权限。仅在上述结果明确后再进入 P0b 双虚拟屏与视频/静帧切换。
