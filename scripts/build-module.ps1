@@ -38,7 +38,7 @@ if ($JavaHome) {
 }
 
 # A fresh output directory avoids touching previous packages or intermediate files.
-$output = Join-Path $root ('dist\p0a-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' +
+$output = Join-Path $root ('dist\p0b-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' +
     ([Guid]::NewGuid().ToString('N').Substring(0, 8)))
 $classes = Join-Path $output 'classes'
 $stage = Join-Path $output 'module'
@@ -70,7 +70,7 @@ if ($LASTEXITCODE -ne 0) { throw "D8 failed with exit code $LASTEXITCODE" }
 
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-$zip = Join-Path $output 'abolt-p0a.zip'
+$zip = Join-Path $output 'abolt-p0b.zip'
 $archive = [System.IO.Compression.ZipFile]::Open($zip, [System.IO.Compression.ZipArchiveMode]::Create)
 try {
     foreach ($file in ($files + 'bin\core-bridge.jar')) {

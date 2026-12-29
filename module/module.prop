@@ -1,6 +1,6 @@
 id=abolt
 name=abolt
-version=0.1.0-p0a
-versionCode=1
+version=0.1.0-p0b
+versionCode=2
 author=abolt contributors
-description=Android 16 local virtual display and timed panel validation prototype
+description=Android 16 dual virtual display, touch guard, and video/still capture prototype

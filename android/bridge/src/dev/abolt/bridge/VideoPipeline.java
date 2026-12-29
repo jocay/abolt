@@ -1,0 +1,302 @@
+package dev.abolt.bridge;
+
+import android.media.MediaCodec;
+import android.media.MediaCodecInfo;
+import android.media.MediaFormat;
+import android.os.Bundle;
+import android.os.SystemClock;
+import android.view.Surface;
+
+import org.json.JSONObject;
+
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+
+/**
+ * Per-workspace H.264 hardware encoder bound to a VirtualDisplay input Surface.
+ * Instantiated only while a workspace is in video mode so still mode keeps zero encoder overhead.
+ */
+final class VideoPipeline implements AutoCloseable {
+    private static final String MIME = MediaFormat.MIMETYPE_VIDEO_AVC;
+    private static final int DEFAULT_BITRATE = 2_000_000;
+    private static final int DEFAULT_FPS = 30;
+    private static final int I_FRAME_INTERVAL_SEC = 1;
+    // Repeat the last surface buffer after 100 ms so static pages still emit keyframes smoothly.
+    private static final long REPEAT_FRAME_AFTER_US = 100_000L;
+
+    private final String workspaceId;
+    private final MediaCodec codec;
+    private final Surface inputSurface;
+    private final String codecName;
+    private final long startedElapsed;
+    private final Thread drainThread;
+
+    private final Object stateLock = new Object();
+    private volatile boolean closed;
+    private byte[] codecConfig;
+    private byte[] latestKeyFrame;
+    private long framesEncoded;
+    private long keyframesEncoded;
+    private long bytesEncoded;
+    private long firstFrameElapsed = -1;
+    private long lastFrameElapsed = -1;
+    private String lastError;
+
+    private SampleCollector activeCollector;
+
+    VideoPipeline(String workspaceId, int width, int height) throws IOException {
+        this.workspaceId = workspaceId;
+        this.startedElapsed = SystemClock.elapsedRealtime();
+
+        MediaFormat format = MediaFormat.createVideoFormat(MIME, width, height);
+        format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
+        format.setInteger(MediaFormat.KEY_BIT_RATE, DEFAULT_BITRATE);
+        format.setInteger(MediaFormat.KEY_FRAME_RATE, DEFAULT_FPS);
+        format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, I_FRAME_INTERVAL_SEC);
+        format.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, REPEAT_FRAME_AFTER_US);
+        format.setInteger(MediaFormat.KEY_LATENCY, 1);
+
+        MediaCodec created = MediaCodec.createEncoderByType(MIME);
+        Surface surface = null;
+        try {
+            created.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+            surface = created.createInputSurface();
+            created.start();
+        } catch (Exception e) {
+            if (surface != null) {
+                try { surface.release(); } catch (Exception ignored) { }
+            }
+            try { created.release(); } catch (Exception ignored) { }
+            if (e instanceof IOException) throw (IOException) e;
+            throw new IOException("Could not start H.264 encoder: " + e.getMessage(), e);
+        }
+
+        this.codec = created;
+        this.inputSurface = surface;
+        this.codecName = created.getName();
+        this.drainThread = new Thread(this::drainLoop, "abolt-video-" + workspaceId);
+        this.drainThread.setDaemon(true);
+        this.drainThread.start();
+    }
+
+    Surface inputSurface() {
+        return inputSurface;
+    }
+
+    String codecName() {
+        return codecName;
+    }
+
+    void requestSyncFrame() {
+        if (closed) return;
+        try {
+            Bundle params = new Bundle();
+            params.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0);
+            codec.setParameters(params);
+        } catch (Exception ignored) {
+        }
+    }
+
+    boolean awaitFirstFrame(long timeoutMs) {
+        long deadline = SystemClock.elapsedRealtime() + timeoutMs;
+        synchronized (stateLock) {
+            while (!closed && framesEncoded == 0) {
+                long remain = deadline - SystemClock.elapsedRealtime();
+                if (remain <= 0) break;
+                try {
+                    stateLock.wait(remain);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+            return framesEncoded > 0;
+        }
+    }
+
+    long frameCount() {
+        synchronized (stateLock) {
+            return framesEncoded;
+        }
+    }
+
+    byte[] sample(int durationMs, int maxBytes) throws IOException {
+        if (closed) throw new IllegalStateException("Video pipeline is closed");
+        SampleCollector collector = new SampleCollector(maxBytes);
+        synchronized (stateLock) {
+            if (activeCollector != null) {
+                throw new IllegalStateException("Another video sample is already in progress on " + workspaceId);
+            }
+            activeCollector = collector;
+        }
+        try {
+            requestSyncFrame();
+            long deadline = SystemClock.elapsedRealtime() + durationMs;
+            synchronized (stateLock) {
+                while (!closed && !collector.full) {
+                    long remain = deadline - SystemClock.elapsedRealtime();
+                    if (remain <= 0) break;
+                    try {
+                        stateLock.wait(Math.min(remain, 100));
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
+                }
+                if (collector.bytes.size() == 0) {
+                    if (latestKeyFrame != null && latestKeyFrame.length > 0) {
+                        ByteArrayOutputStream fallback = new ByteArrayOutputStream();
+                        if (codecConfig != null && codecConfig.length > 0) {
+                            fallback.write(codecConfig, 0, codecConfig.length);
+                        }
+                        fallback.write(latestKeyFrame, 0, latestKeyFrame.length);
+                        return fallback.toByteArray();
+                    }
+                    String err = lastError != null ? lastError : "No H.264 frames received during sample window";
+                    throw new IOException(err);
+                }
+                return collector.bytes.toByteArray();
+            }
+        } finally {
+            synchronized (stateLock) {
+                if (activeCollector == collector) activeCollector = null;
+            }
+        }
+    }
+
+    JSONObject stats() throws Exception {
+        synchronized (stateLock) {
+            JSONObject obj = new JSONObject()
+                    .put("codec_name", codecName)
+                    .put("bitrate", DEFAULT_BITRATE)
+                    .put("fps", DEFAULT_FPS)
+                    .put("frames_encoded", framesEncoded)
+                    .put("keyframes_encoded", keyframesEncoded)
+                    .put("bytes_encoded", bytesEncoded)
+                    .put("has_codec_config", codecConfig != null && codecConfig.length > 0)
+                    .put("first_frame_ms", firstFrameElapsed < 0 ? JSONObject.NULL : firstFrameElapsed - startedElapsed)
+                    .put("last_frame_age_ms", lastFrameElapsed < 0 ? JSONObject.NULL
+                            : SystemClock.elapsedRealtime() - lastFrameElapsed);
+            if (lastError != null) obj.put("last_error", lastError);
+            return obj;
+        }
+    }
+
+    private void drainLoop() {
+        MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+        while (!closed) {
+            try {
+                int index = codec.dequeueOutputBuffer(info, 50_000);
+                if (index == MediaCodec.INFO_TRY_AGAIN_LATER) continue;
+                if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) continue;
+                if (index < 0) continue;
+                try {
+                    ByteBuffer out = codec.getOutputBuffer(index);
+                    if (out != null && info.size > 0) {
+                        byte[] data = new byte[info.size];
+                        out.position(info.offset);
+                        out.limit(info.offset + info.size);
+                        out.get(data);
+                        onPacket(data, info.flags);
+                    }
+                } finally {
+                    codec.releaseOutputBuffer(index, false);
+                }
+            } catch (Exception e) {
+                if (closed) break;
+                synchronized (stateLock) {
+                    lastError = e.getClass().getSimpleName() + ": " + e.getMessage();
+                    stateLock.notifyAll();
+                }
+                System.err.printf("abolt video[%s] drain error: %s%n", workspaceId, e.getMessage());
+                break;
+            }
+        }
+    }
+
+    private void onPacket(byte[] data, int flags) {
+        boolean isConfig = (flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0;
+        boolean isKey = (flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0;
+        long now = SystemClock.elapsedRealtime();
+        synchronized (stateLock) {
+            if (isConfig) {
+                codecConfig = data;
+                return;
+            }
+            framesEncoded++;
+            bytesEncoded += data.length;
+            if (isKey) {
+                keyframesEncoded++;
+                latestKeyFrame = data;
+            }
+            if (firstFrameElapsed < 0) firstFrameElapsed = now;
+            lastFrameElapsed = now;
+            if (activeCollector != null) {
+                activeCollector.accept(data, isKey, codecConfig);
+            }
+            stateLock.notifyAll();
+        }
+    }
+
+    @Override
+    public void close() {
+        if (closed) return;
+        closed = true;
+        synchronized (stateLock) {
+            stateLock.notifyAll();
+        }
+        try {
+            codec.signalEndOfInputStream();
+        } catch (Exception ignored) {
+        }
+        try {
+            drainThread.join(1000);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        try {
+            codec.stop();
+        } catch (Exception ignored) {
+        }
+        try {
+            codec.release();
+        } catch (Exception ignored) {
+        }
+        try {
+            inputSurface.release();
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static final class SampleCollector {
+        private final int maxBytes;
+        final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        boolean started;
+        boolean full;
+
+        SampleCollector(int maxBytes) {
+            this.maxBytes = maxBytes;
+        }
+
+        void accept(byte[] frame, boolean isKey, byte[] config) {
+            if (full) return;
+            if (!started) {
+                if (!isKey) return;
+                if (config != null && config.length > 0) {
+                    if (config.length + frame.length > maxBytes) {
+                        full = true;
+                        return;
+                    }
+                    bytes.write(config, 0, config.length);
+                }
+                started = true;
+            }
+            if (bytes.size() + frame.length > maxBytes) {
+                full = true;
+                return;
+            }
+            bytes.write(frame, 0, frame.length);
+        }
+    }
+}

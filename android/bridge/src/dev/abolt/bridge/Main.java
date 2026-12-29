@@ -1,24 +1,17 @@
 package dev.abolt.bridge;
 
+import android.accessibilityservice.AccessibilityServiceInfo;
 import android.app.ActivityManager;
 import android.app.KeyguardManager;
 import android.app.UiAutomation;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
-import android.graphics.Bitmap;
-import android.graphics.PixelFormat;
-import android.graphics.Point;
-import android.graphics.Rect;
 import android.hardware.display.DisplayManager;
-import android.hardware.display.VirtualDisplay;
-import android.media.Image;
-import android.media.ImageReader;
 import android.net.LocalServerSocket;
 import android.net.LocalSocket;
 import android.net.LocalSocketAddress;
 import android.os.Build;
-import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Looper;
 import android.os.PowerManager;
@@ -26,14 +19,7 @@ import android.os.SystemClock;
 import android.os.UserManager;
 import android.system.Os;
 import android.view.Display;
-import android.view.InputDevice;
-import android.view.InputEvent;
-import android.view.KeyEvent;
-import android.view.MotionEvent;
-import android.view.accessibility.AccessibilityNodeInfo;
-import android.view.accessibility.AccessibilityWindowInfo;
 
-import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
@@ -43,37 +29,39 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.lang.reflect.Method;
-import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 public final class Main {
-    private static final String SOCKET = "abolt.p0a";
-    private static final int WIDTH = 720, HEIGHT = 1280, DPI = 280;
+    private static final String SOCKET = "abolt.bridge";
+    private static final String DEFAULT_WORKSPACE = "human";
+    private static final String[] WORKSPACE_IDS = { "human", "ai" };
     private static final int MAX_RESPONSE = 8 * 1024 * 1024;
-    private static final String WORKSPACE = "human";
     private static final String COMPONENT = "[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+/[A-Za-z_.$][A-Za-z0-9_.$]*";
 
     public static void main(String[] args) {
         try {
             if (Os.getuid() != 0) {
-                throw new SecurityException("abolt P0a requires local root");
+                throw new SecurityException("abolt bridge requires local root");
             }
             if (args.length == 1 && "serve".equals(args[0])) {
                 if (Build.VERSION.SDK_INT != 36) {
                     throw new IllegalStateException("Only Android SDK 36 is supported by this prototype");
                 }
-                // Bind before creating the display to prevent duplicate bridge instances.
+                // Bind before creating virtual displays to prevent duplicate bridge instances.
                 try (LocalServerSocket server = new LocalServerSocket(SOCKET)) {
                     if (Looper.getMainLooper() == null) Looper.prepareMainLooper();
                     Class<?> activityThread = Class.forName("android.app.ActivityThread");
                     Object thread = activityThread.getMethod("systemMain").invoke(null);
                     Context context = (Context) activityThread.getMethod("getSystemContext").invoke(thread);
-                    try (Workspace workspace = new Workspace(context)) {
+                    try (Bridge bridge = new Bridge(context)) {
+                        Runtime.getRuntime().addShutdownHook(new Thread(bridge::close, "abolt-shutdown"));
                         Thread rpc = new Thread(() -> {
                             try {
-                                serve(server, workspace);
+                                serve(server, bridge);
                             } catch (Exception e) {
                                 e.printStackTrace(System.err);
                                 System.exit(1);
@@ -84,7 +72,8 @@ public final class Main {
                             e.printStackTrace(System.err);
                             System.exit(1);
                         });
-                        System.err.printf("abolt bridge ready, workspace=%s display=%d%n", WORKSPACE, workspace.id());
+                        System.err.printf("abolt bridge ready, human=%d ai=%d%n",
+                                bridge.workspace("human").displayId(), bridge.workspace("ai").displayId());
                         rpc.start();
                         Looper.loop();
                     }
@@ -95,6 +84,9 @@ public final class Main {
                 throw new IllegalArgumentException("Missing command");
             }
             client(args);
+        } catch (RemoteException e) {
+            System.err.println(e.getMessage());
+            System.exit(1);
         } catch (Exception e) {
             System.err.println(message(e));
             System.exit(1);
@@ -116,14 +108,14 @@ public final class Main {
             if (size < 0 || size > MAX_RESPONSE) throw new IOException("Invalid response size");
             byte[] data = new byte[size];
             input.readFully(data);
-            if (!success) throw new IOException(new String(data, StandardCharsets.UTF_8));
+            if (!success) throw new RemoteException(new String(data, StandardCharsets.UTF_8));
             System.out.write(data);
             System.out.flush();
             if (System.out.checkError()) throw new IOException("Could not write response");
         }
     }
 
-    private static void serve(LocalServerSocket server, Workspace workspace) throws IOException {
+    private static void serve(LocalServerSocket server, Bridge bridge) throws IOException {
         while (true) {
             LocalSocket accepted = server.accept();
             try (LocalSocket socket = accepted) {
@@ -135,10 +127,10 @@ public final class Main {
                 boolean success;
                 try {
                     int count = input.readInt();
-                    if (count < 1 || count > 3) throw new IOException("Invalid argument count");
+                    if (count < 1 || count > 5) throw new IOException("Invalid argument count");
                     String[] args = new String[count];
                     for (int i = 0; i < count; i++) args[i] = input.readUTF();
-                    response = workspace.dispatch(args);
+                    response = bridge.dispatch(args);
                     if (response.length > MAX_RESPONSE) throw new IOException("Response is too large");
                     success = true;
                 } catch (Exception e) {
@@ -170,205 +162,328 @@ public final class Main {
         return (value.toString() + "\n").getBytes(StandardCharsets.UTF_8);
     }
 
-    private static final class Workspace implements AutoCloseable {
-        private final Context context;
+    static int taskDisplay(Object task) throws Exception {
+        return task.getClass().getField("displayId").getInt(task);
+    }
+
+    private static boolean hasPackage(Object task, String name) {
+        ActivityManager.RunningTaskInfo info = (ActivityManager.RunningTaskInfo) task;
+        return (info.topActivity != null && name.equals(info.topActivity.getPackageName()))
+                || (info.baseActivity != null && name.equals(info.baseActivity.getPackageName()));
+    }
+
+    private static final class RemoteException extends Exception {
+        RemoteException(String message) {
+            super(message);
+        }
+    }
+
+    private static final class Bridge implements AutoCloseable {
         private final DisplayManager displays;
         private final KeyguardManager keyguard;
         private final UserManager users;
         private final PowerManager power;
         private final PowerManager.WakeLock wake;
-        private final HandlerThread captureThread;
-        private final HandlerThread automationThread;
-        private final ImageReader reader;
-        private final VirtualDisplay display;
-        private final Object frameLock = new Object();
         private final Method currentUser;
         private final Object tasks;
         private final Method getTasks;
         private final Method canLaunch;
-        private Image latest;
-        private long frameSequence;
-        private long lastFrameElapsed;
+        private final HandlerThread automationThread;
+        private final TouchGuard touchGuard;
+        private final EmergencyKeyWatcher emergencyKeys;
+        private final Map<String, Workspace> workspaces = new LinkedHashMap<>();
+        private final Object closeLock = new Object();
         private boolean closed;
         private UiAutomation automation;
 
-        Workspace(Context context) throws Exception {
-            this.context = context;
-            displays = context.getSystemService(DisplayManager.class);
-            keyguard = context.getSystemService(KeyguardManager.class);
-            users = context.getSystemService(UserManager.class);
-            power = context.getSystemService(PowerManager.class);
+        Bridge(Context context) throws Exception {
+            this.displays = context.getSystemService(DisplayManager.class);
+            this.keyguard = context.getSystemService(KeyguardManager.class);
+            this.users = context.getSystemService(UserManager.class);
+            this.power = context.getSystemService(PowerManager.class);
             // A short screen wake lease keeps system policy awake while the primary panel is off.
-            wake = power.newWakeLock(PowerManager.SCREEN_BRIGHT_WAKE_LOCK, "abolt:p0a");
-            wake.setReferenceCounted(false);
-            currentUser = ActivityManager.class.getMethod("getCurrentUser");
-            tasks = Class.forName("android.app.ActivityTaskManager").getMethod("getService").invoke(null);
+            this.wake = power.newWakeLock(PowerManager.SCREEN_BRIGHT_WAKE_LOCK, "abolt:p0b");
+            this.wake.setReferenceCounted(false);
+            this.currentUser = ActivityManager.class.getMethod("getCurrentUser");
+            this.tasks = Class.forName("android.app.ActivityTaskManager").getMethod("getService").invoke(null);
             Class<?> taskManager = Class.forName("android.app.IActivityTaskManager");
-            getTasks = taskManager.getMethod("getTasks", int.class, boolean.class, boolean.class, int.class);
-            canLaunch = taskManager.getMethod("isActivityStartAllowedOnDisplay",
+            this.getTasks = taskManager.getMethod("getTasks", int.class, boolean.class, boolean.class, int.class);
+            this.canLaunch = taskManager.getMethod("isActivityStartAllowedOnDisplay",
                     int.class, Intent.class, String.class, int.class);
 
-            captureThread = new HandlerThread("abolt-capture");
-            automationThread = new HandlerThread("abolt-automation");
-            reader = ImageReader.newInstance(WIDTH, HEIGHT, PixelFormat.RGBA_8888, 3);
-            captureThread.start();
-            automationThread.start();
+            this.automationThread = new HandlerThread("abolt-automation");
+            this.automationThread.start();
+            this.touchGuard = new TouchGuard(context);
+            // Always clean up any physical touchscreen disabled by a previously killed bridge.
+            this.touchGuard.restoreAllPhysicalTouchscreens();
+            this.emergencyKeys = new EmergencyKeyWatcher(this::emergencyRestore);
+
             try {
-                reader.setOnImageAvailableListener(this::onFrame, new Handler(captureThread.getLooper()));
-                int flags = DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC
-                        | DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
-                        | displayFlag("TRUSTED") | displayFlag("SUPPORTS_TOUCH")
-                        | displayFlag("DESTROY_CONTENT_ON_REMOVAL");
-                display = displays.createVirtualDisplay("abolt-" + WORKSPACE, WIDTH, HEIGHT, DPI,
-                        reader.getSurface(), flags);
-                if (display == null || id() <= Display.DEFAULT_DISPLAY) {
-                    if (display != null) display.release();
-                    throw new IllegalStateException("Android did not create a secondary display");
+                for (String id : WORKSPACE_IDS) {
+                    workspaces.put(id, new Workspace(id, displays));
                 }
+                emergencyKeys.start();
             } catch (Exception e) {
-                closeFrames();
-                automationThread.quitSafely();
+                close();
                 throw e;
             }
         }
 
-        private static int displayFlag(String name) throws Exception {
-            return DisplayManager.class.getField("VIRTUAL_DISPLAY_FLAG_" + name).getInt(null);
+        Workspace workspace(String id) {
+            Workspace ws = workspaces.get(id);
+            if (ws == null) throw new IllegalArgumentException("Unknown workspace: " + id + " (use human or ai)");
+            return ws;
         }
 
-        private int id() {
-            return display.getDisplay().getDisplayId();
-        }
-
-        private int liveDisplay() {
-            Display target = display.getDisplay();
-            if (target.getDisplayId() <= Display.DEFAULT_DISPLAY || !target.isValid()) {
-                throw new IllegalStateException("Virtual display is unavailable");
-            }
-            return target.getDisplayId();
+        private boolean isWorkspaceName(String arg) {
+            return workspaces.containsKey(arg);
         }
 
         private int user() throws Exception {
             return (int) currentUser.invoke(null);
         }
 
+        private boolean isUnlockedOwner() throws Exception {
+            return user() == 0 && users.isUserUnlocked()
+                    && !keyguard.isKeyguardLocked() && !keyguard.isDeviceLocked();
+        }
+
         private void requireUnlockedOwner() throws Exception {
-            if (user() != 0 || !users.isUserUnlocked() || keyguard.isKeyguardLocked()
-                    || keyguard.isDeviceLocked()) {
+            if (!isUnlockedOwner()) {
                 throw new IllegalStateException("The primary user must be active and locally unlocked");
             }
         }
 
-        private void onFrame(ImageReader source) {
-            synchronized (frameLock) {
-                if (closed) return;
-                Image image = source.acquireLatestImage();
-                if (image == null) return;
-                if (latest != null) latest.close();
-                latest = image;
-                frameSequence++;
-                lastFrameElapsed = SystemClock.elapsedRealtime();
+        private List<?> runningTasks() throws Exception {
+            return (List<?>) getTasks.invoke(tasks, 128, false, false, Display.INVALID_DISPLAY);
+        }
+
+        private String describeDisplay(int displayId) {
+            if (displayId == Display.DEFAULT_DISPLAY) return "primary";
+            for (Workspace ws : workspaces.values()) {
+                if (ws.displayId() == displayId) return "workspace " + ws.id();
+            }
+            return "display " + displayId;
+        }
+
+        private void emergencyRestore() {
+            touchGuard.disableGuard();
+            if (wake.isHeld()) {
+                try { wake.release(); } catch (Exception ignored) { }
+            }
+            try {
+                File devNull = new File("/dev/null");
+                Process child = new ProcessBuilder("/system/bin/cmd", "display", "power-reset", "0")
+                        .redirectInput(devNull)
+                        .redirectOutput(devNull)
+                        .redirectError(devNull)
+                        .start();
+                try {
+                    child.waitFor(4, TimeUnit.SECONDS);
+                } finally {
+                    if (child.isAlive()) child.destroyForcibly();
+                }
+            } catch (Exception e) {
+                System.err.println("abolt emergency panel power-reset failed: " + e.getMessage());
             }
         }
 
         private byte[] dispatch(String[] args) throws Exception {
             switch (args[0]) {
                 case "status":
-                    arity(args, 1);
-                    return json(status());
-                case "launch":
-                    arity(args, 2);
+                    if (args.length == 1) return json(statusAll());
+                    if (args.length == 2) return json(statusOne(workspace(args[1])));
+                    throw new IllegalArgumentException("Usage: status [human|ai]");
+                case "launch": {
                     requireUnlockedOwner();
-                    return json(launch(args[1]));
-                case "frame":
-                    arity(args, 1);
+                    Workspace ws;
+                    String component;
+                    if (args.length == 2) {
+                        ws = workspace(DEFAULT_WORKSPACE);
+                        component = args[1];
+                    } else if (args.length == 3) {
+                        ws = workspace(args[1]);
+                        component = args[2];
+                    } else {
+                        throw new IllegalArgumentException("Usage: launch [human|ai] PACKAGE/ACTIVITY");
+                    }
+                    return json(launch(ws, component));
+                }
+                case "frame": {
                     requireUnlockedOwner();
-                    liveDisplay();
-                    requirePortraitGeometry();
-                    byte[] png = frame();
+                    Workspace ws = resolveOptionalWorkspace(args, 1, "Usage: frame [human|ai]");
+                    byte[] png = ws.frame();
                     requireUnlockedOwner();
                     return png;
-                case "controls":
-                    arity(args, 1);
+                }
+                case "controls": {
                     requireUnlockedOwner();
-                    JSONObject controls = controls(liveDisplay());
+                    Workspace ws = resolveOptionalWorkspace(args, 1, "Usage: controls [human|ai]");
+                    JSONObject controls = ws.controls(automation());
                     requireUnlockedOwner();
                     return json(controls);
-                case "tap":
-                    arity(args, 3);
+                }
+                case "tap": {
                     requireUnlockedOwner();
-                    tap(liveDisplay(), Integer.parseInt(args[1]), Integer.parseInt(args[2]));
-                    return json(new JSONObject().put("display_id", id()).put("injected", true));
-                case "back":
-                    arity(args, 1);
+                    Workspace ws;
+                    int x, y;
+                    if (args.length == 3) {
+                        ws = workspace(DEFAULT_WORKSPACE);
+                        x = Integer.parseInt(args[1]);
+                        y = Integer.parseInt(args[2]);
+                    } else if (args.length == 4) {
+                        ws = workspace(args[1]);
+                        x = Integer.parseInt(args[2]);
+                        y = Integer.parseInt(args[3]);
+                    } else {
+                        throw new IllegalArgumentException("Usage: tap [human|ai] X Y");
+                    }
+                    ws.tap(x, y);
+                    return json(new JSONObject()
+                            .put("workspace_id", ws.id())
+                            .put("display_id", ws.displayId())
+                            .put("injected", true));
+                }
+                case "back": {
                     requireUnlockedOwner();
-                    back(liveDisplay());
-                    return json(new JSONObject().put("display_id", id()).put("injected", true));
-                case "wake-for":
-                    arity(args, 2);
+                    Workspace ws = resolveOptionalWorkspace(args, 1, "Usage: back [human|ai]");
+                    ws.back();
+                    return json(new JSONObject()
+                            .put("workspace_id", ws.id())
+                            .put("display_id", ws.displayId())
+                            .put("injected", true));
+                }
+                case "mode": {
+                    requireUnlockedOwner();
+                    Workspace ws;
+                    String targetMode;
+                    if (args.length == 2) {
+                        ws = workspace(DEFAULT_WORKSPACE);
+                        targetMode = args[1];
+                    } else if (args.length == 3) {
+                        ws = workspace(args[1]);
+                        targetMode = args[2];
+                    } else {
+                        throw new IllegalArgumentException("Usage: mode [human|ai] still|video");
+                    }
+                    return json(ws.setCaptureMode(targetMode));
+                }
+                case "video-sample": {
+                    requireUnlockedOwner();
+                    Workspace ws = workspace(DEFAULT_WORKSPACE);
+                    int durationMs = 1500;
+                    if (args.length == 2) {
+                        if (isWorkspaceName(args[1])) {
+                            ws = workspace(args[1]);
+                        } else {
+                            durationMs = Integer.parseInt(args[1]);
+                        }
+                    } else if (args.length == 3) {
+                        ws = workspace(args[1]);
+                        durationMs = Integer.parseInt(args[2]);
+                    } else if (args.length != 1) {
+                        throw new IllegalArgumentException("Usage: video-sample [human|ai] [MS]");
+                    }
+                    if (durationMs < 200 || durationMs > 5000) {
+                        throw new IllegalArgumentException("Sample duration must be 200..5000 ms");
+                    }
+                    byte[] h264 = ws.videoSample(durationMs, MAX_RESPONSE - 64 * 1024);
+                    requireUnlockedOwner();
+                    return h264;
+                }
+                case "touch-guard": {
+                    if (args.length != 2) throw new IllegalArgumentException("Usage: touch-guard on|off|status");
+                    switch (args[1]) {
+                        case "on":
+                            requireUnlockedOwner();
+                            return json(touchGuard.enableGuard());
+                        case "off":
+                            // Always allow disabling touch-guard, even if locked or BFU, for safe recovery.
+                            return json(touchGuard.disableGuard());
+                        case "status":
+                            return json(touchGuard.status());
+                        default:
+                            throw new IllegalArgumentException("Usage: touch-guard on|off|status");
+                    }
+                }
+                case "wake-for": {
+                    if (args.length != 2) throw new IllegalArgumentException("Usage: wake-for SECONDS");
                     requireUnlockedOwner();
                     int seconds = Integer.parseInt(args[1]);
                     if (seconds < 5 || seconds > 150) throw new IllegalArgumentException("Invalid wake lease");
                     if (!power.isInteractive()) throw new IllegalStateException("Device is not interactive");
                     wake.acquire(seconds * 1000L);
                     return json(new JSONObject().put("wake_lease_seconds", seconds));
+                }
+                case "wake-release": {
+                    if (args.length != 1) throw new IllegalArgumentException("Usage: wake-release");
+                    if (wake.isHeld()) wake.release();
+                    return json(new JSONObject().put("wake_lease_held", wake.isHeld()));
+                }
                 default:
-                    throw new IllegalArgumentException("Unknown command");
+                    throw new IllegalArgumentException("Unknown command: " + args[0]);
             }
         }
 
-        private static void arity(String[] args, int expected) {
-            if (args.length != expected) throw new IllegalArgumentException("Invalid argument count");
+        private Workspace resolveOptionalWorkspace(String[] args, int baseArity, String usage) {
+            if (args.length == baseArity) return workspace(DEFAULT_WORKSPACE);
+            if (args.length == baseArity + 1) return workspace(args[baseArity]);
+            throw new IllegalArgumentException(usage);
         }
 
-        private JSONObject status() throws Exception {
+        private JSONObject baseSystemStatus() throws Exception {
             Display primary = displays.getDisplay(Display.DEFAULT_DISPLAY);
-            JSONObject result = new JSONObject()
-                    .put("workspace_id", WORKSPACE).put("display_id", id())
-                    .put("display_valid", display.getDisplay().isValid())
-                    .put("width", WIDTH).put("height", HEIGHT).put("dpi", DPI)
-                    .put("rotation", display.getDisplay().getRotation())
-                    .put("virtual_display_state", display.getDisplay().getState())
+            return new JSONObject()
+                    .put("bridge_version", "p0b")
                     .put("primary_logical_display_state", primary == null ? JSONObject.NULL : primary.getState())
                     .put("interactive", power.isInteractive())
-                    .put("user_id", user()).put("credential_storage_unlocked", users.isUserUnlocked())
+                    .put("user_id", user())
+                    .put("credential_storage_unlocked", users.isUserUnlocked())
                     .put("keyguard_locked", keyguard.isKeyguardLocked())
                     .put("device_locked", keyguard.isDeviceLocked())
-                    .put("wake_lease_held", wake.isHeld());
-            if (user() == 0 && users.isUserUnlocked() && !keyguard.isKeyguardLocked()
-                    && !keyguard.isDeviceLocked()) {
-                ComponentName top = null;
-                for (Object candidate : runningTasks()) {
-                    if (taskDisplay(candidate) != id()) continue;
-                    ActivityManager.RunningTaskInfo task = (ActivityManager.RunningTaskInfo) candidate;
-                    if (task.topActivity != null && (boolean) task.getClass().getField("isVisible").get(task)) {
-                        top = task.topActivity;
-                        break;
-                    }
-                }
-                result.put("visible_top_activity", top == null ? JSONObject.NULL : top.flattenToShortString());
+                    .put("wake_lease_held", wake.isHeld())
+                    .put("touch_guard", touchGuard.status())
+                    .put("emergency_keys", emergencyKeys.status());
+        }
+
+        private JSONObject statusAll() throws Exception {
+            boolean unlocked = isUnlockedOwner();
+            List<?> running = unlocked ? runningTasks() : null;
+            JSONObject result = baseSystemStatus();
+            JSONObject map = new JSONObject();
+            for (Workspace ws : workspaces.values()) {
+                map.put(ws.id(), ws.status(running, unlocked));
             }
-            synchronized (frameLock) {
-                result.put("frame_sequence", frameSequence)
-                        .put("frame_age_ms", frameSequence == 0 ? JSONObject.NULL
-                            : SystemClock.elapsedRealtime() - lastFrameElapsed);
+            result.put("workspaces", map);
+            return result;
+        }
+
+        private JSONObject statusOne(Workspace ws) throws Exception {
+            boolean unlocked = isUnlockedOwner();
+            List<?> running = unlocked ? runningTasks() : null;
+            JSONObject result = baseSystemStatus();
+            JSONObject wsStatus = ws.status(running, unlocked);
+            for (java.util.Iterator<String> it = wsStatus.keys(); it.hasNext(); ) {
+                String k = it.next();
+                result.put(k, wsStatus.get(k));
             }
             return result;
         }
 
-        private JSONObject launch(String name) throws Exception {
+        private JSONObject launch(Workspace ws, String name) throws Exception {
             if (!name.matches(COMPONENT)) throw new IllegalArgumentException("Use an explicit package/activity");
-            int target = liveDisplay();
+            int target = ws.liveDisplay();
             ComponentName component = ComponentName.unflattenFromString(name);
             Intent intent = new Intent(Intent.ACTION_MAIN).setComponent(component);
             if (!(boolean) canLaunch.invoke(tasks, target, intent, null, 0)) {
-                throw new IllegalStateException("Activity is not allowed on the virtual display");
+                throw new IllegalStateException("Activity is not allowed on virtual display " + ws.id());
             }
             List<?> running = runningTasks();
             for (Object task : running) {
                 int taskDisplay = taskDisplay(task);
                 if (taskDisplay != target && hasPackage(task, component.getPackageName())) {
-                    throw new IllegalStateException("Package already has a running task on display " + taskDisplay);
+                    throw new IllegalStateException("Package already has a running task on display "
+                            + taskDisplay + " (" + describeDisplay(taskDisplay) + ")");
                 }
             }
             // Never inherit log file FDs into /system/bin/cmd: Binder transfers fds 0/1/2
@@ -424,15 +539,16 @@ public final class Main {
                 ComponentName observedTop = null;
                 for (Object task : after) {
                     if (!hasPackage(task, component.getPackageName())) continue;
-                    if (taskDisplay(task) != target) {
-                        throw new IllegalStateException("Package observed on the wrong display. No fallback attempted");
+                    int taskDisplay = taskDisplay(task);
+                    if (taskDisplay != target) {
+                        throw new IllegalStateException("Package observed on wrong display " + taskDisplay
+                                + " (" + describeDisplay(taskDisplay) + "). No fallback attempted");
                     }
                     ActivityManager.RunningTaskInfo info = (ActivityManager.RunningTaskInfo) task;
                     if ((boolean) task.getClass().getField("isVisible").get(task)) {
                         foundOnTarget = true;
-                        // Prefer a task whose topActivity belongs to the launched package, but
-                        // accept cross-package top activities (such as runtime permission prompts)
-                        // stacked on the launched package's visible task on the target display.
+                        // Accept cross-package top activities (e.g. runtime permission prompts) stacked on
+                        // the launched package's visible task on the target display.
                         if (observedTop == null || (info.topActivity != null
                                 && info.topActivity.getPackageName().equals(component.getPackageName()))) {
                             observedTop = info.topActivity;
@@ -440,57 +556,15 @@ public final class Main {
                     }
                 }
                 if (foundOnTarget) {
-                    return new JSONObject().put("display_id", target).put("component", name)
+                    return new JSONObject()
+                            .put("workspace_id", ws.id())
+                            .put("display_id", target)
+                            .put("component", name)
                             .put("top_activity", observedTop == null ? JSONObject.NULL : observedTop.flattenToShortString());
                 }
                 SystemClock.sleep(100);
             } while (SystemClock.elapsedRealtime() < deadline);
-            throw new IllegalStateException("Package was not observed in a visible task on the target display");
-        }
-
-        private List<?> runningTasks() throws Exception {
-            return (List<?>) getTasks.invoke(tasks, 128, false, false, Display.INVALID_DISPLAY);
-        }
-
-        private static int taskDisplay(Object task) throws Exception {
-            return task.getClass().getField("displayId").getInt(task);
-        }
-
-        private static boolean hasPackage(Object task, String name) {
-            ActivityManager.RunningTaskInfo info = (ActivityManager.RunningTaskInfo) task;
-            return (info.topActivity != null && name.equals(info.topActivity.getPackageName()))
-                    || (info.baseActivity != null && name.equals(info.baseActivity.getPackageName()));
-        }
-
-        private byte[] frame() throws IOException {
-            int[] pixels = new int[WIDTH * HEIGHT];
-            synchronized (frameLock) {
-                if (latest == null) throw new IOException("No compositor frame available yet");
-                Image.Plane plane = latest.getPlanes()[0];
-                ByteBuffer buffer = plane.getBuffer();
-                int start = buffer.position();
-                int row = plane.getRowStride(), stride = plane.getPixelStride();
-                if (stride < 4 || row < ((WIDTH - 1) * stride + 4)
-                        || start + (long) (HEIGHT - 1) * row + (long) (WIDTH - 1) * stride + 4 > buffer.limit()) {
-                    throw new IOException("Unexpected RGBA frame layout");
-                }
-                for (int y = 0; y < HEIGHT; y++) {
-                    int offset = start + y * row;
-                    for (int x = 0; x < WIDTH; x++, offset += stride) {
-                        int r = buffer.get(offset) & 255, g = buffer.get(offset + 1) & 255;
-                        int b = buffer.get(offset + 2) & 255;
-                        pixels[y * WIDTH + x] = 0xff000000 | r << 16 | g << 8 | b;
-                    }
-                }
-            }
-            Bitmap bitmap = Bitmap.createBitmap(pixels, WIDTH, HEIGHT, Bitmap.Config.ARGB_8888);
-            try {
-                ByteArrayOutputStream out = new ByteArrayOutputStream();
-                if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) throw new IOException("PNG encoding failed");
-                return out.toByteArray();
-            } finally {
-                bitmap.recycle();
-            }
+            throw new IllegalStateException("Package was not observed in a visible task on " + ws.id());
         }
 
         private UiAutomation automation() throws Exception {
@@ -502,9 +576,9 @@ public final class Main {
             try {
                 int keepServices = UiAutomation.class.getField("FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES").getInt(null);
                 UiAutomation.class.getMethod("connect", int.class).invoke(next, keepServices);
-                var serviceInfo = next.getServiceInfo();
-                serviceInfo.flags |= android.accessibilityservice.AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
-                        | android.accessibilityservice.AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS;
+                AccessibilityServiceInfo serviceInfo = next.getServiceInfo();
+                serviceInfo.flags |= AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+                        | AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS;
                 next.setServiceInfo(serviceInfo);
                 automation = next;
                 return next;
@@ -514,151 +588,26 @@ public final class Main {
             }
         }
 
-        private JSONObject controls(int target) throws Exception {
-            requirePortraitGeometry();
-            List<AccessibilityWindowInfo> found = automation().getWindowsOnAllDisplays().get(target);
-            JSONArray windows = new JSONArray();
-            int[] budget = { 250 };
-            if (found != null) {
-                for (AccessibilityWindowInfo window : found) {
-                    if (budget[0] == 0) break;
-                    if (window.getDisplayId() != target) continue;
-                    Rect bounds = new Rect();
-                    window.getBoundsInScreen(bounds);
-                    JSONObject item = new JSONObject().put("window_id", window.getId())
-                            .put("type", window.getType()).put("layer", window.getLayer())
-                            .put("title", excerpt(window.getTitle())).put("bounds", rect(bounds));
-                    AccessibilityNodeInfo root = window.getRoot();
-                    if (root != null) {
-                        JSONArray nodes = new JSONArray();
-                        flatten(root, nodes, budget, 0);
-                        item.put("nodes", nodes);
-                    }
-                    windows.put(item);
-                }
-            }
-            return new JSONObject().put("display_id", target).put("width", WIDTH).put("height", HEIGHT)
-                    .put("rotation", display.getDisplay().getRotation())
-                    .put("node_limit_reached", budget[0] == 0).put("windows", windows);
-        }
-
-        private static void flatten(AccessibilityNodeInfo node, JSONArray out, int[] budget, int depth)
-                throws Exception {
-            if (budget[0] <= 0 || depth > 24) return;
-            budget[0]--;
-            Rect bounds = new Rect();
-            node.getBoundsInScreen(bounds);
-            if (node.isVisibleToUser() && bounds.intersect(0, 0, WIDTH, HEIGHT)) {
-                JSONObject entry = new JSONObject().put("bounds", rect(bounds)).put("depth", depth)
-                        .put("class", excerpt(node.getClassName())).put("package", excerpt(node.getPackageName()))
-                        .put("resource_id", excerpt(node.getViewIdResourceName()))
-                        .put("password", node.isPassword()).put("clickable", node.isClickable())
-                        .put("editable", node.isEditable()).put("scrollable", node.isScrollable());
-                if (!node.isPassword()) {
-                    entry.put("text", excerpt(node.getText())).put("description", excerpt(node.getContentDescription()));
-                }
-                out.put(entry);
-            }
-            for (int i = 0; depth < 24 && i < node.getChildCount() && budget[0] > 0 && i < 250; i++) {
-                AccessibilityNodeInfo child = node.getChild(i);
-                if (child != null) flatten(child, out, budget, depth + 1);
-            }
-        }
-
-        private static String excerpt(CharSequence text) {
-            return text == null ? "" : text.subSequence(0, Math.min(text.length(), 256)).toString();
-        }
-
-        private static JSONArray rect(Rect rect) {
-            return new JSONArray().put(rect.left).put(rect.top).put(rect.right).put(rect.bottom);
-        }
-
-        private void tap(int target, int x, int y) throws Exception {
-            requirePortraitGeometry();
-            if (x < 0 || x >= WIDTH || y < 0 || y >= HEIGHT) {
-                throw new IllegalArgumentException("Coordinates outside the frame");
-            }
-            long now = SystemClock.uptimeMillis();
-            injectTouch(target, x, y, now, MotionEvent.ACTION_DOWN);
-            try {
-                injectTouch(target, x, y, now, MotionEvent.ACTION_UP);
-            } catch (Exception e) {
-                try { injectTouch(target, x, y, now, MotionEvent.ACTION_CANCEL); } catch (Exception ignored) { }
-                throw e;
-            }
-        }
-
-        private void injectTouch(int target, int x, int y, long down, int action) throws Exception {
-            MotionEvent.PointerProperties pointer = new MotionEvent.PointerProperties();
-            pointer.id = 0;
-            pointer.toolType = MotionEvent.TOOL_TYPE_FINGER;
-            MotionEvent.PointerCoords coords = new MotionEvent.PointerCoords();
-            coords.x = x;
-            coords.y = y;
-            coords.pressure = action == MotionEvent.ACTION_DOWN ? 1 : 0;
-            coords.size = 1;
-            MotionEvent event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action,
-                    1, new MotionEvent.PointerProperties[]{pointer}, new MotionEvent.PointerCoords[]{coords},
-                    0, 0, 1, 1, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0);
-            try {
-                inject(event, target);
-            } finally {
-                event.recycle();
-            }
-        }
-
-        @SuppressWarnings("deprecation")
-        private void requirePortraitGeometry() {
-            Display logical = display.getDisplay();
-            Point real = new Point();
-            logical.getRealSize(real);
-            if (logical.getRotation() != android.view.Surface.ROTATION_0
-                    || real.x != WIDTH || real.y != HEIGHT) {
-                throw new IllegalStateException("Display geometry differs from the P0a portrait frame");
-            }
-        }
-
-        private void back(int target) throws Exception {
-            long now = SystemClock.uptimeMillis();
-            inject(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK,
-                    0, 0, -1, 0, 0, InputDevice.SOURCE_KEYBOARD), target);
-            inject(new KeyEvent(now, SystemClock.uptimeMillis(), KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK,
-                    0, 0, -1, 0, 0, InputDevice.SOURCE_KEYBOARD), target);
-        }
-
-        private void inject(InputEvent event, int target) throws Exception {
-            if (liveDisplay() != target) throw new IllegalStateException("Target display changed");
-            InputEvent.class.getMethod("setDisplayId", int.class).invoke(event, target);
-            Class<?> input = Class.forName("android.hardware.input.InputManagerGlobal");
-            Object manager = input.getMethod("getInstance").invoke(null);
-            // Android InputEventInjectionSync.WAIT_FOR_RESULT.
-            if (!(boolean) input.getMethod("injectInputEvent", InputEvent.class, int.class)
-                    .invoke(manager, event, 1)) {
-                throw new IOException("Android rejected input for display " + target);
-            }
-        }
-
         private static void disconnect(UiAutomation automation) {
             try { UiAutomation.class.getMethod("disconnect").invoke(automation); } catch (Exception ignored) { }
         }
 
-        private void closeFrames() {
-            synchronized (frameLock) {
-                closed = true;
-                reader.setOnImageAvailableListener(null, null);
-                if (latest != null) latest.close();
-                reader.close();
-            }
-            captureThread.quitSafely();
-        }
-
         @Override
         public void close() {
+            synchronized (closeLock) {
+                if (closed) return;
+                closed = true;
+            }
+            emergencyKeys.close();
+            touchGuard.disableGuard();
             if (automation != null) disconnect(automation);
             automationThread.quitSafely();
-            if (wake.isHeld()) wake.release();
-            display.release();
-            closeFrames();
+            if (wake.isHeld()) {
+                try { wake.release(); } catch (Exception ignored) { }
+            }
+            for (Workspace ws : workspaces.values()) {
+                ws.close();
+            }
         }
     }
 }

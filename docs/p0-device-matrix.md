@@ -10,7 +10,7 @@ Windows 准备 JDK 17、Android SDK Platform 36、Build-Tools 36.0.0。真机调
 .\scripts\build-module.ps1
 ~~~
 
-脚本在 `dist/p0a-*/` 下生成 `abolt-p0a.zip`，每次使用新目录。通过 KernelSU Next 3.4.0 管理器安装 ZIP 后重启。模块等 Android 启动完成和显示服务就绪后拉起桥接，不会自动关闭物理面板。APK、Gradle、常驻 ADB 和网络监听均不在此阶段的运行依赖内。ADB 仅用于以下手工验收。
+脚本在 `dist/p0b-*/` 下生成 `abolt-p0b.zip`，每次使用新目录。通过 KernelSU Next 3.4.0 管理器安装 ZIP 后重启。模块等 Android 启动完成和显示服务就绪后拉起桥接，不会自动关闭物理面板。APK、Gradle、常驻 ADB 和网络监听均不在此阶段的运行依赖内。ADB 仅用于以下手工验收。
 
 ## 亮屏基线
 
@@ -82,4 +82,32 @@ adb shell "su -c 'cat /data/adb/modules/abolt/runtime/panel.log'"
 > 2. Android `mksh` 对 `exec 9>...` 默认加 `FD_CLOEXEC` 导致 `busybox flock -n 9` 报 `Bad file descriptor`，已在 [panel-lease.sh](../module/bin/panel-lease.sh) 改为 `flock -n 9 9>&9`。
 > 3. App 首次启动立即顶出跨包权限弹窗（如 `GrantPermissionsActivity`）时，原 `launch` 只校验 `topActivity` 包名会误报超时，已在 [Main.java](../android/bridge/src/dev/abolt/bridge/Main.java) 改为按目标包可见任务栈（`baseActivity`/`topActivity`）判定，并在响应中返回实际 `top_activity`。
 
-调试优先查看 `/data/adb/modules/abolt/runtime/bridge.log` 和 `panel.log`。如果 ROM 拒绝 Binder 调用或出现 SELinux 拒绝，先记录异常和必要的权限诊断，不修改全局权限。仅在上述结果明确后再进入 P0b 双虚拟屏与视频/静帧切换。
+## P0b 扩展验收（双虚拟屏、触控防护与视频/静帧切换）
+
+~~~powershell
+$ctl = '/data/adb/modules/abolt/bin/abolt'
+adb shell "su -c '$ctl launch human com.android.calculator2/.Calculator'"
+adb shell "su -c '$ctl launch ai com.android.documentsui/.LauncherActivity'"
+adb shell "su -c '$ctl status'"
+adb shell "su -c '$ctl mode ai video'"
+cmd.exe /d /c "adb exec-out su 0 $ctl video-sample ai 1500 > p0b-ai.h264"
+adb shell "su -c '$ctl mode ai still'"
+cmd.exe /d /c "adb exec-out su 0 $ctl frame ai > p0b-ai.png"
+adb shell "su -c '$ctl touch-guard status'"
+~~~
+
+黑屏期间如需立即人工中断，可**同时按住 音量上 + 音量下 ≥ 0.5 秒**，桥接会立刻解除物理触控禁用、释放唤醒租约并执行 `cmd display power-reset 0`。
+
+| P0b 场景 | 预期或记录内容 | LG G8 / 4.14 | 小米 11 / 5.4 |
+| --- | --- | --- | --- |
+| 双虚拟屏并发与隔离 | `human` / `ai` 同时持独立非零显示 ID，独立取帧/控件/输入，同包跨工作区被拒 | 待验证 | 通过：`human`（`display 7`，计算器）与 `ai`（`display 8`，文件管理）并发运行、独立取帧与控件读取，主屏零干扰；同包跨工作区启动准确拒绝 |
+| 静态页 `still ↔ video` 切换 | 同虚拟屏无缝切换，硬件 H.264 立即出首帧不黑屏，切回 `still` 释放编码器并立即出 PNG | 待验证 | 通过：`still→video` 约 250 ms（`c2.qti.avc.encoder` 首帧 93–107 ms），支持双屏同时硬编与静态页 `SPS/PPS + IDR` 采样；`video→still` 约 215 ms，释放编码器后立即可取 720×1280 PNG；`video` 模式下拒绝 `frame` 且 `controls`/`tap` 正常 |
+| 显式物理触控防护（`touch-guard`） | `panel-off` 自动禁用物理触控屏，退出/恢复/BFU 兜底均可恢复 | 待验证 | 通过：`touch-guard on` 同步禁用物理触控 `fts`（`id=5, enabled=false`），`touch-guard off` 同步恢复 `enabled=true`，零 SELinux 拒绝；BFU 下允许 `touch-guard off` 兜底 |
+| 黑屏期间双屏切换与不误亮主屏 | 主屏 `powerMode=Off` + `touch-guard` 开启期间，`human` 静帧操作与 `ai` 视频/静帧切换均正常，且不唤醒主屏 | 待验证 | 通过：黑屏期间 `human` 点击 `+3=` 更新至 `18` 并出图，`ai` 完成 `still→video`（251 ms / 首帧 93 ms）→ `video-sample`（20.6 KB，`SPS/PPS/IDR/non-IDR`）→ `still`（219 ms）并出图，`logcat` 证实仅翻转虚拟屏电源、主屏保持黑屏 |
+| 硬件组合键紧急恢复 | 黑屏期间同时长按音量上 + 音量下 ≥ 0.5 秒，立即亮屏并解除触控防护 | 待验证 | 通过：纯 Java 只读监听 `event0(qpnp_pon)` + `event2(gpio-keys)`，黑屏约 12 秒时实测长按组合键立即亮屏恢复、`touch_guard` 解除、`trigger_count=1` |
+
+> P0b 实测发现并解决的 Android 16 底层行为：
+> 1. `VirtualDisplay.setSurface(...)` 切换 Surface 时，Android 16 SurfaceFlinger 会重建虚拟屏并将该虚拟屏的 `powerMode` 置为 `Off`（而 `DisplayManagerService` 缓存仍为 `ON`），导致切换后静/动画面均不出帧。已在 [Workspace.java](../android/bridge/src/dev/abolt/bridge/Workspace.java) 切换 Surface 后仅对该虚拟屏 ID 执行 `power-off` → `power-reset`，同时彻底解决静态页面首帧黑屏问题且不影响主屏 `display 0`。
+> 2. 高通平台 `KEY_VOLUMEDOWN`（114）与 `KEY_VOLUMEUP`（115）分别位于不同输入节点（`event0 qpnp_pon` 与 `event2 gpio-keys`），[EmergencyKeyWatcher.java](../android/bridge/src/dev/abolt/bridge/EmergencyKeyWatcher.java) 已做跨节点联合状态监听。
+
+调试优先查看 `/data/adb/modules/abolt/runtime/bridge.log` 和 `panel.log`。如果 ROM 拒绝 Binder 调用或出现 SELinux 拒绝，先记录异常和必要的权限诊断，不修改全局权限。

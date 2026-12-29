@@ -27,15 +27,25 @@ display_cmd() {
 
 restore() {
   trap '' TERM INT
+  panel_ok=0
   for attempt in 1 2 3; do
     if display_cmd power-reset 0; then
       log "Panel power reset requested (attempt $attempt)"
-      return 0
+      panel_ok=1
+      break
     fi
     sleep 1
   done
-  log "Panel reset command failed. Use the manual recovery path."
-  return 1
+  if [ "$panel_ok" -ne 1 ]; then
+    log "Panel reset command failed. Use the manual recovery path."
+  fi
+  if "$BB" timeout 4 /system/bin/sh "$BIN/abolt" touch-guard off >/dev/null 2>&1; then
+    log "Physical touch-guard disabled"
+  else
+    log "Physical touch-guard disable failed or bridge unavailable"
+  fi
+  "$BB" timeout 4 /system/bin/sh "$BIN/abolt" wake-release >/dev/null 2>&1 || true
+  [ "$panel_ok" -eq 1 ]
 }
 
 # Require that the exact recovery command works before requesting panel power off.
@@ -49,9 +59,16 @@ fi
   { log "Bridge wake lease failed; panel-off skipped"; exit 1; }
 [ ! -e "$MODDIR/disable" ] && [ ! -e "$MODDIR/remove" ] || exit 1
 
-# Install the exit handler before the only panel-off in the module.
+# Install the exit handler before touching physical touch-guard or panel power.
 trap 'restore' EXIT
 trap 'exit 1' TERM INT
+
+if ! "$BB" timeout 4 /system/bin/sh "$BIN/abolt" touch-guard on >/dev/null 2>&1; then
+  log "Physical touch-guard enable failed; panel-off skipped"
+  exit 1
+fi
+log "Physical touch-guard enabled"
+
 display_cmd power-off 0
 rc=$?
 if [ "$rc" -ne 0 ]; then

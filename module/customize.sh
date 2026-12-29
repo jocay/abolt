@@ -1,4 +1,4 @@
-ui_print "- abolt P0a: local root only"
+ui_print "- abolt P0b: local root only"
 [ "$(getprop ro.build.version.sdk)" = 36 ] || abort "! Android SDK 36 is required"
 [ -s "$MODPATH/bin/core-bridge.jar" ] || abort "! core-bridge.jar is missing"
 set_perm "$MODPATH/service.sh" 0 0 0700

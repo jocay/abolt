@@ -29,18 +29,26 @@ case "${1:-}" in
     ;;
   panel-restore)
     [ "$#" -eq 1 ] || exit 2
-    /system/bin/cmd display power-reset 0 </dev/null >/dev/null 2>/dev/null || {
-      rc=$?
+    /system/bin/cmd display power-reset 0 </dev/null >/dev/null 2>/dev/null
+    rc=$?
+    # Best-effort restore of touch-guard and wake lease if the bridge is running.
+    if [ -r "$BIN/core-bridge.jar" ]; then
+      CLASSPATH="$BIN/core-bridge.jar" /system/bin/app_process /system/bin \
+        dev.abolt.bridge.Main touch-guard off </dev/null >/dev/null 2>/dev/null || true
+      CLASSPATH="$BIN/core-bridge.jar" /system/bin/app_process /system/bin \
+        dev.abolt.bridge.Main wake-release </dev/null >/dev/null 2>/dev/null || true
+    fi
+    if [ "$rc" -ne 0 ]; then
       echo "Panel power reset failed (rc=$rc)" >&2
       exit "$rc"
-    }
+    fi
     ;;
-  status|launch|frame|controls|tap|back|wake-for)
+  status|launch|frame|controls|tap|back|mode|video-sample|touch-guard|wake-for|wake-release)
     export CLASSPATH="$BIN/core-bridge.jar"
     exec /system/bin/app_process /system/bin dev.abolt.bridge.Main "$@"
     ;;
   *)
-    echo "Usage: abolt {status|launch PACKAGE/ACTIVITY|frame|controls|tap X Y|back|panel-off SECONDS|panel-restore}" >&2
+    echo "Usage: abolt {status [WS]|launch [WS] PKG/ACT|frame [WS]|controls [WS]|tap [WS] X Y|back [WS]|mode [WS] still|video|video-sample [WS] [MS]|touch-guard on|off|status|panel-off SECONDS|panel-restore}" >&2
     exit 2
     ;;
 esac
