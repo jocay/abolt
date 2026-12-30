@@ -6,8 +6,67 @@ export PATH
 BIN=${0%/*}
 RUNDIR="$BIN/../runtime"
 BB=/data/adb/ksu/bin/busybox
+CONFIG=/data/adb/abolt
+
+prepare_config() {
+  [ ! -L "$CONFIG" ] || return 1
+  mkdir -p "$CONFIG" && chmod 700 "$CONFIG"
+}
+
+write_config() {
+  # Called with fixed internal filenames only. Rename makes supervisor reads atomic.
+  tmp=$("$BB" mktemp "$CONFIG/.write.XXXXXX") || return 1
+  printf '%s\n' "$2" >"$tmp" || return 1
+  chmod 600 "$tmp" && mv -f "$tmp" "$CONFIG/$1"
+}
+
+reload_web() {
+  write_config web-revision "$(date +%s)-$$"
+}
 
 case "${1:-}" in
+  pair|unpair)
+    [ "$#" -eq 1 ] || exit 2
+    exec "$BIN/abolt-agent" "$1"
+    ;;
+  listen)
+    [ "$#" -le 2 ] || { echo "Usage: abolt listen [PHONE_LAN_IPV4]" >&2; exit 2; }
+    prepare_config || exit 1
+    if [ "$#" -eq 1 ]; then
+      if [ -f "$CONFIG/listen" ]; then cat "$CONFIG/listen"; else echo 127.0.0.1; fi
+      exit 0
+    fi
+    # No wildcard/public bind. The explicit address must belong to this phone.
+    printf '%s\n' "$2" | "$BB" awk -F. '
+      NF != 4 { exit 1 }
+      { for (i = 1; i <= 4; i++) {
+          if ($i !~ /^[0-9]+$/ || length($i) > 3 || $i + 0 > 255 ||
+              (length($i) > 1 && substr($i, 1, 1) == "0")) exit 1
+        }
+        if (!($1 == 10 || $1 == 127 || ($1 == 192 && $2 == 168) ||
+              ($1 == 172 && $2 >= 16 && $2 <= 31))) exit 1
+      }' || { echo "Use an RFC1918 or loopback IPv4 address" >&2; exit 2; }
+    ip -o -4 addr show | "$BB" awk -v wanted="$2" '
+      { split($4, address, "/"); if (address[1] == wanted) found = 1 }
+      END { exit !found }' || { echo "Address is not assigned to this phone" >&2; exit 2; }
+    write_config listen "$2" && reload_web || exit 1
+    echo "HTTPS address updated to https://$2:8443; the web service will restart."
+    echo "Wait a few seconds, then run abolt pair and verify the new TLS fingerprint."
+    ;;
+  web-start|web-stop|web-restart)
+    [ "$#" -eq 1 ] || exit 2
+    prepare_config || exit 1
+    case "$1" in
+      web-stop) write_config web-enabled 0 || exit 1 ;;
+      *)
+        [ ! -e "$BIN/../disable" ] && [ ! -e "$BIN/../remove" ] || exit 1
+        write_config web-enabled 1 || exit 1
+        ;;
+    esac
+    reload_web || exit 1
+    echo "Requested $1; applied by the running module service within a few seconds."
+    echo "Virtual displays and applications remain owned by the bridge."
+    ;;
   panel-off)
     [ "$#" -eq 2 ] || { echo "Usage: abolt panel-off SECONDS (5-120)" >&2; exit 2; }
     # Limit length before doing numeric comparisons in the shell.
@@ -43,12 +102,12 @@ case "${1:-}" in
       exit "$rc"
     fi
     ;;
-  status|launch|frame|controls|tap|back|mode|video-sample|touch-guard|wake-for|wake-release)
+  status|apps|launch|launch-app|frame|controls|tap|gesture|key|text|orient|back|mode|video-sample|touch-guard|wake-for|wake-release)
     export CLASSPATH="$BIN/core-bridge.jar"
     exec /system/bin/app_process /system/bin dev.abolt.bridge.Main "$@"
     ;;
   *)
-    echo "Usage: abolt {status [WS]|launch [WS] PKG/ACT|frame [WS]|controls [WS]|tap [WS] X Y|back [WS]|mode [WS] still|video|video-sample [WS] [MS]|touch-guard on|off|status|panel-off SECONDS|panel-restore}" >&2
+    echo "Usage: abolt {listen [PHONE_LAN_IPV4]|pair|unpair|web-start|web-stop|web-restart|status [WS]|apps|launch [WS] PKG/ACT|frame [WS]|controls [WS]|tap [WS] X Y|back [WS]|mode [WS] still|video|video-sample [WS] [MS]|touch-guard on|off|status|panel-off SECONDS|panel-restore}" >&2
     exit 2
     ;;
 esac

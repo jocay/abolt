@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
     [string] $AndroidSdk,
-    [string] $JavaHome = $env:JAVA_HOME
+    [string] $JavaHome = $env:JAVA_HOME,
+    [string] $Go = 'go.exe'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -38,7 +39,8 @@ if ($JavaHome) {
 }
 
 # A fresh output directory avoids touching previous packages or intermediate files.
-$output = Join-Path $root ('dist\p0b-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' +
+$goCommand = (Get-Command $Go -CommandType Application -ErrorAction Stop).Source
+$output = Join-Path $root ('dist\p1-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' +
     ([Guid]::NewGuid().ToString('N').Substring(0, 8)))
 $classes = Join-Path $output 'classes'
 $stage = Join-Path $output 'module'
@@ -68,12 +70,39 @@ $bridge = Join-Path $stage 'bin\core-bridge.jar'
 & $java -cp $d8Jar com.android.tools.r8.D8 --min-api 36 --lib $androidJar --output $bridge @classFiles
 if ($LASTEXITCODE -ne 0) { throw "D8 failed with exit code $LASTEXITCODE" }
 
+# Resolve dependencies in a disposable copy so a build never rewrites source go.mod/go.sum.
+$agentSource = Join-Path $root 'agent'
+$agentBuild = Join-Path $output 'agent-build'
+Copy-Item -LiteralPath $agentSource -Destination $agentBuild -Recurse
+$agentBinary = Join-Path $stage 'bin\abolt-agent'
+$goEnvironment = @{}
+foreach ($name in @('GOOS', 'GOARCH', 'GOARM64', 'CGO_ENABLED', 'GOWORK', 'GOFLAGS')) {
+    $goEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+}
+Push-Location $agentBuild
+try {
+    # Static Linux ELF runs directly on Android without a libc/NDK dependency.
+    $env:GOOS = 'linux'
+    $env:GOARCH = 'arm64'
+    $env:GOARM64 = 'v8.0'
+    $env:CGO_ENABLED = '0'
+    $env:GOWORK = 'off'
+    $env:GOFLAGS = ''
+    & $goCommand build -mod=mod -trimpath -buildvcs=false -ldflags '-s -w' -o $agentBinary .
+    if ($LASTEXITCODE -ne 0) { throw "Go build failed with exit code $LASTEXITCODE" }
+} finally {
+    Pop-Location
+    foreach ($name in $goEnvironment.Keys) {
+        [Environment]::SetEnvironmentVariable($name, $goEnvironment[$name], 'Process')
+    }
+}
+
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-$zip = Join-Path $output 'abolt-p0b.zip'
+$zip = Join-Path $output 'abolt-p1.zip'
 $archive = [System.IO.Compression.ZipFile]::Open($zip, [System.IO.Compression.ZipArchiveMode]::Create)
 try {
-    foreach ($file in ($files + 'bin\core-bridge.jar')) {
+    foreach ($file in ($files + 'bin\core-bridge.jar' + 'bin\abolt-agent')) {
         $entry = $file.Replace('\', '/')
         [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
             $archive, (Join-Path $stage $file), $entry,

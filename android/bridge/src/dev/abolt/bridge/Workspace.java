@@ -11,6 +11,7 @@ import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
 import android.media.Image;
 import android.media.ImageReader;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.SystemClock;
@@ -31,6 +32,7 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -44,8 +46,12 @@ final class Workspace implements AutoCloseable {
 
     private final String workspaceId;
     private final HandlerThread captureThread;
-    private final ImageReader reader;
+    private ImageReader reader;
     private final VirtualDisplay display;
+    private final String instanceId = UUID.randomUUID().toString();
+    private int naturalWidth = WIDTH, naturalHeight = HEIGHT;
+    private Geometry surfaceGeometry;
+    private long generation;
 
     private final Object frameLock = new Object();
     private Image latest;
@@ -56,6 +62,7 @@ final class Workspace implements AutoCloseable {
     private final Object modeLock = new Object();
     private String captureMode = "still";
     private VideoPipeline video;
+    private Object liveOwner;
     private long lastModeSwitchMs = -1;
     private long lastFirstFrameAfterSwitchMs = -1;
 
@@ -76,6 +83,7 @@ final class Workspace implements AutoCloseable {
                 if (display != null) display.release();
                 throw new IllegalStateException("Android did not create virtual display for " + workspaceId);
             }
+            surfaceGeometry = geometry();
         } catch (Exception e) {
             closeFrames();
             throw e;
@@ -110,7 +118,7 @@ final class Workspace implements AutoCloseable {
 
     private void onFrame(ImageReader source) {
         synchronized (frameLock) {
-            if (closed) return;
+            if (closed || source != reader) return;
             Image image = source.acquireLatestImage();
             if (image == null) return;
             if (latest != null) latest.close();
@@ -144,6 +152,14 @@ final class Workspace implements AutoCloseable {
         }
         liveDisplay();
         synchronized (modeLock) {
+            if (liveOwner != null) throw new IllegalStateException("Workspace has an active browser stream");
+            return switchMode(targetMode);
+        }
+    }
+
+    private JSONObject switchMode(String targetMode) throws Exception {
+        synchronized (modeLock) {
+            syncGeometry();
             if (captureMode.equals(targetMode)) {
                 return new JSONObject()
                         .put("workspace_id", workspaceId)
@@ -155,7 +171,7 @@ final class Workspace implements AutoCloseable {
             }
             long t0 = SystemClock.elapsedRealtime();
             if ("video".equals(targetMode)) {
-                VideoPipeline pipeline = new VideoPipeline(workspaceId, WIDTH, HEIGHT);
+                VideoPipeline pipeline = new VideoPipeline(workspaceId, surfaceGeometry.width, surfaceGeometry.height);
                 try {
                     display.setSurface(pipeline.inputSurface());
                     synchronized (frameLock) {
@@ -220,6 +236,125 @@ final class Workspace implements AutoCloseable {
         }
     }
 
+    record Geometry(int width, int height, int rotation) { }
+
+    @SuppressWarnings("deprecation")
+    private Geometry geometry() {
+        Display logical = display.getDisplay();
+        Point size = new Point();
+        logical.getRealSize(size);
+        if (size.x <= 0 || size.y <= 0 || size.x > 1280 || size.y > 1280) {
+            throw new IllegalStateException("Unsupported virtual display size on " + workspaceId);
+        }
+        return new Geometry(size.x, size.y, logical.getRotation());
+    }
+
+    private String geometryToken() { return instanceId + ":" + generation; }
+
+    private void syncGeometry() throws Exception {
+        Geometry actual = geometry();
+        if (actual.equals(surfaceGeometry)) return;
+        ImageReader next = ImageReader.newInstance(actual.width, actual.height, PixelFormat.RGBA_8888, 3);
+        try {
+            next.setOnImageAvailableListener(this::onFrame, new Handler(captureThread.getLooper()));
+            synchronized (frameLock) {
+                display.setSurface(next.getSurface());
+                if (latest != null) latest.close();
+                latest = null;
+                reader.close();
+                reader = next;
+            }
+        } catch (Exception e) {
+            next.close();
+            throw e;
+        }
+        VideoPipeline old = video;
+        video = null;
+        captureMode = "still";
+        surfaceGeometry = actual;
+        generation++;
+        if (old != null) old.close();
+        bounceDisplayPower(displayId());
+    }
+
+    void resize(String orientation) throws Exception {
+        synchronized (modeLock) {
+            liveDisplay();
+            if (!"portrait".equals(orientation) && !"landscape".equals(orientation)) {
+                throw new IllegalArgumentException("Use portrait or landscape");
+            }
+            // Resize the existing display so Android relayouts the same tasks in the new orientation.
+            boolean swap = "landscape".equals(orientation) ^ (geometry().rotation % 2 != 0);
+            int width = swap ? HEIGHT : WIDTH, height = swap ? WIDTH : HEIGHT;
+            if (width == naturalWidth && height == naturalHeight) return;
+            Geometry previous = geometry();
+            display.resize(width, height, DPI);
+            naturalWidth = width;
+            naturalHeight = height;
+            long until = SystemClock.elapsedRealtime() + 800;
+            while (geometry().equals(previous) && SystemClock.elapsedRealtime() < until) SystemClock.sleep(20);
+            syncGeometry();
+        }
+    }
+
+    final class LiveVideo implements AutoCloseable {
+        final String geometryId;
+        final Geometry size;
+        private final Object owner;
+        private final VideoPipeline pipeline;
+        private final VideoPipeline.LiveReader packets;
+
+        private LiveVideo(Object owner, VideoPipeline pipeline, VideoPipeline.LiveReader packets) {
+            this.owner = owner;
+            this.pipeline = pipeline;
+            this.packets = packets;
+            this.geometryId = geometryToken();
+            this.size = surfaceGeometry;
+        }
+
+        void requestSyncFrame() { pipeline.requestSyncFrame(); }
+
+        VideoPipeline.AccessUnit next() throws Exception {
+            synchronized (modeLock) {
+                syncGeometry();
+                if (liveOwner != owner || video != pipeline) throw new IOException("Display geometry changed");
+            }
+            return packets.next();
+        }
+
+        @Override public void close() {
+            packets.close();
+            synchronized (modeLock) {
+                if (liveOwner != owner) return;
+                try { switchMode("still"); } catch (Exception e) {
+                    System.err.printf("abolt video[%s] cleanup failed: %s%n", workspaceId, e.getMessage());
+                } finally { liveOwner = null; }
+            }
+        }
+    }
+
+    LiveVideo openLiveVideo() throws Exception {
+        synchronized (modeLock) {
+            if (liveOwner != null) throw new IOException("Workspace already has a browser stream");
+            Object owner = new Object();
+            try {
+                switchMode("video");
+                LiveVideo live = new LiveVideo(owner, video, video.openLiveReader());
+                liveOwner = owner;
+                return live;
+            } catch (Exception e) {
+                try { switchMode("still"); } catch (Exception ignored) { }
+                throw e;
+            }
+        }
+    }
+
+    void requestVideoSync() {
+        synchronized (modeLock) {
+            if (video != null && liveOwner != null) video.requestSyncFrame();
+        }
+    }
+
     private long currentFrameSequence() {
         synchronized (frameLock) {
             return frameSequence;
@@ -255,36 +390,40 @@ final class Workspace implements AutoCloseable {
         }
     }
 
-    byte[] frame() throws IOException {
+    byte[] frame() throws Exception {
         liveDisplay();
-        requirePortraitGeometry();
+        Geometry size;
         synchronized (modeLock) {
+            syncGeometry();
+            size = surfaceGeometry;
             if (!"still".equals(captureMode)) {
                 throw new IllegalStateException(
                         "Workspace '" + workspaceId + "' is in video mode; switch to still mode for PNG capture");
             }
         }
-        int[] pixels = new int[WIDTH * HEIGHT];
+        int width = size.width, height = size.height;
+        int[] pixels = new int[width * height];
         synchronized (frameLock) {
             if (latest == null) throw new IOException("No compositor frame available yet on " + workspaceId);
+            if (latest.getWidth() != width || latest.getHeight() != height) throw new IOException("Display size changed");
             Image.Plane plane = latest.getPlanes()[0];
             ByteBuffer buffer = plane.getBuffer();
             int start = buffer.position();
             int row = plane.getRowStride(), stride = plane.getPixelStride();
-            if (stride < 4 || row < ((WIDTH - 1) * stride + 4)
-                    || start + (long) (HEIGHT - 1) * row + (long) (WIDTH - 1) * stride + 4 > buffer.limit()) {
+            if (stride < 4 || row < ((width - 1) * stride + 4)
+                    || start + (long) (height - 1) * row + (long) (width - 1) * stride + 4 > buffer.limit()) {
                 throw new IOException("Unexpected RGBA frame layout");
             }
-            for (int y = 0; y < HEIGHT; y++) {
+            for (int y = 0; y < height; y++) {
                 int offset = start + y * row;
-                for (int x = 0; x < WIDTH; x++, offset += stride) {
+                for (int x = 0; x < width; x++, offset += stride) {
                     int r = buffer.get(offset) & 255, g = buffer.get(offset + 1) & 255;
                     int b = buffer.get(offset + 2) & 255;
-                    pixels[y * WIDTH + x] = 0xff000000 | r << 16 | g << 8 | b;
+                    pixels[y * width + x] = 0xff000000 | r << 16 | g << 8 | b;
                 }
             }
         }
-        Bitmap bitmap = Bitmap.createBitmap(pixels, WIDTH, HEIGHT, Bitmap.Config.ARGB_8888);
+        Bitmap bitmap = Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888);
         try {
             ByteArrayOutputStream out = new ByteArrayOutputStream();
             if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) throw new IOException("PNG encoding failed");
@@ -309,7 +448,7 @@ final class Workspace implements AutoCloseable {
 
     JSONObject controls(UiAutomation automation) throws Exception {
         int target = liveDisplay();
-        requirePortraitGeometry();
+        Geometry size = geometry();
         List<AccessibilityWindowInfo> found = automation.getWindowsOnAllDisplays().get(target);
         JSONArray windows = new JSONArray();
         int[] budget = { 250 };
@@ -325,7 +464,7 @@ final class Workspace implements AutoCloseable {
                 AccessibilityNodeInfo root = window.getRoot();
                 if (root != null) {
                     JSONArray nodes = new JSONArray();
-                    flatten(root, nodes, budget, 0);
+                    flatten(root, nodes, budget, 0, size);
                     item.put("nodes", nodes);
                 }
                 windows.put(item);
@@ -334,48 +473,96 @@ final class Workspace implements AutoCloseable {
         return new JSONObject()
                 .put("workspace_id", workspaceId)
                 .put("display_id", target)
-                .put("width", WIDTH).put("height", HEIGHT)
-                .put("rotation", display.getDisplay().getRotation())
+                .put("width", size.width).put("height", size.height)
+                .put("rotation", size.rotation)
                 .put("node_limit_reached", budget[0] == 0)
                 .put("windows", windows);
     }
 
     void tap(int x, int y) throws Exception {
-        int target = liveDisplay();
-        requirePortraitGeometry();
-        if (x < 0 || x >= WIDTH || y < 0 || y >= HEIGHT) {
-            throw new IllegalArgumentException("Coordinates outside the frame");
+        gesture(null, x, y, x, y, 0);
+    }
+
+    void gesture(String expected, int x, int y, int endX, int endY, int duration) throws Exception {
+        synchronized (modeLock) {
+            int target = liveDisplay();
+            Geometry size = geometry();
+            if (expected != null && (liveOwner == null || !expected.equals(geometryToken())
+                    || !size.equals(surfaceGeometry))) {
+                throw new IllegalStateException("Video geometry changed; wait for a new frame");
+            }
+            checkPoint(size, x, y);
+            checkPoint(size, endX, endY);
+            if (duration < 0 || duration > 700) throw new IllegalArgumentException("Invalid gesture duration");
+            long down = SystemClock.uptimeMillis();
+            int lastX = x, lastY = y;
+            injectTouch(target, x, y, down, MotionEvent.ACTION_DOWN);
+            try {
+                for (int elapsed = 16; elapsed < duration; elapsed += 16) {
+                    SystemClock.sleep(Math.max(0, down + elapsed - SystemClock.uptimeMillis()));
+                    if (!size.equals(geometry())) throw new IOException("Display rotated during gesture");
+                    lastX = x + (endX - x) * elapsed / duration;
+                    lastY = y + (endY - y) * elapsed / duration;
+                    injectTouch(target, lastX, lastY, down, MotionEvent.ACTION_MOVE);
+                }
+                SystemClock.sleep(Math.max(0, down + duration - SystemClock.uptimeMillis()));
+                if (!size.equals(geometry())) throw new IOException("Display rotated during gesture");
+                injectTouch(target, endX, endY, down, MotionEvent.ACTION_UP);
+            } catch (Exception e) {
+                try { injectTouch(target, lastX, lastY, down, MotionEvent.ACTION_CANCEL); } catch (Exception ignored) { }
+                throw e;
+            }
         }
-        long now = SystemClock.uptimeMillis();
-        injectTouch(target, x, y, now, MotionEvent.ACTION_DOWN);
-        try {
-            injectTouch(target, x, y, now, MotionEvent.ACTION_UP);
-        } catch (Exception e) {
-            try { injectTouch(target, x, y, now, MotionEvent.ACTION_CANCEL); } catch (Exception ignored) { }
-            throw e;
+    }
+
+    private static void checkPoint(Geometry size, int x, int y) {
+        if (x < 0 || x >= size.width || y < 0 || y >= size.height) {
+            throw new IllegalArgumentException("Coordinates outside the frame");
         }
     }
 
     void back() throws Exception {
+        key(KeyEvent.KEYCODE_BACK);
+    }
+
+    void key(int key) throws Exception {
         int target = liveDisplay();
         long now = SystemClock.uptimeMillis();
-        inject(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK,
+        inject(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, key,
                 0, 0, -1, 0, 0, InputDevice.SOURCE_KEYBOARD), target);
-        inject(new KeyEvent(now, SystemClock.uptimeMillis(), KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK,
+        inject(new KeyEvent(now, SystemClock.uptimeMillis(), KeyEvent.ACTION_UP, key,
                 0, 0, -1, 0, 0, InputDevice.SOURCE_KEYBOARD), target);
+    }
+
+    void setFocusedText(UiAutomation automation, String text) throws IOException {
+        int target = liveDisplay();
+        List<AccessibilityWindowInfo> windows = automation.getWindowsOnAllDisplays().get(target);
+        if (windows != null) for (AccessibilityWindowInfo window : windows) {
+            if (window.getDisplayId() != target || !window.isFocused()) continue;
+            AccessibilityNodeInfo root = window.getRoot();
+            if (root == null) continue;
+            AccessibilityNodeInfo focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+            if (focused == null || !focused.isVisibleToUser() || !focused.isEditable() || focused.isPassword()) continue;
+            Bundle args = new Bundle();
+            args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text);
+            if (focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) return;
+        }
+        throw new IOException("No supported focused text field on this workspace");
     }
 
     JSONObject status(List<?> runningTasks, boolean unlocked) throws Exception {
         Display logical = display.getDisplay();
+        Geometry size = geometry();
         JSONObject result = new JSONObject()
                 .put("workspace_id", workspaceId)
                 .put("display_id", logical.getDisplayId())
                 .put("display_valid", logical.isValid())
-                .put("width", WIDTH).put("height", HEIGHT).put("dpi", DPI)
-                .put("rotation", logical.getRotation())
+                .put("width", size.width).put("height", size.height).put("dpi", DPI)
+                .put("rotation", size.rotation)
                 .put("virtual_display_state", logical.getState());
         synchronized (modeLock) {
             result.put("capture_mode", captureMode)
+                    .put("geometry_id", size.equals(surfaceGeometry) ? geometryToken() : JSONObject.NULL)
                     .put("last_mode_switch_ms", lastModeSwitchMs < 0 ? JSONObject.NULL : lastModeSwitchMs)
                     .put("last_first_frame_ms",
                             lastFirstFrameAfterSwitchMs < 0 ? JSONObject.NULL : lastFirstFrameAfterSwitchMs)
@@ -408,7 +595,7 @@ final class Workspace implements AutoCloseable {
         MotionEvent.PointerCoords coords = new MotionEvent.PointerCoords();
         coords.x = x;
         coords.y = y;
-        coords.pressure = action == MotionEvent.ACTION_DOWN ? 1 : 0;
+        coords.pressure = action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_MOVE ? 1 : 0;
         coords.size = 1;
         MotionEvent event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action,
                 1, new MotionEvent.PointerProperties[]{pointer}, new MotionEvent.PointerCoords[]{coords},
@@ -432,24 +619,13 @@ final class Workspace implements AutoCloseable {
         }
     }
 
-    @SuppressWarnings("deprecation")
-    private void requirePortraitGeometry() {
-        Display logical = display.getDisplay();
-        Point real = new Point();
-        logical.getRealSize(real);
-        if (logical.getRotation() != Surface.ROTATION_0 || real.x != WIDTH || real.y != HEIGHT) {
-            throw new IllegalStateException(
-                    "Display geometry differs from the portrait frame on " + workspaceId);
-        }
-    }
-
-    private static void flatten(AccessibilityNodeInfo node, JSONArray out, int[] budget, int depth)
+    private static void flatten(AccessibilityNodeInfo node, JSONArray out, int[] budget, int depth, Geometry size)
             throws Exception {
         if (budget[0] <= 0 || depth > 24) return;
         budget[0]--;
         Rect bounds = new Rect();
         node.getBoundsInScreen(bounds);
-        if (node.isVisibleToUser() && bounds.intersect(0, 0, WIDTH, HEIGHT)) {
+        if (node.isVisibleToUser() && bounds.intersect(0, 0, size.width, size.height)) {
             JSONObject entry = new JSONObject().put("bounds", rect(bounds)).put("depth", depth)
                     .put("class", excerpt(node.getClassName())).put("package", excerpt(node.getPackageName()))
                     .put("resource_id", excerpt(node.getViewIdResourceName()))
@@ -462,7 +638,7 @@ final class Workspace implements AutoCloseable {
         }
         for (int i = 0; depth < 24 && i < node.getChildCount() && budget[0] > 0 && i < 250; i++) {
             AccessibilityNodeInfo child = node.getChild(i);
-            if (child != null) flatten(child, out, budget, depth + 1);
+            if (child != null) flatten(child, out, budget, depth + 1, size);
         }
     }
 

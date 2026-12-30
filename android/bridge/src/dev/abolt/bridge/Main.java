@@ -7,6 +7,8 @@ import android.app.UiAutomation;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
 import android.hardware.display.DisplayManager;
 import android.net.LocalServerSocket;
 import android.net.LocalSocket;
@@ -19,10 +21,13 @@ import android.os.SystemClock;
 import android.os.UserManager;
 import android.system.Os;
 import android.view.Display;
+import android.view.KeyEvent;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
+import java.io.BufferedOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.File;
@@ -30,6 +35,10 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -37,6 +46,8 @@ import java.util.concurrent.TimeUnit;
 
 public final class Main {
     private static final String SOCKET = "abolt.bridge";
+    private static final String VIDEO_SOCKET = "abolt.video";
+    private static final int AGENT_UID = 9999;
     private static final String DEFAULT_WORKSPACE = "human";
     private static final String[] WORKSPACE_IDS = { "human", "ai" };
     private static final int MAX_RESPONSE = 8 * 1024 * 1024;
@@ -47,12 +58,15 @@ public final class Main {
             if (Os.getuid() != 0) {
                 throw new SecurityException("abolt bridge requires local root");
             }
-            if (args.length == 1 && "serve".equals(args[0])) {
+            if ((args.length == 1 || args.length == 2) && "serve".equals(args[0])) {
                 if (Build.VERSION.SDK_INT != 36) {
                     throw new IllegalStateException("Only Android SDK 36 is supported by this prototype");
                 }
                 // Bind before creating virtual displays to prevent duplicate bridge instances.
-                try (LocalServerSocket server = new LocalServerSocket(SOCKET)) {
+                byte[] capability = args.length == 2 ? Files.readAllBytes(Path.of(args[1])) : new byte[0];
+                if (args.length == 2 && capability.length != 64) throw new IOException("Invalid agent capability");
+                try (LocalServerSocket server = new LocalServerSocket(SOCKET);
+                     LocalServerSocket video = new LocalServerSocket(VIDEO_SOCKET)) {
                     if (Looper.getMainLooper() == null) Looper.prepareMainLooper();
                     Class<?> activityThread = Class.forName("android.app.ActivityThread");
                     Object thread = activityThread.getMethod("systemMain").invoke(null);
@@ -61,7 +75,7 @@ public final class Main {
                         Runtime.getRuntime().addShutdownHook(new Thread(bridge::close, "abolt-shutdown"));
                         Thread rpc = new Thread(() -> {
                             try {
-                                serve(server, bridge);
+                                serve(server, bridge, capability);
                             } catch (Exception e) {
                                 e.printStackTrace(System.err);
                                 System.exit(1);
@@ -75,6 +89,9 @@ public final class Main {
                         System.err.printf("abolt bridge ready, human=%d ai=%d%n",
                                 bridge.workspace("human").displayId(), bridge.workspace("ai").displayId());
                         rpc.start();
+                        Thread stream = new Thread(() -> serveVideo(video, bridge, capability), "abolt-video-rpc");
+                        stream.setDaemon(true);
+                        stream.start();
                         Looper.loop();
                     }
                 }
@@ -115,14 +132,14 @@ public final class Main {
         }
     }
 
-    private static void serve(LocalServerSocket server, Bridge bridge) throws IOException {
+    private static void serve(LocalServerSocket server, Bridge bridge, byte[] capability) throws IOException {
         while (true) {
             LocalSocket accepted = server.accept();
             try (LocalSocket socket = accepted) {
-                requireRootPeer(socket);
                 socket.setSoTimeout(2000);
                 DataInputStream input = new DataInputStream(socket.getInputStream());
                 DataOutputStream output = new DataOutputStream(socket.getOutputStream());
+                boolean agent = authenticate(socket, input, capability);
                 byte[] response;
                 boolean success;
                 try {
@@ -130,6 +147,8 @@ public final class Main {
                     if (count < 1 || count > 5) throw new IOException("Invalid argument count");
                     String[] args = new String[count];
                     for (int i = 0; i < count; i++) args[i] = input.readUTF();
+                    if (agent && !List.of("status", "apps", "launch-app", "gesture", "key", "text",
+                            "orient", "video-sync").contains(args[0])) throw new SecurityException("Command unavailable");
                     response = bridge.dispatch(args);
                     if (response.length > MAX_RESPONSE) throw new IOException("Response is too large");
                     success = true;
@@ -145,6 +164,65 @@ public final class Main {
                 // Never process requests from a non-root peer.
             }
         }
+    }
+
+    private static boolean authenticate(LocalSocket socket, DataInputStream input, byte[] capability) throws IOException {
+        int uid = socket.getPeerCredentials().getUid();
+        if (uid == 0) return false;
+        if (uid != AGENT_UID || capability.length != 64) throw new SecurityException("Peer is not authorized");
+        byte[] presented = new byte[capability.length];
+        input.readFully(presented);
+        if (!MessageDigest.isEqual(presented, capability)) throw new SecurityException("Peer is not authorized");
+        return true;
+    }
+
+    private static void serveVideo(LocalServerSocket server, Bridge bridge, byte[] capability) {
+        // Dedicated channel keeps blocking frame writes away from the serialized control RPC.
+        while (true) {
+            try (LocalSocket socket = server.accept()) {
+                socket.setSoTimeout(2000);
+                DataInputStream input = new DataInputStream(socket.getInputStream());
+                if (!authenticate(socket, input, capability)) throw new SecurityException("Agent required");
+                DataOutputStream output = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream()));
+                Workspace.LiveVideo video;
+                try {
+                    String id = input.readUTF();
+                    bridge.requireUnlockedOwner();
+                    video = bridge.workspace(id).openLiveVideo();
+                } catch (Exception e) {
+                    writeReply(output, false, message(e).getBytes(StandardCharsets.UTF_8));
+                    continue;
+                }
+                try (video) {
+                    bridge.requireUnlockedOwner();
+                    writeReply(output, true, json(new JSONObject().put("geometry_id", video.geometryId)
+                            .put("width", video.size.width()).put("height", video.size.height())
+                            .put("rotation", video.size.rotation())));
+                    while (true) {
+                        VideoPipeline.AccessUnit unit = video.next();
+                        bridge.requireUnlockedOwner();
+                        if (unit == null) {
+                            output.writeInt(0); // heartbeat also detects closed clients on static pages
+                        } else {
+                            if (unit.data().length > MAX_RESPONSE) throw new IOException("Video unit too large");
+                            output.writeInt(unit.data().length);
+                            output.writeLong(unit.timeUs());
+                            output.write(unit.data());
+                        }
+                        output.flush();
+                    }
+                }
+            } catch (Exception ignored) {
+                // Closing the stream switches the virtual display back to PNG capture.
+            }
+        }
+    }
+
+    private static void writeReply(DataOutputStream output, boolean ok, byte[] data) throws IOException {
+        output.writeBoolean(ok);
+        output.writeInt(data.length);
+        output.write(data);
+        output.flush();
     }
 
     private static void requireRootPeer(LocalSocket socket) throws IOException {
@@ -180,6 +258,7 @@ public final class Main {
 
     private static final class Bridge implements AutoCloseable {
         private final DisplayManager displays;
+        private final PackageManager packages;
         private final KeyguardManager keyguard;
         private final UserManager users;
         private final PowerManager power;
@@ -198,6 +277,7 @@ public final class Main {
 
         Bridge(Context context) throws Exception {
             this.displays = context.getSystemService(DisplayManager.class);
+            this.packages = context.getPackageManager();
             this.keyguard = context.getSystemService(KeyguardManager.class);
             this.users = context.getSystemService(UserManager.class);
             this.power = context.getSystemService(PowerManager.class);
@@ -294,6 +374,54 @@ public final class Main {
                     if (args.length == 1) return json(statusAll());
                     if (args.length == 2) return json(statusOne(workspace(args[1])));
                     throw new IllegalArgumentException("Usage: status [human|ai]");
+                case "apps":
+                    requireUnlockedOwner();
+                    if (args.length != 1) throw new IllegalArgumentException("Usage: apps");
+                    return json(new JSONObject().put("apps", apps()));
+                case "launch-app":
+                    requireUnlockedOwner();
+                    if (args.length != 3) throw new IllegalArgumentException("Usage: launch-app WS COMPONENT");
+                    if (!launcherComponents().containsKey(args[2])) {
+                        throw new SecurityException("Component is not an exported launcher activity");
+                    }
+                    return json(launch(workspace(args[1]), args[2]));
+                case "gesture": {
+                    requireUnlockedOwner();
+                    if (args.length != 4) throw new IllegalArgumentException("Usage: gesture WS GEOMETRY X,Y,X,Y,MS");
+                    String[] p = args[3].split(",", -1);
+                    if (p.length != 5) throw new IllegalArgumentException("Invalid gesture");
+                    workspace(args[1]).gesture(args[2], Integer.parseInt(p[0]), Integer.parseInt(p[1]),
+                            Integer.parseInt(p[2]), Integer.parseInt(p[3]), Integer.parseInt(p[4]));
+                    return json(new JSONObject().put("injected", true));
+                }
+                case "key": {
+                    requireUnlockedOwner();
+                    if (args.length != 3) throw new IllegalArgumentException("Usage: key WS back|enter|delete|tab");
+                    int code = switch (args[2]) {
+                        case "back" -> KeyEvent.KEYCODE_BACK;
+                        case "enter" -> KeyEvent.KEYCODE_ENTER;
+                        case "delete" -> KeyEvent.KEYCODE_DEL;
+                        case "tab" -> KeyEvent.KEYCODE_TAB;
+                        default -> throw new IllegalArgumentException("Unsupported key");
+                    };
+                    workspace(args[1]).key(code);
+                    return json(new JSONObject().put("injected", true));
+                }
+                case "text":
+                    requireUnlockedOwner();
+                    if (args.length != 3 || args[2].length() > 1000) throw new IllegalArgumentException("Invalid text");
+                    workspace(args[1]).setFocusedText(automation(), args[2]);
+                    return json(new JSONObject().put("injected", true));
+                case "orient":
+                    requireUnlockedOwner();
+                    if (args.length != 3) throw new IllegalArgumentException("Usage: orient WS portrait|landscape");
+                    workspace(args[1]).resize(args[2]);
+                    return json(statusOne(workspace(args[1])));
+                case "video-sync":
+                    requireUnlockedOwner();
+                    if (args.length != 2) throw new IllegalArgumentException("Usage: video-sync WS");
+                    workspace(args[1]).requestVideoSync();
+                    return json(new JSONObject().put("requested", true));
                 case "launch": {
                     requireUnlockedOwner();
                     Workspace ws;
@@ -425,6 +553,33 @@ public final class Main {
             }
         }
 
+        private Map<String, ResolveInfo> launcherComponents() {
+            Intent query = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+            Map<String, ResolveInfo> results = new LinkedHashMap<>();
+            for (ResolveInfo info : packages.queryIntentActivities(query, PackageManager.ResolveInfoFlags.of(0))) {
+                if (info.activityInfo == null || !info.activityInfo.exported || !info.activityInfo.enabled) continue;
+                ComponentName component = new ComponentName(info.activityInfo.packageName, info.activityInfo.name);
+                String name = component.flattenToShortString();
+                if (name.matches(COMPONENT)) results.put(name, info);
+            }
+            return results;
+        }
+
+        private JSONArray apps() {
+            record App(String component, String label) { }
+            JSONArray result = new JSONArray();
+            launcherComponents().entrySet().stream().map(entry -> {
+                CharSequence value = entry.getValue().loadLabel(packages);
+                String label = value == null ? entry.getKey() : value.toString();
+                return new App(entry.getKey(), label.substring(0, Math.min(label.length(), 256)));
+            }).sorted(Comparator.comparing(App::label, String.CASE_INSENSITIVE_ORDER).thenComparing(App::component))
+                    .limit(1000).forEach(item -> {
+                        try { result.put(new JSONObject().put("component", item.component()).put("label", item.label())); }
+                        catch (org.json.JSONException e) { throw new IllegalStateException(e); }
+                    });
+            return result;
+        }
+
         private Workspace resolveOptionalWorkspace(String[] args, int baseArity, String usage) {
             if (args.length == baseArity) return workspace(DEFAULT_WORKSPACE);
             if (args.length == baseArity + 1) return workspace(args[baseArity]);
@@ -434,7 +589,7 @@ public final class Main {
         private JSONObject baseSystemStatus() throws Exception {
             Display primary = displays.getDisplay(Display.DEFAULT_DISPLAY);
             return new JSONObject()
-                    .put("bridge_version", "p0b")
+                    .put("bridge_version", "p1")
                     .put("primary_logical_display_state", primary == null ? JSONObject.NULL : primary.getState())
                     .put("interactive", power.isInteractive())
                     .put("user_id", user())

@@ -1,0 +1,401 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"crypto/subtle"
+	"embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"log"
+	"mime"
+	"net"
+	"net/http"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/pion/webrtc/v4"
+)
+
+//go:embed web/*
+var webFiles embed.FS
+
+const cookieName = "__Host-abolt"
+const streamLease = 20 * time.Second
+const loginDuration = 7 * 24 * time.Hour
+
+var tabPattern = regexp.MustCompile(`^[a-f0-9]{32}$`)
+
+type console struct {
+	ctx context.Context
+	bridge bridge
+	api *webrtc.API
+	address, fingerprint string
+	mu sync.Mutex // Protects pairing, peer ownership and stream state.
+	controlMu sync.Mutex // Keeps input actions ordered without blocking revoke and lease requests.
+	code, token string
+	codeExpiry, tokenExpiry time.Time
+	tries int
+	stream *stream
+	pending *offerTicket
+	stopped map[streamRef]time.Time // Short-lived tombstones for stop/offer HTTP reordering.
+}
+
+func newConsole(ctx context.Context, b bridge, ip net.IP, addr, fingerprint string) (*console, error) {
+	settings := webrtc.SettingEngine{}
+	settings.SetLite(true)
+	settings.SetIncludeLoopbackCandidate(ip.IsLoopback())
+	settings.SetIPFilter(func(candidate net.IP) bool { return candidate.Equal(ip) })
+	settings.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4})
+	if err := settings.SetEphemeralUDPPortRange(41000, 41015); err != nil { return nil, err }
+	// The bridge produces only constrained-baseline H.264. Advertising the default
+	// VP8/VP9/AV1 codecs can leave a valid SDP answer with no usable screen track.
+	media := &webrtc.MediaEngine{}
+	if err := media.RegisterCodec(webrtc.RTPCodecParameters{
+		RTPCodecCapability: h264Codec, PayloadType: 102,
+	}, webrtc.RTPCodecTypeVideo); err != nil { return nil, err }
+	return &console{ctx: ctx, bridge: b, address: addr, fingerprint: fingerprint,
+		api: webrtc.NewAPI(webrtc.WithMediaEngine(media), webrtc.WithSettingEngine(settings)),
+		stopped: make(map[streamRef]time.Time)}, nil
+}
+
+func socketUID(conn *net.UnixConn) (uint32, error) {
+	fd, err := conn.SyscallConn()
+	if err != nil { return 0, err }
+	var peer *syscall.Ucred
+	var peerErr error
+	if err := fd.Control(func(s uintptr) {
+		peer, peerErr = syscall.GetsockoptUcred(int(s), syscall.SOL_SOCKET, syscall.SO_PEERCRED)
+	}); err != nil { return 0, err }
+	if peerErr != nil { return 0, peerErr }
+	if peer == nil { return 0, errors.New("missing local peer credentials") }
+	return peer.Uid, nil
+}
+
+func localClient(command string) error {
+	conn, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: pairSocket, Net: "unix"})
+	if err != nil { return fmt.Errorf("local console unavailable: %w", err) }
+	defer conn.Close()
+	uid, err := socketUID(conn)
+	if err != nil || uid != agentUID { return errors.New("invalid local console peer") }
+	conn.SetDeadline(time.Now().Add(3*time.Second))
+	if _, err := fmt.Fprintln(conn, command); err != nil { return err }
+	b, err := io.ReadAll(io.LimitReader(conn, 4096))
+	if err != nil { return err }
+	if len(b) == 0 { return errors.New("local console did not respond") }
+	if strings.HasPrefix(string(b), "error: ") { return errors.New(strings.TrimSpace(string(b))) }
+	_, err = fmt.Print(string(b))
+	return err
+}
+
+func (s *console) localCommands(ln *net.UnixListener) {
+	for {
+		c, err := ln.AcceptUnix()
+		if err != nil { return }
+		s.handleLocal(c)
+	}
+}
+
+func (s *console) handleLocal(c *net.UnixConn) {
+	defer c.Close()
+	uid, err := socketUID(c)
+	if err != nil || uid != 0 { return }
+	c.SetDeadline(time.Now().Add(3*time.Second))
+	cmd, err := bufio.NewReaderSize(c, 32).ReadSlice('\n')
+	if err != nil { return }
+	switch string(cmd) {
+	case "pair\n":
+		code, err := randomHex(5)
+		if err != nil { fmt.Fprintln(c, "error: could not generate pairing code"); return }
+		s.mu.Lock()
+		s.code, s.codeExpiry, s.tries = code, time.Now().Add(5*time.Minute), 0
+		s.mu.Unlock()
+		fmt.Fprintf(c, "URL: https://%s\nTLS SHA-256: %s\nPairing code (one use, 5 min): %s-%s\n",
+			s.address, s.fingerprint, code[:5], code[5:])
+	case "unpair\n":
+		s.mu.Lock()
+		s.token, s.code = "", ""
+		s.cancelOfferLocked()
+		s.stopStreamLocked()
+		s.mu.Unlock()
+		fmt.Fprintln(c, "Browser session revoked.")
+	default:
+		fmt.Fprintln(c, "error: unknown local management command")
+	}
+}
+
+func (s *console) routes() http.Handler {
+	mux := http.NewServeMux()
+	web, _ := fs.Sub(webFiles, "web")
+	for _, name := range []string{"index.html", "app.js", "app.css"} {
+		path := "/" + name
+		if name == "index.html" { path = "/{$}" }
+		mux.HandleFunc("GET "+path, func(w http.ResponseWriter, r *http.Request) {
+			data, err := fs.ReadFile(web, name)
+			if err != nil { http.NotFound(w, r); return }
+			kind := map[string]string{"index.html":"text/html", "app.js":"text/javascript", "app.css":"text/css"}[name]
+			w.Header().Set("Content-Type", kind+"; charset=utf-8")
+			w.Write(data)
+		})
+	}
+	mux.HandleFunc("POST /api/pair", s.pair)
+	mux.HandleFunc("GET /api/session", s.session)
+	mux.HandleFunc("GET /api/status", s.readBridge("status"))
+	mux.HandleFunc("GET /api/apps", s.readBridge("apps"))
+	mux.HandleFunc("POST /api/offer", s.offer)
+	mux.HandleFunc("POST /api/lease", s.lease)
+	mux.HandleFunc("POST /api/stop", s.stop)
+	mux.HandleFunc("POST /api/control", s.control)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; media-src 'self' blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		if r.Host != s.address { writeError(w, http.StatusMisdirectedRequest, "Use the address printed by abolt pair"); return }
+		if r.Method == http.MethodPost {
+			kind, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+			if r.Header.Get("Origin") != "https://"+s.address || kind != "application/json" {
+				writeError(w, http.StatusForbidden, "Same-origin JSON required"); return
+			}
+		}
+		mux.ServeHTTP(w, r)
+	})
+}
+
+func writeJSON(w http.ResponseWriter, status int, value any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(value)
+}
+
+func writeError(w http.ResponseWriter, status int, err string) { writeJSON(w, status, map[string]string{"error":err}) }
+
+func readJSON(w http.ResponseWriter, r *http.Request, max int64, value any) bool {
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, max))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(value); err != nil { writeError(w, 400, "Invalid JSON request"); return false }
+	if err := decoder.Decode(new(any)); err != io.EOF { writeError(w, 400, "Invalid JSON request"); return false }
+	return true
+}
+
+func (s *console) authorized(r *http.Request) bool {
+	c, err := r.Cookie(cookieName)
+	return err == nil && s.token != "" && time.Now().Before(s.tokenExpiry) &&
+		subtle.ConstantTimeCompare([]byte(c.Value), []byte(s.token)) == 1
+}
+
+func (s *console) guard(w http.ResponseWriter, r *http.Request) bool {
+	if s.authorized(r) { return true }
+	writeError(w, 401, "Pair this browser first")
+	return false
+}
+
+func (s *console) pair(w http.ResponseWriter, r *http.Request) {
+	var req struct{ Code string `json:"code"` }
+	if !readJSON(w, r, 256, &req) { return }
+	code := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(req.Code), "-", ""))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.code == "" || time.Now().After(s.codeExpiry) || s.tries >= 8 {
+		writeError(w, 403, "Generate a fresh pairing code on the phone"); return
+	}
+	s.tries++
+	if subtle.ConstantTimeCompare([]byte(code), []byte(s.code)) != 1 {
+		writeError(w, 403, "Incorrect pairing code"); return
+	}
+	token, err := randomHex(32)
+	if err != nil { writeError(w, 500, "Could not create browser session"); return }
+	s.code, s.token, s.tokenExpiry = "", token, time.Now().Add(loginDuration)
+	s.cancelOfferLocked()
+	s.stopStreamLocked()
+	http.SetCookie(w, &http.Cookie{Name: cookieName, Value: token, Path: "/", Secure: true, HttpOnly: true,
+		SameSite: http.SameSiteStrictMode, MaxAge: int(loginDuration/time.Second)})
+	writeJSON(w, 200, map[string]bool{"paired":true})
+}
+
+func (s *console) session(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	writeJSON(w, 200, map[string]bool{"paired":s.authorized(r)})
+}
+
+func (s *console) readBridge(command string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		s.mu.Lock()
+		allowed := s.guard(w,r)
+		s.mu.Unlock()
+		if !allowed { return }
+		// A slow Android status/app-list call must not prevent stream heartbeats,
+		// cancellation or local unpairing. Recheck authorization before disclosure.
+		data, err := s.bridge.call(r.Context(), command)
+		s.mu.Lock()
+		allowed = s.guard(w,r)
+		s.mu.Unlock()
+		if !allowed { return }
+		if err != nil { reportBridgeError(w,err); return }
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Write(data)
+	}
+}
+
+func (s *console) replyBridge(w http.ResponseWriter, r *http.Request, args ...string) {
+	b, err := s.bridge.call(r.Context(), args...)
+	if err != nil { reportBridgeError(w, err); return }
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Write(b)
+}
+
+func reportBridgeError(w http.ResponseWriter, err error) {
+	var rejected bridgeRejection
+	if errors.As(err, &rejected) { writeError(w, 409, rejected.Error()); return }
+	log.Printf("bridge unavailable: %v", err)
+	writeError(w, 503, "Android bridge unavailable")
+}
+
+func workspaceID(v string) bool { return v == "human" || v == "ai" }
+
+type streamRef struct { Tab string `json:"tab"`; ID string `json:"stream_id"` }
+
+func (s *console) owns(ref streamRef) bool {
+	return s.stream != nil && s.stream.streamRef == ref && !s.stream.closed.Load() && time.Now().Before(s.stream.expires)
+}
+
+func (s *console) lease(w http.ResponseWriter, r *http.Request) {
+	var ref streamRef
+	if !readJSON(w,r,512,&ref) { return }
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.guard(w,r) { return }
+	if !s.owns(ref) { writeError(w, 409, "Stream ended; reconnect to continue"); return }
+	s.stream.expires = time.Now().Add(streamLease)
+	w.WriteHeader(204)
+}
+
+func (s *console) stop(w http.ResponseWriter, r *http.Request) {
+	var ref streamRef
+	if !readJSON(w,r,512,&ref) { return }
+	if !tabPattern.MatchString(ref.Tab) || !tabPattern.MatchString(ref.ID) {
+		writeError(w,400,"Invalid stream reference"); return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.guard(w,r) { return }
+	// On pagehide, /stop can reach us before the in-flight /offer takes the lock.
+	// Remember that reference so a late offer cannot resurrect its encoder.
+	if len(s.stopped) >= 256 {
+		var oldest streamRef
+		var expiry time.Time
+		for previous, until := range s.stopped {
+			if expiry.IsZero() || until.Before(expiry) { oldest, expiry = previous, until }
+		}
+		delete(s.stopped,oldest)
+	}
+	s.stopped[ref] = time.Now().Add(time.Minute)
+	if s.pending != nil && s.pending.streamRef == ref { s.cancelOfferLocked() }
+	if s.stream != nil && s.stream.streamRef == ref { s.stopStreamLocked() }
+	w.WriteHeader(204)
+}
+
+func (s *console) expireStreams(ctx context.Context) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done(): return
+		case now := <-ticker.C:
+			s.mu.Lock()
+			for ref, until := range s.stopped {
+				if !now.Before(until) { delete(s.stopped,ref) }
+			}
+			if s.stream != nil && (s.stream.closed.Load() || now.After(s.stream.expires) || now.After(s.tokenExpiry)) {
+				s.stopStreamLocked()
+			}
+			s.mu.Unlock()
+		}
+	}
+}
+
+func (s *console) close() { s.mu.Lock(); defer s.mu.Unlock(); s.cancelOfferLocked(); s.stopStreamLocked() }
+func (s *console) stopStreamLocked() {
+	if s.stream != nil { s.stream.close(); s.stream = nil }
+}
+
+func (s *console) control(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		streamRef
+		Workspace string `json:"workspace"`
+		Action string `json:"action"`
+		Value string `json:"value"`
+		Geometry string `json:"geometry_id"`
+		Points []int `json:"points"`
+	}
+	if !readJSON(w,r,8192,&req) { return }
+	s.controlMu.Lock()
+	defer s.controlMu.Unlock()
+	s.mu.Lock()
+	if !s.guard(w,r) { s.mu.Unlock(); return }
+	if !s.owns(req.streamRef) || s.stream.workspace != req.Workspace {
+		s.mu.Unlock()
+		writeError(w,409,"Connect to this workspace to control it"); return
+	}
+	activeStream := s.stream
+	var args []string
+	switch req.Action {
+	case "launch":
+		if len(req.Value) == 0 || len(req.Value) > 512 { s.mu.Unlock(); writeError(w,400,"Invalid launcher component"); return }
+		args = []string{"launch-app", req.Workspace, req.Value}
+	case "key":
+		if req.Value != "back" && req.Value != "enter" && req.Value != "delete" && req.Value != "tab" {
+			s.mu.Unlock(); writeError(w,400,"Unsupported key"); return
+		}
+		args = []string{"key", req.Workspace, req.Value}
+	case "text":
+		units := 0
+		for _, ch := range req.Value {
+			units++
+			if ch > 0xffff { units++ }
+		}
+		if units > 1000 { s.mu.Unlock(); writeError(w,400,"Text exceeds 1000 UTF-16 code units"); return }
+		args = []string{"text", req.Workspace, req.Value}
+	case "orient":
+		if req.Value != "portrait" && req.Value != "landscape" { s.mu.Unlock(); writeError(w,400,"Invalid orientation"); return }
+		args = []string{"orient", req.Workspace, req.Value}
+	case "gesture":
+		if req.Geometry != activeStream.source.ID { s.mu.Unlock(); writeError(w,409,"Video geometry changed"); return }
+		if len(req.Points) != 5 { s.mu.Unlock(); writeError(w,400,"Expected X,Y,X,Y,MS"); return }
+		size := activeStream.source.geometry
+		if req.Points[0] < 0 || req.Points[0] >= size.Width || req.Points[2] < 0 || req.Points[2] >= size.Width ||
+			req.Points[1] < 0 || req.Points[1] >= size.Height || req.Points[3] < 0 || req.Points[3] >= size.Height ||
+			req.Points[4] < 0 || req.Points[4] > 700 {
+			s.mu.Unlock(); writeError(w,400,"Gesture is outside the video or exceeds 700 ms"); return
+		}
+		parts := make([]string,5)
+		for i, n := range req.Points { parts[i] = strconv.Itoa(n) }
+		args = []string{"gesture", req.Workspace, req.Geometry, strings.Join(parts,",")}
+	default:
+		s.mu.Unlock(); writeError(w,400,"Unsupported action"); return
+	}
+	s.mu.Unlock()
+	// Bridge actions can take several seconds. Keep the state lock free so a tab can
+	// renew its lease or revoke the session while an app is starting. Stream teardown
+	// closes the RPC transport, and the post-call check suppresses stale replies. The
+	// Android bridge may already be executing a command when that transport closes.
+	ctx, cancel := context.WithCancel(r.Context())
+	stopOnStreamEnd := context.AfterFunc(activeStream.ctx, cancel)
+	defer func() { stopOnStreamEnd(); cancel() }()
+	data, err := s.bridge.call(ctx,args...)
+	s.mu.Lock()
+	stillAuthorized := s.authorized(r) && s.owns(req.streamRef) && s.stream == activeStream
+	s.mu.Unlock()
+	if !stillAuthorized { writeError(w,401,"Browser session or stream ended"); return }
+	if err != nil { reportBridgeError(w,err); return }
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Write(data)
+}

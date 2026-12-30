@@ -1,6 +1,6 @@
 id=abolt
 name=abolt
-version=0.1.0-p0b
-versionCode=2
+version=0.2.0-p1
+versionCode=3
 author=abolt contributors
-description=Android 16 dual virtual display, touch guard, and video/still capture prototype
+description=Android 16 dual virtual displays with paired HTTPS and H.264 WebRTC browser control

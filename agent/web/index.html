@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>abolt · 双屏远控</title>
+  <link rel="stylesheet" href="/app.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header class="masthead"><a href="/" class="brand">abolt<span>.</span></a><span class="tag">Android 远控 / P1</span></header>
+  <main>
+    <section id="pair" class="card pair" hidden>
+      <p class="eyebrow">浏览器配对</p>
+      <h1>连接你的手机</h1>
+      <p>在手机本机执行 <code>abolt pair</code>，核对 HTTPS 证书指纹后，输入一次性配对码。</p>
+      <form id="pair-form">
+        <label for="code">配对码</label>
+        <input id="code" name="code" autocomplete="one-time-code" autocapitalize="none" spellcheck="false" maxlength="20" required placeholder="例如 12345-abcde">
+        <button class="primary" type="submit">配对</button>
+      </form>
+    </section>
+
+    <section id="console" hidden>
+      <div class="console-bar">
+        <div class="switcher" aria-label="选择工作区">
+          <button type="button" data-ws="human" aria-pressed="true">人工屏 <small>human</small></button>
+          <button type="button" data-ws="ai" aria-pressed="false">AI 屏 <small>ai</small></button>
+        </div>
+        <div class="connection"><span id="conn" role="status">等待连接</span><button id="reconnect" type="button">重连</button></div>
+      </div>
+
+      <div class="layout">
+        <section class="viewer" aria-label="虚拟屏画面">
+          <video id="screen" muted autoplay playsinline disablepictureinpicture tabindex="0" aria-label="远控画面，可点击和拖动滑动；聚焦后 Escape 返回、Enter 回车、Backspace 删除"></video>
+          <p id="screen-note" class="screen-note" role="status">等待画面</p>
+          <div class="screen-caption"><span id="device">读取手机状态</span><span id="resolution">—</span></div>
+        </section>
+
+        <aside class="card tools">
+          <section>
+            <h2>应用</h2>
+            <p id="activity">读取工作区状态</p>
+            <label for="app">已安装的可启动应用</label>
+            <div class="row"><select id="app" disabled><option value="">等待应用列表</option></select><button id="refresh" type="button" aria-label="刷新应用列表">刷新</button></div>
+            <button id="launch" class="primary" type="button" disabled>启动到当前屏</button>
+          </section>
+          <section>
+            <h2>按键与方向</h2>
+            <p>点击画面操作，按住拖动滑动。切换方向后等待新画面再点击。</p>
+            <div class="row wrap">
+              <button data-key="back" disabled>返回</button><button data-key="enter" disabled>回车</button>
+              <button data-key="delete" disabled>删除</button><button data-key="tab" disabled>Tab</button>
+            </div>
+            <div class="row wrap"><button data-orient="portrait" disabled>竖屏</button><button data-orient="landscape" disabled>横屏</button></div>
+          </section>
+          <section>
+            <h2>文字输入</h2>
+            <label for="text">先在虚拟屏上点选输入框</label>
+            <textarea id="text" rows="3" maxlength="1000" placeholder="中文、英文或表情"></textarea>
+            <button id="send" type="button" disabled>替换输入框文字</button>
+            <p>支持中文和表情；替换当前输入框全文。密码框及未提供无障碍编辑能力的输入框暂不支持。</p>
+          </section>
+          <p>P1 的两个工作区均由浏览器控制。MCP 和 AI 人工接管将在 P2 接入。</p>
+        </aside>
+      </div>
+    </section>
+    <p id="message" class="message" role="alert" hidden></p>
+    <noscript><p class="message">请启用 JavaScript 后使用浏览器远控台。</p></noscript>
+  </main>
+</body>
+</html>

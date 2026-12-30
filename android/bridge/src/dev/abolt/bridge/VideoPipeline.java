@@ -12,6 +12,7 @@ import org.json.JSONObject;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.ArrayDeque;
 
 /**
  * Per-workspace H.264 hardware encoder bound to a VirtualDisplay input Surface.
@@ -36,6 +37,7 @@ final class VideoPipeline implements AutoCloseable {
     private volatile boolean closed;
     private byte[] codecConfig;
     private byte[] latestKeyFrame;
+    private long latestKeyTimeUs;
     private long framesEncoded;
     private long keyframesEncoded;
     private long bytesEncoded;
@@ -44,6 +46,7 @@ final class VideoPipeline implements AutoCloseable {
     private String lastError;
 
     private SampleCollector activeCollector;
+    private LiveReader liveReader;
 
     VideoPipeline(String workspaceId, int width, int height) throws IOException {
         this.workspaceId = workspaceId;
@@ -55,7 +58,8 @@ final class VideoPipeline implements AutoCloseable {
         format.setInteger(MediaFormat.KEY_FRAME_RATE, DEFAULT_FPS);
         format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, I_FRAME_INTERVAL_SEC);
         format.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, REPEAT_FRAME_AFTER_US);
-        format.setInteger(MediaFormat.KEY_LATENCY, 1);
+        format.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileConstrainedBaseline);
+        format.setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.AVCLevel31);
 
         MediaCodec created = MediaCodec.createEncoderByType(MIME);
         Surface surface = null;
@@ -118,6 +122,69 @@ final class VideoPipeline implements AutoCloseable {
     long frameCount() {
         synchronized (stateLock) {
             return framesEncoded;
+        }
+    }
+
+    record AccessUnit(long timeUs, byte[] data) { }
+
+    LiveReader openLiveReader() throws IOException {
+        synchronized (stateLock) {
+            if (closed || liveReader != null) throw new IOException("Video already has a live reader");
+            liveReader = new LiveReader();
+            if (codecConfig != null && latestKeyFrame != null) {
+                // The cached IDR is usable independently. Skip interframes until the next live IDR.
+                liveReader.queue.add(new AccessUnit(latestKeyTimeUs, withConfig(codecConfig, latestKeyFrame)));
+            }
+        }
+        requestSyncFrame();
+        synchronized (stateLock) { return liveReader; }
+    }
+
+    private static byte[] withConfig(byte[] config, byte[] frame) {
+        byte[] result = new byte[config.length + frame.length];
+        System.arraycopy(config, 0, result, 0, config.length);
+        System.arraycopy(frame, 0, result, config.length, frame.length);
+        return result;
+    }
+
+    final class LiveReader implements AutoCloseable {
+        private final ArrayDeque<AccessUnit> queue = new ArrayDeque<>();
+        private boolean needsKey = true;
+
+        AccessUnit next() throws IOException, InterruptedException {
+            long until = SystemClock.elapsedRealtime() + 400;
+            synchronized (stateLock) {
+                while (!closed && liveReader == this && lastError == null && queue.isEmpty()) {
+                    long remain = until - SystemClock.elapsedRealtime();
+                    if (remain <= 0) return null;
+                    stateLock.wait(remain);
+                }
+                if (closed || liveReader != this || lastError != null) {
+                    throw new IOException(lastError == null ? "Video reader closed" : lastError);
+                }
+                return queue.remove();
+            }
+        }
+
+        private void push(long timeUs, byte[] data, boolean key, byte[] config) {
+            if (queue.size() >= 6) {
+                queue.clear();
+                needsKey = true;
+            }
+            if (key && config != null) {
+                needsKey = false;
+                queue.add(new AccessUnit(timeUs, withConfig(config, data)));
+            } else if (!needsKey) {
+                queue.add(new AccessUnit(timeUs, data));
+            }
+        }
+
+        @Override public void close() {
+            synchronized (stateLock) {
+                if (liveReader == this) liveReader = null;
+                queue.clear();
+                stateLock.notifyAll();
+            }
         }
     }
 
@@ -198,7 +265,7 @@ final class VideoPipeline implements AutoCloseable {
                         out.position(info.offset);
                         out.limit(info.offset + info.size);
                         out.get(data);
-                        onPacket(data, info.flags);
+                        onPacket(data, info.flags, info.presentationTimeUs);
                     }
                 } finally {
                     codec.releaseOutputBuffer(index, false);
@@ -215,7 +282,7 @@ final class VideoPipeline implements AutoCloseable {
         }
     }
 
-    private void onPacket(byte[] data, int flags) {
+    private void onPacket(byte[] data, int flags, long timeUs) {
         boolean isConfig = (flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0;
         boolean isKey = (flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0;
         long now = SystemClock.elapsedRealtime();
@@ -229,12 +296,14 @@ final class VideoPipeline implements AutoCloseable {
             if (isKey) {
                 keyframesEncoded++;
                 latestKeyFrame = data;
+                latestKeyTimeUs = timeUs;
             }
             if (firstFrameElapsed < 0) firstFrameElapsed = now;
             lastFrameElapsed = now;
             if (activeCollector != null) {
                 activeCollector.accept(data, isKey, codecConfig);
             }
+            if (liveReader != null) liveReader.push(timeUs, data, isKey, codecConfig);
             stateLock.notifyAll();
         }
     }
