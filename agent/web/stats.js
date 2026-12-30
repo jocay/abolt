@@ -1,3 +1,5 @@
+const encoderTimeoutMs = 6000;
+
 function show(name, value, digits = 0, suffix = "") {
   const element = document.getElementById(`stat-${name}`);
   const text = Number.isFinite(value) ? value.toFixed(digits) + suffix : "—";
@@ -5,7 +7,8 @@ function show(name, value, digits = 0, suffix = "") {
 }
 
 function delta(current, previous, field) {
-  const diff = current?.[field] - previous?.[field];
+  if (!Number.isFinite(current?.[field]) || !Number.isFinite(previous?.[field])) return NaN;
+  const diff = current[field] - previous[field];
   return diff >= 0 ? diff : NaN;
 }
 
@@ -30,10 +33,21 @@ function updateNetwork(report, previous) {
   show("bitrate", diff("bytesReceived") * 8 / seconds / 1e6, 2);
   show("decode-time", diff("totalDecodeTime") * 1000 / decoded, 1, " ms");
   show("buffer", diff("jitterBufferDelay") * 1000 / diff("jitterBufferEmittedCount"), 1, " ms");
-  // Late packets may decrease the cumulative loss counter.
-  const lost = Math.max(0, video?.packetsLost - previous?.packetsLost);
+  // A missing counter breaks the interval. Never count the whole cumulative
+  // total as new losses when reporting resumes. Late arrivals can lower it.
+  const lost = Number.isFinite(video?.packetsLost) && Number.isFinite(previous?.packetsLost)
+    ? Math.max(0, video.packetsLost - previous.packetsLost) : NaN;
   show("loss", 100 * lost / (diff("packetsReceived") + lost), 1, "%");
   return video;
+}
+
+function showEncoderCounters(video) {
+  show("queue-depth", video?.queue_depth);
+  show("queue-capacity", video?.queue_capacity);
+  show("queue-peak", video?.queue_peak);
+  show("queue-overflows", video?.queue_overflows);
+  show("sync-requests", video?.sync_frame_requests);
+  show("keyframes", video?.keyframes_encoded);
 }
 
 // One sampler per visible panel and live peer. Only Android's existing status
@@ -69,9 +83,11 @@ export function startStats(peer, screen) {
     lastTime = now;
     if (inputCount || now - lastInput > 4000) show("input", inputTime / inputCount, 1, " ms");
     inputCount = inputTime = 0;
-    if (now - lastEncoder > 6000) {
-      encoder = null;
+    if (Number.isFinite(lastEncoder) && now - lastEncoder > encoderTimeoutMs) {
+      // Keep the timestamp to reject further duplicates of this stale sample.
+      lastEncoder = -Infinity;
       show("encode", NaN);
+      showEncoderCounters(null);
     }
     timer = setTimeout(sample, 1000);
   }
@@ -80,10 +96,17 @@ export function startStats(peer, screen) {
   return {
     firstFrame(ms) { show("first", ms, 0, " ms"); },
     encoder(video) {
+      if (!Number.isFinite(video?.elapsed_ms) || !Number.isFinite(video?.frames_encoded) ||
+          video.elapsed_ms < 0 || video.frames_encoded < 0 || video.elapsed_ms === encoder?.elapsed_ms) return;
+      const now = performance.now();
       const elapsed = delta(video, encoder, "elapsed_ms");
-      show("encode", delta(video, encoder, "frames_encoded") * 1000 / elapsed, 1);
+      const frames = delta(video, encoder, "frames_encoded");
+      // Rebase after a restart or long status gap. A repeated timestamp must
+      // neither overwrite the baseline nor extend the freshness deadline.
+      show("encode", elapsed > 0 && now - lastEncoder <= encoderTimeoutMs ? frames * 1000 / elapsed : NaN, 1);
+      showEncoderCounters(video);
       encoder = video;
-      lastEncoder = performance.now();
+      lastEncoder = now;
     },
     sent(event) { sent.set(event, performance.now()); },
     confirmed(event) {

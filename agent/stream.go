@@ -11,9 +11,12 @@ import (
 	"time"
 
 	"github.com/pion/rtcp"
+	"github.com/pion/rtp"
+	"github.com/pion/rtp/codecs"
 	"github.com/pion/webrtc/v4"
-	"github.com/pion/webrtc/v4/pkg/media"
 )
+
+const videoClockRate = 90_000
 
 // Size is the short edge of a 16:9 virtual display, independent of rotation.
 type videoSettings struct {
@@ -41,7 +44,7 @@ func (v videoSettings) codec() webrtc.RTPCodecCapability {
 		level = "20" // 3.2
 	}
 	return webrtc.RTPCodecCapability{
-		MimeType: webrtc.MimeTypeH264, ClockRate: 90000,
+		MimeType: webrtc.MimeTypeH264, ClockRate: videoClockRate,
 		SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e0" + level,
 		RTCPFeedback: []webrtc.RTCPFeedback{{Type: "nack"}, {Type: "nack", Parameter: "pli"}, {Type: "ccm", Parameter: "fir"}},
 	}
@@ -61,7 +64,7 @@ type stream struct {
 	streamRef
 	workspace string
 	pc *webrtc.PeerConnection
-	track *webrtc.TrackLocalStaticSample
+	track *webrtc.TrackLocalStaticRTP
 	source *videoSource
 	expires time.Time // console.mu
 	ctx context.Context
@@ -135,7 +138,7 @@ func (s *console) offer(w http.ResponseWriter, r *http.Request) {
 	p := &stream{streamRef:req.streamRef, workspace:req.Workspace, pc:pc, ctx:live, cancel:stop}
 	committed := false
 	defer func() { if !committed { p.close() } }()
-	p.track, err = webrtc.NewTrackLocalStaticSample(codec, "screen", req.Workspace)
+	p.track, err = webrtc.NewTrackLocalStaticRTP(codec, "screen", req.Workspace)
 	if err != nil { writeError(w,503,"Could not create H.264 track"); return }
 	sender, err := pc.AddTrack(p.track)
 	if err != nil { writeError(w,503,"Could not attach H.264 track"); return }
@@ -303,10 +306,45 @@ func annexBIDR(data []byte) bool {
 	return false
 }
 
+// Pion applies Packetize's sample count after producing the current packets.
+// Advance the clock first so a change of cadence takes effect on this frame.
+type videoPacketizer struct {
+	rtp        rtp.Packetizer
+	frameTicks uint32
+	havePTS    bool
+	lastPTS    int64
+	remainder  int64
+}
+
+func newVideoPacketizer(fps int) *videoPacketizer {
+	return &videoPacketizer{
+		rtp:        rtp.NewPacketizerWithOptions(1200, &codecs.H264Payloader{}, rtp.NewRandomSequencer(), videoClockRate),
+		frameTicks: uint32(videoClockRate / fps),
+		remainder:  500_000, // Round the cumulative microsecond conversion to the nearest tick.
+	}
+}
+
+func (v *videoPacketizer) packetize(pts int64, data []byte) []*rtp.Packet {
+	if v.havePTS {
+		ticks := v.frameTicks
+		delta := pts - v.lastPTS
+		if pts > v.lastPTS && delta > 0 && delta <= 150_000 {
+			scaled := delta*videoClockRate + v.remainder
+			ticks = max(1, uint32(scaled/1_000_000))
+			v.remainder = scaled % 1_000_000
+		} else {
+			// A repeated IDR, a reset PTS or a long idle gap starts a new time base.
+			v.remainder = 500_000
+		}
+		v.rtp.SkipSamples(ticks)
+	}
+	v.havePTS, v.lastPTS = true, pts
+	return v.rtp.Packetize(data, 0)
+}
+
 func (p *stream) sendVideo(b bridge, fps int) {
 	defer p.close()
-	frameDuration := time.Second / time.Duration(fps)
-	var lastPTS int64
+	packetizer := newVideoPacketizer(fps)
 	started := false
 	var lastRequest time.Time
 	for p.ctx.Err() == nil {
@@ -322,14 +360,10 @@ func (p *stream) sendVideo(b bridge, fps int) {
 			continue
 		}
 		if len(data) == 0 { continue }
-		duration := frameDuration
-		if started && pts > lastPTS {
-			delta := pts-lastPTS
-			// After an idle screen or a lost GOP, do not apply that whole pause
-			// to the next interactive frame. Static repeats normally run at 10 Hz.
-			if delta <= 110000 { duration = time.Duration(delta)*time.Microsecond }
+		started = true
+		// TrackLocalStaticRTP supplies the negotiated SSRC and payload type.
+		for _, packet := range packetizer.packetize(pts, data) {
+			if err := p.track.WriteRTP(packet); err != nil { return }
 		}
-		lastPTS, started = pts, true
-		if err := p.track.WriteSample(media.Sample{Data:data, Duration:duration}); err != nil { return }
 	}
 }

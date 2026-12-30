@@ -63,6 +63,7 @@ final class VideoPipeline implements AutoCloseable {
     private long latestKeyNumber;
     private long framesEncoded;
     private long keyframesEncoded;
+    private long syncFrameRequests;
     private long bytesEncoded;
     private long firstFrameElapsed = -1;
     private long lastFrameElapsed = -1;
@@ -84,6 +85,7 @@ final class VideoPipeline implements AutoCloseable {
         format.setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, settings.fps());
         format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, I_FRAME_INTERVAL_SEC);
         format.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, REPEAT_FRAME_AFTER_US);
+        format.setInteger(MediaFormat.KEY_PRIORITY, 0);
         format.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileConstrainedBaseline);
         format.setInteger(MediaFormat.KEY_LEVEL, settings.level());
 
@@ -119,7 +121,10 @@ final class VideoPipeline implements AutoCloseable {
     }
 
     void requestSyncFrame() {
-        if (closed) return;
+        synchronized (stateLock) {
+            if (closed) return;
+            syncFrameRequests++;
+        }
         try {
             Bundle params = new Bundle();
             params.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0);
@@ -175,7 +180,7 @@ final class VideoPipeline implements AutoCloseable {
             liveReader = new LiveReader();
             if (codecConfig != null && latestKeyFrame != null) {
                 // The cached IDR is usable independently. Skip interframes until the next live IDR.
-                liveReader.queue.add(new AccessUnit(latestKeyTimeUs, withConfig(codecConfig, latestKeyFrame)));
+                liveReader.enqueue(new AccessUnit(latestKeyTimeUs, withConfig(codecConfig, latestKeyFrame)));
             }
         }
         requestSyncFrame();
@@ -190,7 +195,12 @@ final class VideoPipeline implements AutoCloseable {
     }
 
     final class LiveReader implements AutoCloseable {
-        private final ArrayDeque<AccessUnit> queue = new ArrayDeque<>();
+        // Keep ~130 ms of headroom across 30/60 FPS. All queue state, including
+        // the counters read by stats(), is protected by the pipeline's stateLock.
+        private final int limit = settings.fps() == 60 ? 8 : 4;
+        private final ArrayDeque<AccessUnit> queue = new ArrayDeque<>(limit);
+        private int peak;
+        private long overflows;
         private boolean needsKey = true;
 
         AccessUnit next() throws IOException, InterruptedException {
@@ -208,18 +218,24 @@ final class VideoPipeline implements AutoCloseable {
             }
         }
 
+        private void enqueue(AccessUnit unit) {
+            queue.add(unit);
+            peak = Math.max(peak, queue.size());
+        }
+
         // Returns true exactly when losing interframes requires a fresh IDR.
         private boolean push(long timeUs, byte[] data, boolean key, byte[] config) {
-            boolean overflow = queue.size() >= 4;
+            boolean overflow = queue.size() >= limit;
             if (overflow) {
+                overflows++;
                 queue.clear();
                 needsKey = true;
             }
             if (key && config != null) {
                 needsKey = false;
-                queue.add(new AccessUnit(timeUs, withConfig(config, data)));
+                enqueue(new AccessUnit(timeUs, withConfig(config, data)));
             } else if (!needsKey) {
-                queue.add(new AccessUnit(timeUs, data));
+                enqueue(new AccessUnit(timeUs, data));
             }
             return overflow && needsKey;
         }
@@ -286,11 +302,18 @@ final class VideoPipeline implements AutoCloseable {
                     .put("elapsed_ms", SystemClock.elapsedRealtime() - startedElapsed)
                     .put("frames_encoded", framesEncoded)
                     .put("keyframes_encoded", keyframesEncoded)
+                    .put("sync_frame_requests", syncFrameRequests)
                     .put("bytes_encoded", bytesEncoded)
                     .put("has_codec_config", codecConfig != null && codecConfig.length > 0)
                     .put("first_frame_ms", firstFrameElapsed < 0 ? JSONObject.NULL : firstFrameElapsed - startedElapsed)
                     .put("last_frame_age_ms", lastFrameElapsed < 0 ? JSONObject.NULL
                             : SystemClock.elapsedRealtime() - lastFrameElapsed);
+            if (liveReader != null) {
+                obj.put("queue_depth", liveReader.queue.size())
+                        .put("queue_capacity", liveReader.limit)
+                        .put("queue_peak", liveReader.peak)
+                        .put("queue_overflows", liveReader.overflows);
+            }
             if (lastError != null) obj.put("last_error", lastError);
             return obj;
         }

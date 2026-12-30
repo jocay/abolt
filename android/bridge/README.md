@@ -30,6 +30,10 @@ P1 的 agent 请求在参数个数之前先发送能力密钥；Root CLI 不发�
 
 虚拟屏以 9∶16 或 16∶9 显示，三档 DPI 分别为 210、280 和 420。切回 `still` 后保留该屏的尺寸和方向。状态中 `video.fps` 和 `video.bitrate` 为配置值，在同一 `geometry_id` 内用 `frames_encoded` 增量除以 `elapsed_ms` 增量并乘 1000 可得到实际编码 FPS。
 
+推流期间 `video` 包含当前队列帧数 `queue_depth`、容量 `queue_capacity`、峰值 `queue_peak` 和溢出次数 `queue_overflows`。这些值随实时读取器重建而重置。`sync_frame_requests` 统计桥接向编码器请求同步帧的次数，包含调用失败的尝试，重发缓存 IDR 不计入。`keyframes_encoded` 是该编码器已输出的关键帧数。
+
+agent 发送 H.264 前，先将相邻访问单元的 PTS 差值换算为 90 kHz RTP 时钟增量，保留换算余数。同帧分片共用一个时间戳。PTS 重复、回退或间隔超过 150 ms 时按目标帧率推进一帧，随后从新 PTS 继续计时。
+
 一次只提供一条实时视频连接。每个 IDR 随附缓存的 SPS/PPS，静态页可请求关键帧。关闭视频连接时切回 `still` 并释放编码器，虚拟屏和应用任务继续保留。旋转或尺寸变化结束旧流，网页必须重新协商并使用新的 `geometry_id`；坐标直接对应视频首包的逻辑宽高，不能再按 `rotation` 重复旋转。状态中的 `visible_top_activity == null` 仅在已解锁且任务查询成功时用于判断空栈。
 
 网络服务、配对和真机步骤见 [P1 浏览器远控说明](../../docs/p1-browser-control.md)。

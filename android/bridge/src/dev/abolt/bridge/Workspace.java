@@ -250,7 +250,10 @@ final class Workspace implements AutoCloseable {
         }
     }
 
-    record Geometry(int width, int height, int rotation) { }
+    record Geometry(int width, int height, int rotation) {
+        int naturalWidth() { return rotation % 2 == 0 ? width : height; }
+        int naturalHeight() { return rotation % 2 == 0 ? height : width; }
+    }
 
     @SuppressWarnings("deprecation")
     private Geometry geometry() {
@@ -292,46 +295,73 @@ final class Workspace implements AutoCloseable {
         bounceDisplayPower(displayId());
     }
 
+    private enum ResizeIntent { PORTRAIT, LANDSCAPE, QUALITY, RESTORE }
+
     void resize(String orientation) throws Exception {
         synchronized (modeLock) {
             liveDisplay();
             if (!"portrait".equals(orientation) && !"landscape".equals(orientation)) {
                 throw new IllegalArgumentException("Use portrait or landscape");
             }
-            // Resize the existing display so Android relayouts the same tasks in the new orientation.
-            boolean swap = "landscape".equals(orientation) ^ (geometry().rotation % 2 != 0);
-            resizeDisplay(settings, swap);
+            boolean landscape = "landscape".equals(orientation);
+            boolean swap = landscape ^ (geometry().rotation % 2 != 0);
+            boolean previousSwap = naturalWidth > naturalHeight;
+            try {
+                resizeDisplay(settings, swap, landscape ? ResizeIntent.LANDSCAPE : ResizeIntent.PORTRAIT);
+            } catch (Exception e) {
+                restoreDisplay(settings, previousSwap, e);
+                throw e;
+            }
         }
     }
 
     // Both manual rotation and quality changes reuse the display under modeLock.
     // Scaling density with resolution keeps the logical size in dp stable.
-    private void resizeDisplay(VideoPipeline.Settings next, boolean swap) throws Exception {
+    private void resizeDisplay(VideoPipeline.Settings next, boolean swap, ResizeIntent intent) throws Exception {
         int width = swap ? next.longEdge() : next.size();
         int height = swap ? next.size() : next.longEdge();
-        if (width != naturalWidth || height != naturalHeight) {
-            Geometry previous = geometry();
+        // A timed-out resize may still be queued in Android. Supersede it even
+        // when the old geometry is still visible, without waiting for a change.
+        if (intent == ResizeIntent.RESTORE || width != naturalWidth || height != naturalHeight
+                || !matchesTarget(geometry(), next, swap, intent)) {
             synchronized (inputLock) { cancelTouch(); }
             display.resize(width, height, next.dpi());
-            naturalWidth = width;
-            naturalHeight = height;
             long until = SystemClock.elapsedRealtime() + 800;
-            while (SystemClock.elapsedRealtime() < until) {
-                Geometry actual = geometry();
-                if (!actual.equals(previous) && matchesSize(actual, next)) break;
+            while (!matchesTarget(geometry(), next, swap, intent)) {
+                if (SystemClock.elapsedRealtime() >= until) throw new IOException("Virtual display resize timed out");
                 SystemClock.sleep(20);
             }
         }
         syncGeometry();
-        if (!matchesSize(surfaceGeometry, next)) {
-            throw new IOException("Virtual display size did not settle");
+        // Rebinding a Surface may itself cause an application to rotate.
+        if (!matchesTarget(surfaceGeometry, next, swap, intent) ||
+                !matchesTarget(geometry(), next, swap, intent)) {
+            throw new IOException("Virtual display changed during resize");
         }
+        naturalWidth = surfaceGeometry.naturalWidth();
+        naturalHeight = surfaceGeometry.naturalHeight();
         settings = next;
     }
 
-    private static boolean matchesSize(Geometry size, VideoPipeline.Settings settings) {
-        return Math.min(size.width, size.height) == settings.size()
-                && Math.max(size.width, size.height) == settings.longEdge();
+    private static boolean matchesTarget(Geometry size, VideoPipeline.Settings next,
+                                         boolean swap, ResizeIntent intent) {
+        // Manual rotation targets what the browser sees. A quality change or
+        // restoration preserves natural dimensions through app-driven rotation.
+        return switch (intent) {
+            case PORTRAIT -> size.width == next.size() && size.height == next.longEdge();
+            case LANDSCAPE -> size.width == next.longEdge() && size.height == next.size();
+            case QUALITY, RESTORE -> size.naturalWidth() == (swap ? next.longEdge() : next.size())
+                    && size.naturalHeight() == (swap ? next.size() : next.longEdge());
+        };
+    }
+
+    private void restoreDisplay(VideoPipeline.Settings previous, boolean swap, Exception failure) {
+        try {
+            resizeDisplay(previous, swap, ResizeIntent.RESTORE);
+        } catch (Exception restore) {
+            failure.addSuppressed(restore);
+            System.err.printf("abolt display[%s] restore failed: %s%n", workspaceId, restore.getMessage());
+        }
     }
 
     final class LiveVideo implements AutoCloseable {
@@ -381,7 +411,7 @@ final class Workspace implements AutoCloseable {
             boolean swap = naturalWidth > naturalHeight;
             try {
                 if (video != null && !next.equals(previous)) switchMode("still");
-                resizeDisplay(next, swap);
+                resizeDisplay(next, swap, ResizeIntent.QUALITY);
                 switchMode("video");
                 // A delayed event from a closed stream must not match a new
                 // owner, even when there was no change in resolution.
@@ -392,7 +422,12 @@ final class Workspace implements AutoCloseable {
                 return live;
             } catch (Exception e) {
                 try { switchMode("still"); } catch (Exception ignored) { }
-                try { resizeDisplay(previous, swap); } catch (Exception restore) { e.addSuppressed(restore); }
+                if (next.size() != previous.size()) {
+                    restoreDisplay(previous, swap, e);
+                } else {
+                    // A bitrate/FPS-only failure never needs a display resize.
+                    settings = previous;
+                }
                 if (!next.equals(VideoPipeline.Settings.DEFAULT)) {
                     throw new VideoConfigurationException(e);
                 }

@@ -18,7 +18,7 @@ const state = {
   connected: false, connecting: false, frame: false, busy: false, status: null, statusFresh: false,
   retry: null, attempts: 0, blocked: false, lease: null, deadline: null,
   statusTimer: null, statusRequest: null, appsRequest: null, appsLoaded: false, gesture: null,
-  input: null, httpsInput: false, rotating: false, composing: false, commitTimer: null,
+  input: null, rotating: false, composing: false, commitTimer: null,
   video: presets.default, startedAt: 0, firstFrameMs: null, stats: null,
 };
 
@@ -41,7 +41,7 @@ function loadVideo(workspace) {
 }
 
 function videoDraft() {
-  return { size: Number($("size").value), fps: Number($("fps").value), bitrate: $("bitrate").valueAsNumber * 1e6 };
+  return { size: Number($("size").value), fps: Number($("fps").value), bitrate: Math.round($("bitrate").valueAsNumber * 1e6) };
 }
 
 function updateQuality() {
@@ -108,6 +108,9 @@ function friendly(error) {
     "Video configuration failed": "手机无法启动当前画质，请降低分辨率或帧率。",
   };
   if (messages[message]) return messages[message];
+  if (/Virtual display (resize timed out|changed during resize)/.test(message)) {
+    return "虚拟屏未能切换到目标方向，请确认应用是否锁定了方向后重试。";
+  }
   if (message.includes("Text exceeds")) return "输入后的内容不能超过 1000 个 UTF-16 单元。";
   if (message.includes("Unsupported key")) return "手机不支持这个按键，可尝试整段替换。";
   if (message.includes("No supported focused text field")) return "请先点选当前屏的可编辑输入框；密码框和未暴露无障碍编辑能力的输入框暂不支持。";
@@ -310,7 +313,9 @@ async function renewLease(generation) {
   } catch (error) { retryConnection(error, generation); }
 }
 
-async function connect() {
+// HTTPS-only signaling is a single retry. Every independent connection can
+// negotiate a new DataChannel, including after a workspace or quality change.
+async function connect({ httpsOnly = false } = {}) {
   if (!state.paired || state.suspended || state.blocked) return;
   const stopped = disconnect();
   const generation = state.generation;
@@ -337,7 +342,7 @@ async function connect() {
     const peer = new RTCPeerConnection({ iceServers: [] });
     state.peer = peer;
     const transceiver = peer.addTransceiver("video", { direction: "recvonly" });
-    setupInput(peer, generation);
+    setupInput(peer, generation, httpsOnly);
     const capabilities = RTCRtpReceiver.getCapabilities?.("video");
     if (capabilities && transceiver.setCodecPreferences) {
       const h264 = capabilities.codecs.filter((codec) => codec.mimeType.toLowerCase() === "video/h264");
@@ -402,14 +407,13 @@ async function connect() {
   } catch (error) {
     if (generation !== state.generation) return;
     const negotiationFailed = error.name === "OperationError" || error.name === "RTCError";
-    if (state.input?.channel && !state.httpsInput && (error.status === 400 || negotiationFailed)) {
+    if (state.geometry && negotiationFailed && fallbackVideo("浏览器无法协商当前画质")) return;
+    if (state.input?.channel && (error.status === 400 || negotiationFailed)) {
       // Some implementations cannot negotiate SCTP alongside the video track.
       // Retry signaling once without it, before any controls have been sent.
-      state.httpsInput = true;
-      void connect();
+      void connect({ httpsOnly: true });
       return;
     }
-    if (state.geometry && negotiationFailed && fallbackVideo("浏览器无法协商当前画质")) return;
     retryConnection(error, generation);
   } finally {
     if (generation === state.generation) {
@@ -521,17 +525,18 @@ function displayConnection() {
 
 // Keep only a few events in flight, so a slow phone cannot build up seconds of
 // delayed motion. Replies arrive in order. Never resend an unconfirmed input.
-function setupInput(peer, generation) {
-  const pipe = { generation, queue: [], sent: [], channel: null, http: false, timer: null, idle: null };
+function setupInput(peer, generation, httpsOnly) {
+  const pipe = { generation, queue: [], sent: [], channel: null, opened: false, http: false, timer: null, idle: null };
   state.input = pipe;
-  if (state.httpsInput) return;
+  if (httpsOnly) return;
   let channel;
   try { channel = peer.createDataChannel("abolt.input", { ordered: true }); }
-  catch { state.httpsInput = true; return; }
+  catch { return; } // pumpInput can use HTTPS for this peer.
   pipe.channel = channel;
   channel.onopen = () => {
+    if (pipe !== state.input) return;
     pipe.opened = true;
-    if (pipe === state.input && state.connected && !state.rotating) displayConnection();
+    if (state.connected && !state.rotating) displayConnection();
     pumpInput(pipe);
   };
   channel.onmessage = ({ data }) => {
@@ -540,7 +545,13 @@ function setupInput(peer, generation) {
   };
   channel.onclose = () => {
     if (pipe !== state.input) return;
-    if (!pipe.opened && !state.rotating) state.httpsInput = true;
+    if (!pipe.opened && (pipe.http || !pipe.sent.length)) {
+      // No unacknowledged input on SCTP. Preserve working video and let
+      // signaling handle any simultaneous SDP failure before choosing a retry.
+      if (state.connected && !state.rotating) displayConnection();
+      pumpInput(pipe);
+      return;
+    }
     retryConnection(new APIError("输入通道已关闭，正在重新连接。"), generation);
   };
 }
@@ -847,7 +858,10 @@ for (const name of ["quality", "stats"]) {
     syncStats();
   });
 }
-$("preset").addEventListener("change", () => fillQuality(presets[$("preset").value]));
+$("preset").addEventListener("change", () => {
+  const preset = presets[$("preset").value];
+  if (preset) fillQuality(preset);
+});
 for (const name of ["size", "fps", "bitrate"]) $(name).addEventListener("input", updateQuality);
 $("quality").addEventListener("submit", async (event) => {
   event.preventDefault();
@@ -891,7 +905,6 @@ $("app").addEventListener("change", render);
 $("refresh").addEventListener("click", () => void refreshApps());
 $("reconnect").addEventListener("click", () => {
   state.blocked = false;
-  state.httpsInput = false;
   state.attempts = 0;
   showMessage();
   void connect();
