@@ -1,6 +1,7 @@
 const $ = (id) => document.getElementById(id);
 const screen = $("screen");
-const controls = document.querySelectorAll("[data-key], [data-orient], #launch, #send");
+const typing = $("typing");
+const controls = document.querySelectorAll("[data-key], [data-orient]");
 const workspaceButtons = document.querySelectorAll("[data-ws]");
 const state = {
   paired: false, suspended: document.hidden, workspace: "human", tab: "",
@@ -8,6 +9,7 @@ const state = {
   connected: false, connecting: false, frame: false, busy: false, status: null, statusFresh: false,
   retry: null, attempts: 0, blocked: false, lease: null, deadline: null,
   statusTimer: null, statusRequest: null, appsRequest: null, appsLoaded: false, gesture: null,
+  input: null, httpsInput: false, rotating: false, composing: false, commitTimer: null,
 };
 
 class APIError extends Error {
@@ -30,6 +32,8 @@ function friendly(error) {
     "Stream ended; reconnect to continue": "推流已结束，正在重新连接。",
   };
   if (messages[message]) return messages[message];
+  if (message.includes("Text exceeds")) return "输入后的内容不能超过 1000 个 UTF-16 单元。";
+  if (message.includes("Unsupported key")) return "手机不支持这个按键，可尝试整段替换。";
   if (message.includes("No supported focused text field")) return "请先点选当前屏的可编辑输入框；密码框和未暴露无障碍编辑能力的输入框暂不支持。";
   if (/geometry|rotated during gesture/i.test(message)) return "画面方向已变化，正在重新连接。请在新画面出现后重新操作。";
   if (error instanceof TypeError) return "网络请求失败，请确认手机地址、HTTPS 证书和局域网连接。";
@@ -51,6 +55,11 @@ async function api(path, body, { signal, timeout = 20000 } = {}) {
       cache: "no-store",
     });
     const data = response.status === 204 ? null : await response.json();
+    // A pre-upgrade agent could report a stream teardown as a 401. The
+    // next authenticated offer still checks whether pairing really expired.
+    if (response.status === 401 && data?.error === "Browser session or stream ended") {
+      throw new APIError("Stream ended; reconnect to continue", 409);
+    }
     if (!response.ok) throw new APIError(data?.error || `请求失败 (${response.status})`, response.status);
     return data;
   } finally {
@@ -87,6 +96,8 @@ function render() {
   $("console").hidden = !state.paired;
   for (const button of workspaceButtons) button.setAttribute("aria-pressed", String(button.dataset.ws === state.workspace));
   for (const button of controls) button.disabled = !canControl();
+  typing.disabled = !canPoint();
+  $("send").disabled = !canPoint();
   $("launch").disabled = !canControl() || !$("app").value;
   $("refresh").disabled = !state.paired || !!state.appsRequest;
   screen.setAttribute("aria-disabled", String(!canPoint()));
@@ -99,6 +110,7 @@ function render() {
   $("resolution").textContent = state.geometry
     ? `${state.geometry.width} × ${state.geometry.height} · ${state.workspace}` : "—";
   let note = restriction;
+  if (!note && state.rotating) note = "正在切换画面方向";
   if (!note && !state.connected) note = state.suspended ? "画面已暂停" : "等待连接画面";
   if (!note && ws?.visible_top_activity === null) note = "当前屏没有运行中的应用，请从右侧选择并启动。";
   if (!note && !state.frame) note = "等待首帧";
@@ -106,10 +118,24 @@ function render() {
   $("screen-note").hidden = !note;
 }
 
-function clearGesture() {
-  const gesture = state.gesture;
-  state.gesture = null;
-  if (gesture && screen.hasPointerCapture(gesture.pointer)) screen.releasePointerCapture(gesture.pointer);
+function forgetInput() {
+  const pipe = state.input;
+  if (state.gesture && pipe?.channel?.readyState === "open" && !pipe.http) {
+    // Best effort before pagehide/stop. Android also cancels when the video
+    // socket closes, even if this last packet cannot be delivered.
+    try {
+      pipe.channel.send(JSON.stringify({ action: "pointer", geometry_id: state.geometry.geometry_id,
+        value: "cancel", points: state.gesture.sent }));
+    } catch { /* The peer may already be closed. */ }
+  }
+  state.input = null;
+  if (pipe) {
+    clearTimeout(pipe.timer);
+    pipe.idle?.();
+    pipe.sent.length = pipe.queue.length = 0;
+  }
+  clearGesture();
+  resetTyping();
 }
 
 // Release only the exact stream we created, including a still-pending offer.
@@ -129,7 +155,7 @@ function disconnect(beacon = false) {
   clearTimeout(state.lease);
   clearTimeout(state.deadline);
   state.retry = state.lease = state.deadline = null;
-  clearGesture();
+  forgetInput();
   state.abort?.abort();
   state.abort = null;
   const ref = state.ref;
@@ -138,7 +164,7 @@ function disconnect(beacon = false) {
   state.peer = null;
   peer?.close();
   screen.srcObject = null;
-  state.connected = state.connecting = state.frame = state.busy = false;
+  state.connected = state.connecting = state.frame = state.busy = state.rotating = false;
   state.geometry = null;
   render();
   return release(ref, beacon);
@@ -160,6 +186,7 @@ function requirePairing() {
 function retryConnection(error, generation) {
   if (generation !== state.generation) return;
   if (error.status === 401) { requirePairing(); showMessage(friendly(error)); return; }
+  if (state.rotating) { void connect(); return; }
   void disconnect();
   showMessage(friendly(error));
   if (error.status === 409 && /Another tab/.test(error.message)) {
@@ -227,6 +254,7 @@ async function connect() {
     const peer = new RTCPeerConnection({ iceServers: [] });
     state.peer = peer;
     const transceiver = peer.addTransceiver("video", { direction: "recvonly" });
+    setupInput(peer, generation);
     const capabilities = RTCRtpReceiver.getCapabilities?.("video");
     if (capabilities && transceiver.setCodecPreferences) {
       const h264 = capabilities.codecs.filter((codec) => codec.mimeType.toLowerCase() === "video/h264");
@@ -248,13 +276,17 @@ async function connect() {
       if (generation !== state.generation) return;
       state.connected = peer.connectionState === "connected";
       if (state.connected) {
-        $("conn").textContent = "已连接 · WebRTC";
+        displayConnection();
         state.attempts = 0;
         showMessage();
       } else if (["failed", "closed"].includes(peer.connectionState)) {
         retryConnection(new APIError("实时连接中断，正在重新连接。"), generation);
         return;
       } else if (peer.connectionState === "disconnected") {
+        if (state.gesture || state.input?.sent.length || state.rotating) {
+          retryConnection(new APIError("连接已中断，未确认的操作不会重发。"), generation);
+          return;
+        }
         clearGesture();
         $("conn").textContent = "连接暂时中断";
         clearTimeout(state.deadline);
@@ -278,8 +310,18 @@ async function connect() {
     state.deadline = setTimeout(() => retryConnection(new APIError("未收到实时画面，请确认局域网允许 UDP 41000–41015。"), generation), 15000);
     void renewLease(generation);
     updateFrame();
-  } catch (error) { retryConnection(error, generation); }
-  finally { if (generation === state.generation) state.connecting = false; }
+  } catch (error) {
+    if (generation !== state.generation) return;
+    if (state.input?.channel && !state.httpsInput &&
+        (error.status === 400 || error.name === "OperationError" || error.name === "RTCError")) {
+      // Some implementations cannot negotiate SCTP alongside the video track.
+      // Retry signaling once without it, before any controls have been sent.
+      state.httpsInput = true;
+      void connect();
+      return;
+    }
+    retryConnection(error, generation);
+  } finally { if (generation === state.generation) state.connecting = false; }
 }
 
 function updateFrame() {
@@ -288,7 +330,7 @@ function updateFrame() {
   if (state.connected && state.frame) {
     clearTimeout(state.deadline);
     state.deadline = null;
-  }
+  } else clearGesture();
   render();
 }
 
@@ -316,7 +358,7 @@ async function refreshStatus() {
         const ws = status.workspaces?.[state.workspace];
         if (generation === state.generation && geometryID && geometryID === state.geometry?.geometry_id &&
             state.connected && (!ws?.geometry_id || ws.geometry_id !== geometryID)) {
-          retryConnection(new APIError("画面尺寸已变化，正在重新连接。"), state.generation);
+          void connect();
         } else if (previousRestriction && !state.connecting && !state.peer && !state.ref && !state.retry && !state.blocked) {
           // Defer until this status request has been retired.
           state.retry = setTimeout(() => { state.retry = null; void connect(); }, 0);
@@ -324,10 +366,11 @@ async function refreshStatus() {
       }
       render();
     } catch (error) {
-      if (request.signal.aborted) return;
+      if (request.signal.aborted || (generation !== state.generation && error.status !== 401)) return;
       state.statusFresh = false;
       clearGesture();
       if (error.status === 401) { requirePairing(); showMessage(friendly(error)); }
+      else if (state.input?.sent.length) retryConnection(error, state.generation);
       else { $("device").textContent = "设备离线或桥接不可用"; render(); }
     } finally {
       if (state.statusRequest === request) {
@@ -363,13 +406,137 @@ async function refreshApps() {
   }
 }
 
+function displayConnection() {
+  $("conn").textContent = state.input?.channel?.readyState === "open"
+    ? "已连接 · WebRTC" : "已连接 · WebRTC 视频 / HTTPS 操作";
+}
+
+// Keep only a few events in flight, so a slow phone cannot build up seconds of
+// delayed motion. Replies arrive in order. Never resend an unconfirmed input.
+function setupInput(peer, generation) {
+  const pipe = { generation, queue: [], sent: [], channel: null, http: false, timer: null, idle: null };
+  state.input = pipe;
+  if (state.httpsInput) return;
+  let channel;
+  try { channel = peer.createDataChannel("abolt.input", { ordered: true }); }
+  catch { state.httpsInput = true; return; }
+  pipe.channel = channel;
+  channel.onopen = () => {
+    pipe.opened = true;
+    if (pipe === state.input && state.connected && !state.rotating) displayConnection();
+    pumpInput(pipe);
+  };
+  channel.onmessage = ({ data }) => {
+    if (pipe !== state.input || pipe.http || !pipe.sent.length) return;
+    acknowledge(pipe, data === "ok" ? null : new APIError(String(data), 409));
+  };
+  channel.onclose = () => {
+    if (pipe !== state.input) return;
+    if (!pipe.opened && !state.rotating) state.httpsInput = true;
+    retryConnection(new APIError("输入通道已关闭，正在重新连接。"), generation);
+  };
+}
+
+function inputTimeout(pipe) {
+  clearTimeout(pipe.timer);
+  if (pipe.sent.length) {
+    pipe.timer = setTimeout(() => {
+      retryConnection(new APIError("手机未确认输入，正在重连。未确认的操作不会重发。"), pipe.generation);
+    }, 5000);
+  }
+}
+
+function acknowledge(pipe, error) {
+  if (state.input !== pipe) return;
+  const event = pipe.sent.shift();
+  pipe.http = false;
+  inputTimeout(pipe);
+  if (error) {
+    if (event.action === "pointer" || error.status !== 409 ||
+        /geometry|Connect to this workspace|Stream ended|bridge unavailable|locally unlocked/i.test(error.message)) {
+      retryConnection(error, pipe.generation);
+      return;
+    }
+    showMessage(friendly(error));
+  } else if ((event.action === "pointer" && event.value === "up") ||
+             (event.action === "key" && (event.value === "back" || event.value === "enter"))) {
+    // Refresh the activity after navigation, not on every move or keystroke.
+    if (!state.statusRequest) {
+      clearTimeout(state.statusTimer);
+      state.statusTimer = setTimeout(() => void refreshStatus(), 250);
+    }
+  }
+  pumpInput(pipe);
+}
+
+function pumpInput(pipe) {
+  if (pipe !== state.input || pipe.http) return;
+  while (pipe.queue.length && pipe.sent.length < 6) {
+    const useChannel = pipe.channel?.readyState === "open";
+    if (!useChannel && pipe.sent.length) return;
+    const event = pipe.queue.shift();
+    pipe.sent.push(event);
+    if (pipe.sent.length === 1) inputTimeout(pipe);
+    if (useChannel) {
+      try { pipe.channel.send(JSON.stringify(event)); }
+      catch { retryConnection(new APIError("发送输入失败，正在重新连接。"), pipe.generation); return; }
+    } else {
+      // Keep HTTPS strictly serial, including when the channel opens mid-request.
+      pipe.http = true;
+      api("/api/control", { ...state.ref, workspace: state.workspace, ...event },
+        { signal: state.abort.signal, timeout: 4500 }).then(
+        () => acknowledge(pipe, null), (error) => acknowledge(pipe, error));
+      return;
+    }
+  }
+  if (!pipe.sent.length && !pipe.queue.length) {
+    pipe.idle?.();
+    pipe.idle = null;
+  }
+}
+
+function sendInput(action, fields) {
+  const pipe = state.input;
+  if (!pipe || !state.geometry || !state.connected) return;
+  const event = { action, geometry_id: state.geometry.geometry_id, ...fields };
+  const tail = pipe.queue.at(-1);
+  if (tail?.action === action && action === "pointer" && tail.value === "move" && event.value === "move") {
+    tail.points = event.points;
+    return;
+  }
+  if (tail?.action === action && action === "scroll") {
+    for (const axis of [2, 3]) event.points[axis] = clampScroll(tail.points[axis] + event.points[axis]);
+    tail.points = event.points;
+    return;
+  }
+  if (pipe.queue.length >= 64) {
+    retryConnection(new APIError("输入积压，已停止本次操作并重新连接。"), pipe.generation);
+    return;
+  }
+  pipe.queue.push(event);
+  pumpInput(pipe);
+}
+
 async function control(action, extra = {}) {
   if (!canControl()) return;
+  if (action === "orient" &&
+      (state.geometry.width > state.geometry.height) === (extra.value === "landscape")) return;
   const generation = state.generation;
+  const pipe = state.input;
   state.busy = true;
   clearGesture();
+  resetTyping();
   render();
   try {
+    if (pipe && (pipe.sent.length || pipe.queue.length)) {
+      await new Promise((resolve) => { pipe.idle = resolve; });
+    }
+    if (generation !== state.generation || !state.connected || !state.statusFresh || deviceRestriction()) return;
+    if (action === "orient") {
+      state.rotating = true;
+      $("conn").textContent = "正在切换方向";
+      render();
+    }
     await api("/api/control", {
       ...state.ref, workspace: state.workspace, action, ...extra,
     }, { signal: state.abort.signal });
@@ -380,11 +547,22 @@ async function control(action, extra = {}) {
   } catch (error) {
     if (generation !== state.generation) return;
     if (error.status === 401) requirePairing();
-    else if (/geometry|rotated during gesture|Connect to this workspace|Stream ended/i.test(error.message)) retryConnection(error, generation);
+    else if (/geometry|rotated during gesture|Connect to this workspace|Stream ended/i.test(error.message)) {
+      retryConnection(error, generation);
+      return;
+    } else if (state.rotating && (!error.status || error.status >= 500)) {
+      // The orientation may have applied even when the response was lost.
+      void connect();
+      return;
+    }
     // Inputs are never replayed after a lost response: they may already have applied.
     showMessage(friendly(error));
   } finally {
-    if (generation === state.generation) { state.busy = false; render(); }
+    if (generation === state.generation) {
+      if (state.rotating) displayConnection();
+      state.rotating = state.busy = false;
+      render();
+    }
   }
 }
 
@@ -402,41 +580,154 @@ function point(event, clamp = false) {
   return [Math.max(0, Math.min(width - 1, Math.floor(x))), Math.max(0, Math.min(height - 1, Math.floor(y)))];
 }
 
+function movePointer(gesture, xy) {
+  if (state.gesture !== gesture) return;
+  gesture.sent = xy;
+  sendInput("pointer", { value: "move", points: xy });
+}
+
+function finishGesture(end) {
+  const gesture = state.gesture;
+  if (!gesture) return;
+  state.gesture = null;
+  cancelAnimationFrame(gesture.raf);
+  clearInterval(gesture.hold);
+  if (screen.hasPointerCapture(gesture.pointer)) screen.releasePointerCapture(gesture.pointer);
+  if (gesture.pipe !== state.input) return;
+  if (end && (gesture.sent[0] !== end[0] || gesture.sent[1] !== end[1])) {
+    // Even a flick that finishes within one animation frame needs a MOVE.
+    sendInput("pointer", { value: "move", points: end });
+  }
+  sendInput("pointer", { value: end ? "up" : "cancel", points: end || gesture.sent });
+}
+
+function clearGesture() { finishGesture(null); }
+
 screen.addEventListener("pointerdown", (event) => {
   if (!event.isPrimary) { clearGesture(); return; }
-  if (event.button !== 0 || state.gesture) return;
+  if (state.gesture || (event.button !== 0 && event.button !== 2)) return;
   const start = point(event);
   if (!start) return;
   event.preventDefault();
-  screen.focus({ preventScroll: true });
-  state.gesture = { pointer: event.pointerId, start, x: event.clientX, y: event.clientY,
-    time: performance.now(), generation: state.generation, geometry: state.geometry.geometry_id };
+  if (event.button === 2) {
+    sendInput("key", { value: "back" });
+    return;
+  }
+  // A real input lets desktop IMEs compose locally. Touching the video on a
+  // phone must not summon a second on-screen keyboard.
+  (event.pointerType === "mouse" ? typing : screen).focus({ preventScroll: true });
   screen.setPointerCapture(event.pointerId);
+  const gesture = { pointer: event.pointerId, pipe: state.input, latest: start, sent: start, raf: null };
+  state.gesture = gesture;
+  gesture.hold = setInterval(() => movePointer(gesture, gesture.latest), 1200);
+  sendInput("pointer", { value: "down", points: start });
 });
-screen.addEventListener("pointerup", (event) => {
+screen.addEventListener("pointermove", (event) => {
   const gesture = state.gesture;
   if (!gesture || gesture.pointer !== event.pointerId) return;
-  let end = point(event, true);
-  clearGesture();
-  if (!end || gesture.generation !== state.generation || gesture.geometry !== state.geometry?.geometry_id) return;
+  const xy = point(event, true);
+  if (!xy || (event.pointerType === "mouse" && !(event.buttons & 1))) { clearGesture(); return; }
   event.preventDefault();
-  const elapsed = performance.now() - gesture.time;
-  const moved = Math.hypot(event.clientX - gesture.x, event.clientY - gesture.y) > 5;
-  if (!moved) end = gesture.start;
-  const duration = !moved && elapsed < 350 ? 0 : Math.max(32, Math.min(700, Math.round(elapsed)));
-  void control("gesture", { geometry_id: gesture.geometry, points: [...gesture.start, ...end, duration] });
+  gesture.latest = xy;
+  if (gesture.raf === null) gesture.raf = requestAnimationFrame(() => {
+    gesture.raf = null;
+    movePointer(gesture, gesture.latest);
+  });
 });
-screen.addEventListener("pointercancel", clearGesture);
-screen.addEventListener("lostpointercapture", clearGesture);
+screen.addEventListener("pointerup", (event) => {
+  if (state.gesture?.pointer !== event.pointerId) return;
+  event.preventDefault();
+  finishGesture(point(event, true));
+});
+for (const name of ["pointercancel", "lostpointercapture"]) screen.addEventListener(name, (event) => {
+  if (state.gesture?.pointer === event.pointerId) clearGesture();
+});
 screen.addEventListener("contextmenu", (event) => event.preventDefault());
 screen.addEventListener("click", () => { if (screen.paused && screen.srcObject) void screen.play().catch(() => {}); });
-screen.addEventListener("keydown", (event) => {
-  if (event.isComposing || event.ctrlKey || event.metaKey || event.altKey || event.repeat) return;
-  const key = { Escape: "back", Backspace: "delete", Enter: "enter" }[event.key];
-  if (key && canControl()) { event.preventDefault(); void control("key", { value: key }); }
+
+function clampScroll(delta) { return Math.max(-8000, Math.min(8000, Math.round(delta))); }
+screen.addEventListener("wheel", (event) => {
+  if (event.ctrlKey || event.metaKey || state.gesture) return;
+  const xy = point(event);
+  if (!xy) return;
+  event.preventDefault();
+  // Thousandths of a mouse notch. Android's positive Y scrolls upwards.
+  const scale = event.deltaMode === 1 ? 1000 / 3 : event.deltaMode === 2 ? 6000 : 10;
+  let dx = event.deltaX, dy = event.deltaY;
+  if (event.shiftKey && !dx) { dx = dy; dy = 0; }
+  const horizontal = clampScroll(dx * scale), vertical = clampScroll(-dy * scale);
+  if (horizontal || vertical) sendInput("scroll", { points: [...xy, horizontal, vertical] });
+}, { passive: false });
+
+const keys = new Map(Object.entries({
+  Escape: "back", Backspace: "delete", Delete: "forward-delete", Enter: "enter", Tab: "tab",
+  ArrowUp: "up", ArrowDown: "down", ArrowLeft: "left", ArrowRight: "right",
+  Home: "home", End: "end", PageUp: "page-up", PageDown: "page-down",
+}));
+
+function insertText(value) {
+  if (!value || !canPoint()) return;
+  if (value.length > 1000) { showMessage("一次最多输入 1000 个 UTF-16 单元。"); return; }
+  sendInput("insert", { value });
+}
+
+function keyboardInput(event) {
+  if (!canPoint() || event.isComposing || state.composing || event.keyCode === 229 || event.altKey) return;
+  const ctrl = event.ctrlKey || event.metaKey;
+  let value = keys.get(event.key);
+  let modifiers = (event.shiftKey ? 1 : 0) | (ctrl ? 2 : 0);
+  if (ctrl) {
+    if (!value && /^[acxyz]$/i.test(event.key)) value = event.key.toLowerCase();
+    // Keep browser shortcuts including Ctrl+V (handled by the paste event).
+    else if (!["left", "right", "up", "down", "home", "end", "delete", "forward-delete"].includes(value)) return;
+  } else if (!value) {
+    // The editing element delivers printable characters through input, so
+    // composition candidates and dead keys are never sent as extra keystrokes.
+    if (event.currentTarget === typing || [...event.key].length !== 1) return;
+    if (!/^[ -~]$/.test(event.key)) { event.preventDefault(); insertText(event.key); return; }
+    value = event.key;
+    modifiers = 0;
+  }
+  event.preventDefault();
+  if (value === "back" && event.repeat) return;
+  sendInput("key", { value, modifiers: value === "back" ? 0 : modifiers });
+}
+
+function resetTyping() {
+  clearTimeout(state.commitTimer);
+  state.composing = false;
+  typing.value = "";
+}
+
+function commitTyping() {
+  if (state.composing) return;
+  const value = typing.value;
+  typing.value = "";
+  if (!canPoint() || document.activeElement !== typing) return;
+  if (/^[ -~]$/.test(value)) sendInput("key", { value });
+  else insertText(value);
+}
+
+for (const target of [screen, typing]) {
+  target.addEventListener("keydown", keyboardInput);
+  target.addEventListener("paste", (event) => {
+    if (!canPoint() || state.composing) return;
+    event.preventDefault();
+    insertText(event.clipboardData?.getData("text/plain"));
+  });
+}
+typing.addEventListener("compositionstart", () => { state.composing = true; });
+typing.addEventListener("compositionend", () => {
+  state.composing = false;
+  // Some IMEs finish with another input event and some do not. Consume the
+  // field once after the commit, regardless of the browser's event ordering.
+  state.commitTimer = setTimeout(commitTyping, 0);
 });
+typing.addEventListener("input", (event) => { if (!event.isComposing) commitTyping(); });
+typing.addEventListener("blur", resetTyping);
 for (const name of ["loadeddata", "playing", "resize"]) screen.addEventListener(name, updateFrame);
 window.addEventListener("resize", clearGesture);
+window.addEventListener("blur", () => { clearGesture(); resetTyping(); });
 
 for (const button of workspaceButtons) button.addEventListener("click", () => {
   if (state.workspace === button.dataset.ws) return;
@@ -447,7 +738,9 @@ for (const button of workspaceButtons) button.addEventListener("click", () => {
   showMessage();
   void connect();
 });
-document.querySelectorAll("[data-key]").forEach((button) => button.addEventListener("click", () => void control("key", { value: button.dataset.key })));
+document.querySelectorAll("[data-key]").forEach((button) => button.addEventListener("click", () => {
+  if (canControl()) sendInput("key", { value: button.dataset.key });
+}));
 document.querySelectorAll("[data-orient]").forEach((button) => button.addEventListener("click", () => void control("orient", { value: button.dataset.orient })));
 $("launch").addEventListener("click", () => void control("launch", { value: $("app").value }));
 $("send").addEventListener("click", () => void control("text", { value: $("text").value }));
@@ -455,6 +748,7 @@ $("app").addEventListener("change", render);
 $("refresh").addEventListener("click", () => void refreshApps());
 $("reconnect").addEventListener("click", () => {
   state.blocked = false;
+  state.httpsInput = false;
   state.attempts = 0;
   showMessage();
   void connect();

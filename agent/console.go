@@ -327,14 +327,79 @@ func (s *console) stopStreamLocked() {
 	if s.stream != nil { s.stream.close(); s.stream = nil }
 }
 
+type inputEvent struct {
+	Action    string `json:"action"`
+	Value     string `json:"value"`
+	Geometry  string `json:"geometry_id"`
+	Points    []int  `json:"points"`
+	Modifiers int    `json:"modifiers"` // bit 0: Shift, bit 1: Ctrl
+}
+
+// The browser never supplies Android key codes or a bridge command line.
+func validKey(key string, modifiers int) bool {
+	if modifiers < 0 || modifiers > 3 { return false }
+	switch key {
+	case "left", "right", "up", "down", "home", "end", "delete", "forward-delete":
+		return true
+	case "enter", "tab", "page-up", "page-down":
+		return modifiers&2 == 0
+	case "back":
+		return modifiers == 0
+	}
+	if len(key) != 1 || key[0] < 32 || key[0] > 126 { return false }
+	return modifiers&2 == 0 || strings.Contains("acvxyz", key)
+}
+
+func validText(value string) bool {
+	units := 0
+	for _, ch := range value {
+		units++
+		if ch > 0xffff { units++ }
+		if units > 1000 { return false }
+	}
+	return true
+}
+
+// Shared by the ordered WebRTC input channel and the HTTPS fallback. Scope all
+// events, including keyboard input, to this particular live display generation.
+func (e inputEvent) arguments(p *stream) ([]string, string) {
+	size := p.source.geometry
+	if e.Geometry != size.ID { return nil, "Video geometry changed" }
+	ws := p.workspace
+	switch e.Action {
+	case "pointer", "scroll":
+		xy := e.Points
+		if len(xy) < 2 || xy[0] < 0 || xy[0] >= size.Width || xy[1] < 0 || xy[1] >= size.Height {
+			return nil, "Coordinates outside the video"
+		}
+		if e.Action == "pointer" {
+			if len(xy) != 2 { return nil, "Expected X,Y" }
+			switch e.Value {
+			case "down", "move", "up", "cancel":
+				return []string{"pointer", ws, size.ID, e.Value, fmt.Sprintf("%d,%d", xy[0], xy[1])}, ""
+			}
+			return nil, "Invalid pointer phase"
+		}
+		if len(xy) != 4 || xy[2] < -8000 || xy[2] > 8000 || xy[3] < -8000 || xy[3] > 8000 {
+			return nil, "Invalid scroll delta"
+		}
+		return []string{"scroll", ws, size.ID, fmt.Sprintf("%d,%d,%d,%d", xy[0], xy[1], xy[2], xy[3])}, ""
+	case "key":
+		if !validKey(e.Value, e.Modifiers) { return nil, "Unsupported key" }
+		return []string{"key", ws, e.Value, strconv.Itoa(e.Modifiers), size.ID}, ""
+	case "insert":
+		if e.Value == "" || !validText(e.Value) { return nil, "Invalid text" }
+		return []string{"insert", ws, e.Value, size.ID}, ""
+	default:
+		return nil, "Unsupported input"
+	}
+}
+
 func (s *console) control(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		streamRef
+		inputEvent
 		Workspace string `json:"workspace"`
-		Action string `json:"action"`
-		Value string `json:"value"`
-		Geometry string `json:"geometry_id"`
-		Points []int `json:"points"`
 	}
 	if !readJSON(w,r,8192,&req) { return }
 	s.controlMu.Lock()
@@ -351,18 +416,21 @@ func (s *console) control(w http.ResponseWriter, r *http.Request) {
 	case "launch":
 		if len(req.Value) == 0 || len(req.Value) > 512 { s.mu.Unlock(); writeError(w,400,"Invalid launcher component"); return }
 		args = []string{"launch-app", req.Workspace, req.Value}
-	case "key":
-		if req.Value != "back" && req.Value != "enter" && req.Value != "delete" && req.Value != "tab" {
-			s.mu.Unlock(); writeError(w,400,"Unsupported key"); return
+	case "pointer", "scroll", "key", "insert":
+		// P1's original four buttons predate geometry-bound keyboard input.
+		if req.Action == "key" && req.Geometry == "" && req.Modifiers == 0 &&
+			(req.Value == "back" || req.Value == "enter" || req.Value == "delete" || req.Value == "tab") {
+			req.Geometry = activeStream.source.ID
 		}
-		args = []string{"key", req.Workspace, req.Value}
+		var problem string
+		args, problem = req.arguments(activeStream)
+		if problem != "" {
+			s.mu.Unlock()
+			if problem == "Video geometry changed" { writeError(w,409,problem) } else { writeError(w,400,problem) }
+			return
+		}
 	case "text":
-		units := 0
-		for _, ch := range req.Value {
-			units++
-			if ch > 0xffff { units++ }
-		}
-		if units > 1000 { s.mu.Unlock(); writeError(w,400,"Text exceeds 1000 UTF-16 code units"); return }
+		if !validText(req.Value) { s.mu.Unlock(); writeError(w,400,"Text exceeds 1000 UTF-16 code units"); return }
 		args = []string{"text", req.Workspace, req.Value}
 	case "orient":
 		if req.Value != "portrait" && req.Value != "landscape" { s.mu.Unlock(); writeError(w,400,"Invalid orientation"); return }
@@ -392,9 +460,13 @@ func (s *console) control(w http.ResponseWriter, r *http.Request) {
 	defer func() { stopOnStreamEnd(); cancel() }()
 	data, err := s.bridge.call(ctx,args...)
 	s.mu.Lock()
-	stillAuthorized := s.authorized(r) && s.owns(req.streamRef) && s.stream == activeStream
+	paired := s.authorized(r)
+	current := s.owns(req.streamRef) && s.stream == activeStream
 	s.mu.Unlock()
-	if !stillAuthorized { writeError(w,401,"Browser session or stream ended"); return }
+	// resize() deliberately closes the old encoder, often before its RPC reply.
+	// Only an invalid cookie is a pairing failure. Never repeat the command.
+	if !paired { writeError(w,401,"Pair this browser first"); return }
+	if !current { writeError(w,409,"Stream ended; reconnect to continue"); return }
 	if err != nil { reportBridgeError(w,err); return }
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Write(data)

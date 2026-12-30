@@ -9,7 +9,7 @@
   <script type="module" src="/app.js"></script>
 </head>
 <body>
-  <header class="masthead"><a href="/" class="brand">abolt<span>.</span></a><span class="tag">Android 远控 / P1</span></header>
+  <header class="masthead"><a href="/" class="brand">abolt<span>.</span></a><span class="tag">Android 远控 / P1.1</span></header>
   <main>
     <section id="pair" class="card pair" hidden>
       <p class="eyebrow">浏览器配对</p>
@@ -33,7 +33,7 @@
 
       <div class="layout">
         <section class="viewer" aria-label="虚拟屏画面">
-          <video id="screen" muted autoplay playsinline disablepictureinpicture tabindex="0" aria-label="远控画面，可点击和拖动滑动；聚焦后 Escape 返回、Enter 回车、Backspace 删除"></video>
+          <video id="screen" muted autoplay playsinline disablepictureinpicture tabindex="0" aria-label="远控画面，支持点击、长按、拖动和滚轮。右键或 Escape 返回。"></video>
           <p id="screen-note" class="screen-note" role="status">等待画面</p>
           <div class="screen-caption"><span id="device">读取手机状态</span><span id="resolution">—</span></div>
         </section>
@@ -48,7 +48,7 @@
           </section>
           <section>
             <h2>按键与方向</h2>
-            <p>点击画面操作，按住拖动滑动。切换方向后等待新画面再点击。</p>
+            <p>左键点击、长按或拖动，滚轮滚动，右键或 Esc 返回。切换方向后，请等新画面出现。</p>
             <div class="row wrap">
               <button data-key="back" disabled>返回</button><button data-key="enter" disabled>回车</button>
               <button data-key="delete" disabled>删除</button><button data-key="tab" disabled>Tab</button>
@@ -56,13 +56,15 @@
             <div class="row wrap"><button data-orient="portrait" disabled>竖屏</button><button data-orient="landscape" disabled>横屏</button></div>
           </section>
           <section>
-            <h2>文字输入</h2>
-            <label for="text">先在虚拟屏上点选输入框</label>
+            <h2>键盘输入</h2>
+            <label for="typing">点击画面后可直接打字，支持方向键、Tab 和连续按键。</label>
+            <input id="typing" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="实时输入 · 支持中文和粘贴" disabled>
+            <p>中文和粘贴内容会插入手机输入框的光标位置，或替换选中文字。</p>
+            <label for="text">整段替换</label>
             <textarea id="text" rows="3" maxlength="1000" placeholder="中文、英文或表情"></textarea>
             <button id="send" type="button" disabled>替换输入框文字</button>
-            <p>支持中文和表情；替换当前输入框全文。密码框及未提供无障碍编辑能力的输入框暂不支持。</p>
+            <p>插入和整段替换仅支持可读取的非密码编辑框，结果限 1000 个 UTF-16 单元。</p>
           </section>
-          <p>P1 的两个工作区均由浏览器控制。MCP 和 AI 人工接管将在 P2 接入。</p>
         </aside>
       </div>
     </section>

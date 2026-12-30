@@ -38,6 +38,7 @@ final class VideoPipeline implements AutoCloseable {
     private byte[] codecConfig;
     private byte[] latestKeyFrame;
     private long latestKeyTimeUs;
+    private long latestKeyNumber;
     private long framesEncoded;
     private long keyframesEncoded;
     private long bytesEncoded;
@@ -100,6 +101,21 @@ final class VideoPipeline implements AutoCloseable {
             codec.setParameters(params);
         } catch (Exception ignored) {
         }
+    }
+
+    void requestLiveSync() {
+        synchronized (stateLock) {
+            if (closed || liveReader == null) return;
+            // A static surface may have stopped producing buffers by the time
+            // ICE connects. Only resend a cached IDR if it is still current.
+            if (latestKeyFrame != null && codecConfig != null && latestKeyNumber == framesEncoded
+                    && liveReader.queue.isEmpty()) {
+                liveReader.push(latestKeyTimeUs, latestKeyFrame, true, codecConfig);
+                stateLock.notifyAll();
+                return;
+            }
+        }
+        requestSyncFrame();
     }
 
     boolean awaitFirstFrame(long timeoutMs) {
@@ -166,8 +182,10 @@ final class VideoPipeline implements AutoCloseable {
             }
         }
 
-        private void push(long timeUs, byte[] data, boolean key, byte[] config) {
-            if (queue.size() >= 6) {
+        // Returns true exactly when losing interframes requires a fresh IDR.
+        private boolean push(long timeUs, byte[] data, boolean key, byte[] config) {
+            boolean overflow = queue.size() >= 4;
+            if (overflow) {
                 queue.clear();
                 needsKey = true;
             }
@@ -177,6 +195,7 @@ final class VideoPipeline implements AutoCloseable {
             } else if (!needsKey) {
                 queue.add(new AccessUnit(timeUs, data));
             }
+            return overflow && needsKey;
         }
 
         @Override public void close() {
@@ -286,6 +305,7 @@ final class VideoPipeline implements AutoCloseable {
         boolean isConfig = (flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0;
         boolean isKey = (flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0;
         long now = SystemClock.elapsedRealtime();
+        boolean resync;
         synchronized (stateLock) {
             if (isConfig) {
                 codecConfig = data;
@@ -297,15 +317,17 @@ final class VideoPipeline implements AutoCloseable {
                 keyframesEncoded++;
                 latestKeyFrame = data;
                 latestKeyTimeUs = timeUs;
+                latestKeyNumber = framesEncoded;
             }
             if (firstFrameElapsed < 0) firstFrameElapsed = now;
             lastFrameElapsed = now;
             if (activeCollector != null) {
                 activeCollector.accept(data, isKey, codecConfig);
             }
-            if (liveReader != null) liveReader.push(timeUs, data, isKey, codecConfig);
+            resync = liveReader != null && liveReader.push(timeUs, data, isKey, codecConfig);
             stateLock.notifyAll();
         }
+        if (resync) requestSyncFrame();
     }
 
     @Override

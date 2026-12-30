@@ -18,6 +18,7 @@ import android.os.SystemClock;
 import android.view.Display;
 import android.view.InputDevice;
 import android.view.InputEvent;
+import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.Surface;
@@ -30,6 +31,7 @@ import org.json.JSONObject;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
+import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.util.List;
 import java.util.UUID;
@@ -46,6 +48,7 @@ final class Workspace implements AutoCloseable {
 
     private final String workspaceId;
     private final HandlerThread captureThread;
+    private final Handler captureHandler;
     private ImageReader reader;
     private final VirtualDisplay display;
     private final String instanceId = UUID.randomUUID().toString();
@@ -66,13 +69,26 @@ final class Workspace implements AutoCloseable {
     private long lastModeSwitchMs = -1;
     private long lastFirstFrameAfterSwitchMs = -1;
 
+    // Lock order is modeLock -> inputLock. Input must never hold modeLock
+    // while waiting for Android to dispatch a gesture or key.
+    private final Object inputLock = new Object();
+    private String inputGeometry;
+    private static final int TOUCH_TIMEOUT_MS = 4000;
+    private final Runnable touchTimeout = this::checkTouchTimeout;
+    private long touchDown = -1, lastTouch;
+    private int touchX, touchY, touchDisplay;
+    private KeyCharacterMap keyboard;
+    private Object inputManager;
+    private Method setDisplayId, injectInputEvent;
+
     Workspace(String workspaceId, DisplayManager displays) throws Exception {
         this.workspaceId = workspaceId;
         this.captureThread = new HandlerThread("abolt-capture-" + workspaceId);
         this.reader = ImageReader.newInstance(WIDTH, HEIGHT, PixelFormat.RGBA_8888, 3);
         this.captureThread.start();
+        this.captureHandler = new Handler(captureThread.getLooper());
         try {
-            reader.setOnImageAvailableListener(this::onFrame, new Handler(captureThread.getLooper()));
+            reader.setOnImageAvailableListener(this::onFrame, captureHandler);
             int flags = DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC
                     | DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
                     | displayFlag("TRUSTED") | displayFlag("SUPPORTS_TOUCH")
@@ -254,9 +270,10 @@ final class Workspace implements AutoCloseable {
     private void syncGeometry() throws Exception {
         Geometry actual = geometry();
         if (actual.equals(surfaceGeometry)) return;
+        endInput();
         ImageReader next = ImageReader.newInstance(actual.width, actual.height, PixelFormat.RGBA_8888, 3);
         try {
-            next.setOnImageAvailableListener(this::onFrame, new Handler(captureThread.getLooper()));
+            next.setOnImageAvailableListener(this::onFrame, captureHandler);
             synchronized (frameLock) {
                 display.setSurface(next.getSurface());
                 if (latest != null) latest.close();
@@ -288,6 +305,7 @@ final class Workspace implements AutoCloseable {
             int width = swap ? HEIGHT : WIDTH, height = swap ? WIDTH : HEIGHT;
             if (width == naturalWidth && height == naturalHeight) return;
             Geometry previous = geometry();
+            synchronized (inputLock) { cancelTouch(); }
             display.resize(width, height, DPI);
             naturalWidth = width;
             naturalHeight = height;
@@ -312,8 +330,6 @@ final class Workspace implements AutoCloseable {
             this.size = surfaceGeometry;
         }
 
-        void requestSyncFrame() { pipeline.requestSyncFrame(); }
-
         VideoPipeline.AccessUnit next() throws Exception {
             synchronized (modeLock) {
                 syncGeometry();
@@ -326,6 +342,7 @@ final class Workspace implements AutoCloseable {
             packets.close();
             synchronized (modeLock) {
                 if (liveOwner != owner) return;
+                endInput();
                 try { switchMode("still"); } catch (Exception e) {
                     System.err.printf("abolt video[%s] cleanup failed: %s%n", workspaceId, e.getMessage());
                 } finally { liveOwner = null; }
@@ -339,8 +356,12 @@ final class Workspace implements AutoCloseable {
             Object owner = new Object();
             try {
                 switchMode("video");
+                // A delayed event from a closed stream must not match a new
+                // owner, even when there was no change in resolution.
+                generation++;
                 LiveVideo live = new LiveVideo(owner, video, video.openLiveReader());
                 liveOwner = owner;
+                synchronized (inputLock) { inputGeometry = live.geometryId; }
                 return live;
             } catch (Exception e) {
                 try { switchMode("still"); } catch (Exception ignored) { }
@@ -351,7 +372,7 @@ final class Workspace implements AutoCloseable {
 
     void requestVideoSync() {
         synchronized (modeLock) {
-            if (video != null && liveOwner != null) video.requestSyncFrame();
+            if (video != null && liveOwner != null) video.requestLiveSync();
         }
     }
 
@@ -483,35 +504,125 @@ final class Workspace implements AutoCloseable {
         gesture(null, x, y, x, y, 0);
     }
 
-    void gesture(String expected, int x, int y, int endX, int endY, int duration) throws Exception {
-        synchronized (modeLock) {
-            int target = liveDisplay();
+    private Geometry inputSize(String expected) {
+        synchronized (inputLock) {
             Geometry size = geometry();
-            if (expected != null && (liveOwner == null || !expected.equals(geometryToken())
-                    || !size.equals(surfaceGeometry))) {
+            if (expected != null && (!expected.equals(inputGeometry) || !size.equals(surfaceGeometry))) {
                 throw new IllegalStateException("Video geometry changed; wait for a new frame");
             }
-            checkPoint(size, x, y);
-            checkPoint(size, endX, endY);
-            if (duration < 0 || duration > 700) throw new IllegalArgumentException("Invalid gesture duration");
-            long down = SystemClock.uptimeMillis();
-            int lastX = x, lastY = y;
-            injectTouch(target, x, y, down, MotionEvent.ACTION_DOWN);
+            return size;
+        }
+    }
+
+    private void endInput() {
+        synchronized (inputLock) {
+            inputGeometry = null;
+            cancelTouch();
+        }
+    }
+
+    // Called under inputLock. Never convert an interrupted drag into a click.
+    private void cancelTouch() {
+        if (touchDown < 0) return;
+        captureHandler.removeCallbacks(touchTimeout);
+        try { injectTouch(touchDisplay, touchX, touchY, touchDown, MotionEvent.ACTION_CANCEL); }
+        catch (Exception ignored) { }
+        touchDown = -1;
+    }
+
+    private void checkTouchTimeout() {
+        synchronized (inputLock) {
+            if (touchDown < 0) return;
+            long remaining = lastTouch + TOUCH_TIMEOUT_MS - SystemClock.uptimeMillis();
+            if (remaining <= 0) cancelTouch();
+            else captureHandler.postDelayed(touchTimeout, remaining);
+        }
+    }
+
+    void pointer(String expected, String phase, int x, int y) throws Exception {
+        synchronized (inputLock) {
+            if (expected != null && !expected.equals(inputGeometry)) {
+                throw new IllegalStateException("Video geometry changed; wait for a new frame");
+            }
+            if ("cancel".equals(phase)) { cancelTouch(); return; }
             try {
-                for (int elapsed = 16; elapsed < duration; elapsed += 16) {
-                    SystemClock.sleep(Math.max(0, down + elapsed - SystemClock.uptimeMillis()));
-                    if (!size.equals(geometry())) throw new IOException("Display rotated during gesture");
-                    lastX = x + (endX - x) * elapsed / duration;
-                    lastY = y + (endY - y) * elapsed / duration;
-                    injectTouch(target, lastX, lastY, down, MotionEvent.ACTION_MOVE);
+                Geometry size = inputSize(expected);
+                checkPoint(size, x, y);
+                int action = switch (phase) {
+                    case "down" -> MotionEvent.ACTION_DOWN;
+                    case "move" -> MotionEvent.ACTION_MOVE;
+                    case "up" -> MotionEvent.ACTION_UP;
+                    default -> throw new IllegalArgumentException("Invalid pointer phase");
+                };
+                if (action == MotionEvent.ACTION_DOWN) {
+                    cancelTouch();
+                    touchDisplay = liveDisplay();
+                    touchDown = SystemClock.uptimeMillis();
+                    captureHandler.postDelayed(touchTimeout, TOUCH_TIMEOUT_MS);
+                } else if (touchDown < 0) {
+                    throw new IllegalStateException("Pointer is no longer pressed");
                 }
-                SystemClock.sleep(Math.max(0, down + duration - SystemClock.uptimeMillis()));
-                if (!size.equals(geometry())) throw new IOException("Display rotated during gesture");
-                injectTouch(target, endX, endY, down, MotionEvent.ACTION_UP);
+                lastTouch = SystemClock.uptimeMillis();
+                // A stationary MOVE also renews a long press without generating jitter.
+                if (action == MotionEvent.ACTION_MOVE && x == touchX && y == touchY) return;
+                touchX = x;
+                touchY = y;
+                injectTouch(touchDisplay, x, y, touchDown, action);
+                if (action == MotionEvent.ACTION_UP) {
+                    captureHandler.removeCallbacks(touchTimeout);
+                    touchDown = -1;
+                }
             } catch (Exception e) {
-                try { injectTouch(target, lastX, lastY, down, MotionEvent.ACTION_CANCEL); } catch (Exception ignored) { }
+                cancelTouch();
                 throw e;
             }
+        }
+    }
+
+    void scroll(String expected, int x, int y, int horizontal, int vertical) throws Exception {
+        synchronized (inputLock) {
+            checkPoint(inputSize(expected), x, y);
+            if (horizontal < -8000 || horizontal > 8000 || vertical < -8000 || vertical > 8000) {
+                throw new IllegalArgumentException("Invalid scroll delta");
+            }
+            int target = liveDisplay();
+            MotionEvent.PointerProperties pointer = new MotionEvent.PointerProperties();
+            pointer.id = 0;
+            pointer.toolType = MotionEvent.TOOL_TYPE_MOUSE;
+            MotionEvent.PointerCoords coords = new MotionEvent.PointerCoords();
+            coords.x = x;
+            coords.y = y;
+            coords.setAxisValue(MotionEvent.AXIS_HSCROLL, horizontal / 1000f);
+            coords.setAxisValue(MotionEvent.AXIS_VSCROLL, vertical / 1000f);
+            long now = SystemClock.uptimeMillis();
+            MotionEvent event = MotionEvent.obtain(now, now, MotionEvent.ACTION_SCROLL,
+                    1, new MotionEvent.PointerProperties[]{pointer}, new MotionEvent.PointerCoords[]{coords},
+                    0, 0, 1, 1, 0, 0, InputDevice.SOURCE_MOUSE, 0);
+            try { inject(event, target); }
+            finally { event.recycle(); }
+        }
+    }
+
+    // Compatibility path for the original CLI and P1 clients. No display or
+    // input lock is held between samples.
+    void gesture(String expected, int x, int y, int endX, int endY, int duration) throws Exception {
+        Geometry size = inputSize(expected);
+        checkPoint(size, x, y);
+        checkPoint(size, endX, endY);
+        if (duration < 0 || duration > 700) throw new IllegalArgumentException("Invalid gesture duration");
+        long down = SystemClock.uptimeMillis();
+        pointer(expected, "down", x, y);
+        try {
+            for (int elapsed = 16; elapsed < duration; elapsed += 16) {
+                SystemClock.sleep(Math.max(0, down + elapsed - SystemClock.uptimeMillis()));
+                pointer(expected, "move", x + (endX - x) * elapsed / duration,
+                        y + (endY - y) * elapsed / duration);
+            }
+            SystemClock.sleep(Math.max(0, down + duration - SystemClock.uptimeMillis()));
+            pointer(expected, "up", endX, endY);
+        } catch (Exception e) {
+            try { pointer(expected, "cancel", x, y); } catch (Exception ignored) { }
+            throw e;
         }
     }
 
@@ -522,19 +633,61 @@ final class Workspace implements AutoCloseable {
     }
 
     void back() throws Exception {
-        key(KeyEvent.KEYCODE_BACK);
+        key("back", 0, null);
     }
 
-    void key(int key) throws Exception {
-        int target = liveDisplay();
-        long now = SystemClock.uptimeMillis();
-        inject(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, key,
-                0, 0, -1, 0, 0, InputDevice.SOURCE_KEYBOARD), target);
-        inject(new KeyEvent(now, SystemClock.uptimeMillis(), KeyEvent.ACTION_UP, key,
-                0, 0, -1, 0, 0, InputDevice.SOURCE_KEYBOARD), target);
+    void key(String value, int modifiers, String expected) throws Exception {
+        if (modifiers < 0 || modifiers > 3) throw new IllegalArgumentException("Invalid modifiers");
+        int meta = 0;
+        if ((modifiers & 1) != 0) meta |= KeyEvent.META_SHIFT_ON | KeyEvent.META_SHIFT_LEFT_ON;
+        if ((modifiers & 2) != 0) meta |= KeyEvent.META_CTRL_ON | KeyEvent.META_CTRL_LEFT_ON;
+        int code = switch (value) {
+            case "back" -> KeyEvent.KEYCODE_BACK;
+            case "enter" -> KeyEvent.KEYCODE_ENTER;
+            case "delete" -> KeyEvent.KEYCODE_DEL;
+            case "forward-delete" -> KeyEvent.KEYCODE_FORWARD_DEL;
+            case "tab" -> KeyEvent.KEYCODE_TAB;
+            case "up" -> KeyEvent.KEYCODE_DPAD_UP;
+            case "down" -> KeyEvent.KEYCODE_DPAD_DOWN;
+            case "left" -> KeyEvent.KEYCODE_DPAD_LEFT;
+            case "right" -> KeyEvent.KEYCODE_DPAD_RIGHT;
+            case "home" -> KeyEvent.KEYCODE_MOVE_HOME;
+            case "end" -> KeyEvent.KEYCODE_MOVE_END;
+            case "page-up" -> KeyEvent.KEYCODE_PAGE_UP;
+            case "page-down" -> KeyEvent.KEYCODE_PAGE_DOWN;
+            default -> KeyEvent.KEYCODE_UNKNOWN;
+        };
+        if (code == KeyEvent.KEYCODE_UNKNOWN) {
+            if (value.length() != 1 || value.charAt(0) < 32 || value.charAt(0) > 126
+                    || ((modifiers & 2) != 0 && !"acvxyz".contains(value))) {
+                throw new IllegalArgumentException("Unsupported key");
+            }
+            if (keyboard == null) keyboard = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD);
+            KeyEvent[] events = keyboard.getEvents(value.toCharArray());
+            // Fold Shift into the printable key so a dropped connection can
+            // never leave a standalone modifier pressed.
+            if (events != null) for (KeyEvent event : events) {
+                if (event.getAction() == KeyEvent.ACTION_DOWN && !KeyEvent.isModifierKey(event.getKeyCode())) {
+                    code = event.getKeyCode();
+                    meta |= event.getMetaState();
+                    break;
+                }
+            }
+            if (code == KeyEvent.KEYCODE_UNKNOWN) throw new IllegalArgumentException("Unsupported key");
+        }
+        synchronized (inputLock) {
+            if (expected != null) inputSize(expected);
+            int target = liveDisplay();
+            long now = SystemClock.uptimeMillis();
+            inject(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, code,
+                    0, meta, KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD), target);
+            inject(new KeyEvent(now, SystemClock.uptimeMillis(), KeyEvent.ACTION_UP, code,
+                    0, meta, KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD), target);
+        }
     }
 
-    void setFocusedText(UiAutomation automation, String text) throws IOException {
+    void setFocusedText(UiAutomation automation, String text, String insertGeometry) throws IOException {
+        if (insertGeometry != null) inputSize(insertGeometry);
         int target = liveDisplay();
         List<AccessibilityWindowInfo> windows = automation.getWindowsOnAllDisplays().get(target);
         if (windows != null) for (AccessibilityWindowInfo window : windows) {
@@ -543,9 +696,35 @@ final class Workspace implements AutoCloseable {
             if (root == null) continue;
             AccessibilityNodeInfo focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
             if (focused == null || !focused.isVisibleToUser() || !focused.isEditable() || focused.isPassword()) continue;
+            int cursor = -1;
+            String replacement = text;
+            if (insertGeometry != null) {
+                if (!focused.refresh() || !focused.isFocused() || focused.isPassword()
+                        || !focused.isEditable() || !focused.isVisibleToUser()) continue;
+                CharSequence current = focused.getText();
+                String previous = current == null || focused.isShowingHintText() ? "" : current.toString();
+                int a = focused.getTextSelectionStart(), b = focused.getTextSelectionEnd();
+                if (current == null && (a != 0 || b != 0)) continue;
+                if (previous.isEmpty() && a <= 0 && b <= 0) a = b = 0;
+                int start = Math.min(a, b), end = Math.max(a, b);
+                if (start < 0 || end > previous.length()) continue;
+                if (previous.length() - (end - start) + text.length() > 1000) {
+                    throw new IOException("Text exceeds 1000 UTF-16 code units");
+                }
+                replacement = previous.substring(0, start) + text + previous.substring(end);
+                cursor = start + text.length();
+                inputSize(insertGeometry);
+            }
             Bundle args = new Bundle();
-            args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text);
-            if (focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) return;
+            args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, replacement);
+            if (!focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) continue;
+            if (cursor >= 0) {
+                Bundle selection = new Bundle();
+                selection.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, cursor);
+                selection.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, cursor);
+                focused.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selection);
+            }
+            return;
         }
         throw new IOException("No supported focused text field on this workspace");
     }
@@ -609,12 +788,17 @@ final class Workspace implements AutoCloseable {
 
     private void inject(InputEvent event, int target) throws Exception {
         if (liveDisplay() != target) throw new IllegalStateException("Target display changed");
-        InputEvent.class.getMethod("setDisplayId", int.class).invoke(event, target);
-        Class<?> input = Class.forName("android.hardware.input.InputManagerGlobal");
-        Object manager = input.getMethod("getInstance").invoke(null);
+        // All callers hold inputLock. Resolve the hidden SDK methods once per
+        // workspace instead of looking them up at pointer sampling frequency.
+        if (inputManager == null) {
+            Class<?> input = Class.forName("android.hardware.input.InputManagerGlobal");
+            setDisplayId = InputEvent.class.getMethod("setDisplayId", int.class);
+            injectInputEvent = input.getMethod("injectInputEvent", InputEvent.class, int.class);
+            inputManager = input.getMethod("getInstance").invoke(null);
+        }
+        setDisplayId.invoke(event, target);
         // Android InputEventInjectionSync.WAIT_FOR_RESULT.
-        if (!(boolean) input.getMethod("injectInputEvent", InputEvent.class, int.class)
-                .invoke(manager, event, 1)) {
+        if (!(boolean) injectInputEvent.invoke(inputManager, event, 1)) {
             throw new IOException("Android rejected input for display " + target);
         }
     }
@@ -667,6 +851,7 @@ final class Workspace implements AutoCloseable {
     @Override
     public void close() {
         synchronized (modeLock) {
+            endInput();
             if (video != null) {
                 try { display.setSurface(null); } catch (Exception ignored) { }
                 video.close();

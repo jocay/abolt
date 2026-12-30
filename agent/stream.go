@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"sync"
@@ -59,7 +61,7 @@ func (s *console) offer(w http.ResponseWriter, r *http.Request) {
 	}
 	if !readJSON(w,r,96<<10,&req) { return }
 	if !tabPattern.MatchString(req.Tab) || !tabPattern.MatchString(req.ID) || !workspaceID(req.Workspace) || !videoOffer(req.SDP) {
-		writeError(w,400,"Expected one receive-only video offer"); return
+		writeError(w,400,"Expected receive-only video and optional input channel"); return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 16*time.Second)
 	ticket := &offerTicket{streamRef:req.streamRef, cancel:cancel}
@@ -96,6 +98,7 @@ func (s *console) offer(w http.ResponseWriter, r *http.Request) {
 	if err != nil { writeError(w,503,"Could not create H.264 track"); return }
 	sender, err := pc.AddTrack(p.track)
 	if err != nil { writeError(w,503,"Could not attach H.264 track"); return }
+	s.acceptInput(p)
 	if err := pc.SetRemoteDescription(webrtc.SessionDescription{Type:webrtc.SDPTypeOffer, SDP:req.SDP}); err != nil {
 		writeError(w,400,"Invalid WebRTC offer"); return
 	}
@@ -115,6 +118,9 @@ func (s *console) offer(w http.ResponseWriter, r *http.Request) {
 	if err != nil { reportBridgeError(w,err); return }
 	pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
 		p.connected.Store(state == webrtc.PeerConnectionStateConnected)
+		if state == webrtc.PeerConnectionStateConnected {
+			go p.syncFrame(s.bridge)
+		}
 		if state == webrtc.PeerConnectionStateFailed || state == webrtc.PeerConnectionStateClosed {
 			// Closing Pion from its own callback would risk waiting on that callback.
 			go p.close()
@@ -139,18 +145,88 @@ func (s *console) offer(w http.ResponseWriter, r *http.Request) {
 }
 
 func videoOffer(sdp string) bool {
-	var media int
-	var recv bool
+	var video, data, recv, inVideo bool
 	for _, raw := range strings.Split(sdp,"\n") {
 		line := strings.TrimSuffix(raw,"\r")
 		if strings.HasPrefix(line,"m=") {
-			media++
 			fields := strings.Fields(line)
-			if media != 1 || len(fields) < 4 || fields[0] != "m=video" || fields[1] == "0" { return false }
+			if len(fields) < 4 || fields[1] == "0" { return false }
+			inVideo = fields[0] == "m=video"
+			switch {
+			case inVideo && !video:
+				video = true
+			case fields[0] == "m=application" && !data && len(fields) == 4 &&
+				fields[2] == "UDP/DTLS/SCTP" && fields[3] == "webrtc-datachannel":
+				data = true
+			default:
+				return false
+			}
+		} else if inVideo {
+			switch line {
+			case "a=recvonly": recv = true
+			case "a=sendrecv", "a=sendonly", "a=inactive": return false
+			}
 		}
-		if media == 1 && line == "a=recvonly" { recv = true }
 	}
-	return media == 1 && recv
+	return video && recv
+}
+
+// The authenticated offer owns exactly one ordered channel. Never block Pion
+// callbacks on Android, and never run queued events on a replacement stream.
+func (s *console) acceptInput(p *stream) {
+	var claimed atomic.Bool
+	p.pc.OnDataChannel(func(dc *webrtc.DataChannel) {
+		if dc.Label() != "abolt.input" || !dc.Ordered() || dc.MaxRetransmits() != nil ||
+			dc.MaxPacketLifeTime() != nil || !claimed.CompareAndSwap(false, true) {
+			go dc.Close()
+			return
+		}
+		queue := make(chan []byte, 16)
+		dc.OnClose(func() { go p.close() })
+		dc.OnMessage(func(msg webrtc.DataChannelMessage) {
+			if !msg.IsString || len(msg.Data) > 8192 { go p.close(); return }
+			select {
+			case <-p.ctx.Done():
+			case queue <- msg.Data:
+			default:
+				// Dropping an UP would leave a pressed pointer. Close to cancel it.
+				go p.close()
+			}
+		})
+		go func() {
+			for {
+				select {
+				case <-p.ctx.Done(): return
+				case raw := <-queue:
+					var event inputEvent
+					if json.Unmarshal(raw, &event) != nil { p.close(); return }
+					reply := s.applyInput(p, event)
+					if p.ctx.Err() != nil { return }
+					if dc.BufferedAmount() > 65536 || dc.SendText(reply) != nil { p.close(); return }
+				}
+			}
+		}()
+	})
+}
+
+// One reply per event gives the client a small sliding window without a full
+// request/response round trip per move. No input data is echoed or logged.
+func (s *console) applyInput(p *stream, event inputEvent) string {
+	s.controlMu.Lock()
+	defer s.controlMu.Unlock()
+	s.mu.Lock()
+	valid := s.stream == p && s.owns(p.streamRef) && s.token != "" && time.Now().Before(s.tokenExpiry)
+	s.mu.Unlock()
+	if !valid || !p.connected.Load() { return "Stream ended; reconnect to continue" }
+	args, problem := event.arguments(p)
+	if problem != "" { return problem }
+	ctx, cancel := context.WithTimeout(p.ctx, 3*time.Second)
+	defer cancel()
+	_, err := s.bridge.call(ctx, args...)
+	if err == nil { return "ok" }
+	var rejected bridgeRejection
+	if errors.As(err, &rejected) { return rejected.Error() }
+	return "Android bridge unavailable"
 }
 
 func (p *stream) syncFrame(b bridge) {
@@ -184,20 +260,26 @@ func (p *stream) sendVideo(b bridge) {
 	defer p.close()
 	var lastPTS int64
 	started := false
-	requested := false
+	var lastRequest time.Time
 	for p.ctx.Err() == nil {
 		pts, data, err := p.source.next()
 		if err != nil { return }
-		if !p.connected.Load() { started, requested = false, false; continue }
-		if !requested {
-			requested = true
-			go p.syncFrame(b)
+		if !p.connected.Load() { started = false; lastRequest = time.Now(); continue }
+		if !started && !annexBIDR(data) {
+			// Heartbeats also reach this path on a completely static display.
+			if time.Since(lastRequest) >= 600*time.Millisecond {
+				lastRequest = time.Now()
+				go p.syncFrame(b)
+			}
+			continue
 		}
-		if len(data) == 0 || (!started && !annexBIDR(data)) { continue }
+		if len(data) == 0 { continue }
 		duration := 33*time.Millisecond
 		if started && pts > lastPTS {
 			delta := pts-lastPTS
-			if delta < 500000 { duration = time.Duration(delta)*time.Microsecond }
+			// After an idle screen or a lost GOP, do not apply that whole pause
+			// to the next interactive frame. Static repeats normally run at 10 Hz.
+			if delta <= 110000 { duration = time.Duration(delta)*time.Microsecond }
 		}
 		lastPTS, started = pts, true
 		if err := p.track.WriteSample(media.Sample{Data:data, Duration:duration}); err != nil { return }

@@ -21,7 +21,6 @@ import android.os.SystemClock;
 import android.os.UserManager;
 import android.system.Os;
 import android.view.Display;
-import android.view.KeyEvent;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -147,8 +146,10 @@ public final class Main {
                     if (count < 1 || count > 5) throw new IOException("Invalid argument count");
                     String[] args = new String[count];
                     for (int i = 0; i < count; i++) args[i] = input.readUTF();
-                    if (agent && !List.of("status", "apps", "launch-app", "gesture", "key", "text",
-                            "orient", "video-sync").contains(args[0])) throw new SecurityException("Command unavailable");
+                    if (agent && !List.of("status", "apps", "launch-app", "gesture", "pointer",
+                            "scroll", "key", "text", "insert", "orient", "video-sync").contains(args[0])) {
+                        throw new SecurityException("Command unavailable");
+                    }
                     response = bridge.dispatch(args);
                     if (response.length > MAX_RESPONSE) throw new IOException("Response is too large");
                     success = true;
@@ -394,24 +395,39 @@ public final class Main {
                             Integer.parseInt(p[2]), Integer.parseInt(p[3]), Integer.parseInt(p[4]));
                     return json(new JSONObject().put("injected", true));
                 }
-                case "key": {
+                case "pointer": {
                     requireUnlockedOwner();
-                    if (args.length != 3) throw new IllegalArgumentException("Usage: key WS back|enter|delete|tab");
-                    int code = switch (args[2]) {
-                        case "back" -> KeyEvent.KEYCODE_BACK;
-                        case "enter" -> KeyEvent.KEYCODE_ENTER;
-                        case "delete" -> KeyEvent.KEYCODE_DEL;
-                        case "tab" -> KeyEvent.KEYCODE_TAB;
-                        default -> throw new IllegalArgumentException("Unsupported key");
-                    };
-                    workspace(args[1]).key(code);
+                    if (args.length != 5) throw new IllegalArgumentException("Invalid pointer");
+                    String[] p = args[4].split(",", -1);
+                    if (p.length != 2) throw new IllegalArgumentException("Invalid pointer coordinates");
+                    workspace(args[1]).pointer(args[2], args[3], Integer.parseInt(p[0]), Integer.parseInt(p[1]));
                     return json(new JSONObject().put("injected", true));
                 }
-                case "text":
+                case "scroll": {
                     requireUnlockedOwner();
-                    if (args.length != 3 || args[2].length() > 1000) throw new IllegalArgumentException("Invalid text");
-                    workspace(args[1]).setFocusedText(automation(), args[2]);
+                    if (args.length != 4) throw new IllegalArgumentException("Invalid scroll");
+                    String[] p = args[3].split(",", -1);
+                    if (p.length != 4) throw new IllegalArgumentException("Invalid scroll coordinates");
+                    workspace(args[1]).scroll(args[2], Integer.parseInt(p[0]), Integer.parseInt(p[1]),
+                            Integer.parseInt(p[2]), Integer.parseInt(p[3]));
                     return json(new JSONObject().put("injected", true));
+                }
+                case "key":
+                    requireUnlockedOwner();
+                    if (args.length != 3 && args.length != 5) throw new IllegalArgumentException("Invalid key");
+                    workspace(args[1]).key(args[2], args.length == 5 ? Integer.parseInt(args[3]) : 0,
+                            args.length == 5 ? args[4] : null);
+                    return json(new JSONObject().put("injected", true));
+                case "text":
+                case "insert": {
+                    requireUnlockedOwner();
+                    boolean insert = "insert".equals(args[0]);
+                    if (args.length != (insert ? 4 : 3) || args[2].length() > 1000) {
+                        throw new IllegalArgumentException("Invalid text");
+                    }
+                    workspace(args[1]).setFocusedText(automation(), args[2], insert ? args[3] : null);
+                    return json(new JSONObject().put("injected", true));
+                }
                 case "orient":
                     requireUnlockedOwner();
                     if (args.length != 3) throw new IllegalArgumentException("Usage: orient WS portrait|landscape");
@@ -589,7 +605,7 @@ public final class Main {
         private JSONObject baseSystemStatus() throws Exception {
             Display primary = displays.getDisplay(Display.DEFAULT_DISPLAY);
             return new JSONObject()
-                    .put("bridge_version", "p1")
+                    .put("bridge_version", "p1.1")
                     .put("primary_logical_display_state", primary == null ? JSONObject.NULL : primary.getState())
                     .put("interactive", power.isInteractive())
                     .put("user_id", user())
