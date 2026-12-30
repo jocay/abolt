@@ -1,8 +1,17 @@
+import { startStats } from "./stats.js";
+
 const $ = (id) => document.getElementById(id);
 const screen = $("screen");
 const typing = $("typing");
 const controls = document.querySelectorAll("[data-key], [data-orient]");
 const workspaceButtons = document.querySelectorAll("[data-ws]");
+const presets = {
+  default: { size: 720, fps: 30, bitrate: 2_000_000 },
+  eco: { size: 540, fps: 30, bitrate: 1_500_000 },
+  balanced: { size: 720, fps: 60, bitrate: 4_000_000 },
+  hd: { size: 1080, fps: 60, bitrate: 8_000_000 },
+};
+const savedVideo = { human: loadVideo("human"), ai: loadVideo("ai") };
 const state = {
   paired: false, suspended: document.hidden, workspace: "human", tab: "",
   generation: 0, peer: null, ref: null, abort: null, geometry: null,
@@ -10,7 +19,72 @@ const state = {
   retry: null, attempts: 0, blocked: false, lease: null, deadline: null,
   statusTimer: null, statusRequest: null, appsRequest: null, appsLoaded: false, gesture: null,
   input: null, httpsInput: false, rotating: false, composing: false, commitTimer: null,
+  video: presets.default, startedAt: 0, firstFrameMs: null, stats: null,
 };
+
+function validVideo(video) {
+  return [540, 720, 1080].includes(video?.size) && [30, 60].includes(video.fps) &&
+    Number.isInteger(video.bitrate) && video.bitrate >= 500_000 && video.bitrate <= 12_000_000 &&
+    video.bitrate % 500_000 === 0;
+}
+
+function sameVideo(a, b) {
+  return a?.size === b.size && a.fps === b.fps && a.bitrate === b.bitrate;
+}
+
+function loadVideo(workspace) {
+  try {
+    const video = JSON.parse(localStorage.getItem(`abolt.video.${workspace}`));
+    if (validVideo(video)) return { size: video.size, fps: video.fps, bitrate: video.bitrate };
+  } catch { /* Storage is optional. */ }
+  return presets.default;
+}
+
+function videoDraft() {
+  return { size: Number($("size").value), fps: Number($("fps").value), bitrate: $("bitrate").valueAsNumber * 1e6 };
+}
+
+function updateQuality() {
+  const draft = videoDraft();
+  $("preset").value = Object.keys(presets).find((name) => sameVideo(draft, presets[name])) ?? "custom";
+  $("apply-quality").disabled = !state.paired || state.suspended || state.busy || state.connecting ||
+    !validVideo(draft) || sameVideo(draft, state.video);
+}
+
+function fillQuality(video) {
+  $("size").value = video.size;
+  $("fps").value = video.fps;
+  $("bitrate").value = video.bitrate / 1e6;
+  updateQuality();
+}
+
+function selectVideo(video, notice = "") {
+  state.video = video;
+  $("target").textContent = `目标 ${video.size}p · ${video.fps} FPS · ${video.bitrate / 1e6} Mbps`;
+  $("quality-notice").textContent = notice;
+  $("quality-notice").hidden = !notice;
+  fillQuality(video);
+}
+
+function fallbackVideo(reason) {
+  if (sameVideo(state.video, presets.default)) return false;
+  const previous = savedVideo[state.workspace];
+  const useDefault = sameVideo(previous, state.video) || sameVideo(previous, presets.default);
+  selectVideo(useDefault ? presets.default : previous,
+    `${reason}，已切回${useDefault ? "默认画质" : "上次可用的画质"}。可重新调整设置。`);
+  void connect();
+  return true;
+}
+
+function syncStats() {
+  if (!$("stats").hidden && state.connected && state.geometry && !state.suspended) {
+    state.stats ??= startStats(state.peer, screen);
+    state.stats.firstFrame(state.firstFrameMs);
+  } else if (state.stats) {
+    state.stats.stop();
+    state.stats = null;
+  }
+}
 
 class APIError extends Error {
   constructor(message, status = 0) { super(message); this.status = status; }
@@ -30,6 +104,8 @@ function friendly(error) {
     "Android bridge unavailable": "Android 桥接暂时离线，恢复后会自动重连。",
     "Another tab is controlling the phone; close it first": "另一个标签页正在控制手机。关闭它后，点击重连。",
     "Stream ended; reconnect to continue": "推流已结束，正在重新连接。",
+    "Invalid video settings": "画质参数超出可用范围，请重新选择。",
+    "Video configuration failed": "手机无法启动当前画质，请降低分辨率或帧率。",
   };
   if (messages[message]) return messages[message];
   if (message.includes("Text exceeds")) return "输入后的内容不能超过 1000 个 UTF-16 单元。";
@@ -94,6 +170,8 @@ function canPoint() {
 function render() {
   $("pair").hidden = state.paired;
   $("console").hidden = !state.paired;
+  updateQuality();
+  syncStats();
   for (const button of workspaceButtons) button.setAttribute("aria-pressed", String(button.dataset.ws === state.workspace));
   for (const button of controls) button.disabled = !canControl();
   typing.disabled = !canPoint();
@@ -166,6 +244,7 @@ function disconnect(beacon = false) {
   screen.srcObject = null;
   state.connected = state.connecting = state.frame = state.busy = state.rotating = false;
   state.geometry = null;
+  state.firstFrameMs = null;
   render();
   return release(ref, beacon);
 }
@@ -187,6 +266,7 @@ function retryConnection(error, generation) {
   if (generation !== state.generation) return;
   if (error.status === 401) { requirePairing(); showMessage(friendly(error)); return; }
   if (state.rotating) { void connect(); return; }
+  if (error.status === 422 && fallbackVideo("当前画质无法启用")) return;
   void disconnect();
   showMessage(friendly(error));
   if (error.status === 409 && /Another tab/.test(error.message)) {
@@ -235,9 +315,12 @@ async function connect() {
   const stopped = disconnect();
   const generation = state.generation;
   const workspace = state.workspace;
+  const video = state.video;
   const abort = new AbortController();
   state.abort = abort;
   state.connecting = true;
+  state.startedAt = performance.now();
+  updateQuality();
   $("conn").textContent = "正在连接";
   try {
     await stopped;
@@ -277,7 +360,6 @@ async function connect() {
       state.connected = peer.connectionState === "connected";
       if (state.connected) {
         displayConnection();
-        state.attempts = 0;
         showMessage();
       } else if (["failed", "closed"].includes(peer.connectionState)) {
         retryConnection(new APIError("实时连接中断，正在重新连接。"), generation);
@@ -301,27 +383,40 @@ async function connect() {
     if (generation !== state.generation) return;
     const ref = { tab: state.tab, stream_id: randomID() };
     state.ref = ref;
-    const answer = await api("/api/offer", { ...ref, workspace, sdp: peer.localDescription.sdp }, { signal: abort.signal });
+    const answer = await api("/api/offer", { ...ref, workspace, video, sdp: peer.localDescription.sdp }, { signal: abort.signal });
     if (generation !== state.generation) { void release(ref); return; }
     if (!answer.geometry_id || !(answer.width > 0 && answer.height > 0)) throw new APIError("服务端返回了无效的画面尺寸");
+    if (!sameVideo(answer.video, video) || Math.min(answer.width, answer.height) !== video.size) {
+      throw new APIError("服务端返回的画质与请求不一致，请更新手机模块。", 422);
+    }
     state.geometry = answer;
     await peer.setRemoteDescription(answer.answer);
     if (generation !== state.generation) return;
-    state.deadline = setTimeout(() => retryConnection(new APIError("未收到实时画面，请确认局域网允许 UDP 41000–41015。"), generation), 15000);
+    state.deadline = setTimeout(() => {
+      if (generation !== state.generation) return;
+      if (state.connected && fallbackVideo("等待当前画质的首帧超时")) return;
+      retryConnection(new APIError("未收到实时画面，请确认局域网允许 UDP 41000–41015。"), generation);
+    }, 15000);
     void renewLease(generation);
     updateFrame();
   } catch (error) {
     if (generation !== state.generation) return;
-    if (state.input?.channel && !state.httpsInput &&
-        (error.status === 400 || error.name === "OperationError" || error.name === "RTCError")) {
+    const negotiationFailed = error.name === "OperationError" || error.name === "RTCError";
+    if (state.input?.channel && !state.httpsInput && (error.status === 400 || negotiationFailed)) {
       // Some implementations cannot negotiate SCTP alongside the video track.
       // Retry signaling once without it, before any controls have been sent.
       state.httpsInput = true;
       void connect();
       return;
     }
+    if (state.geometry && negotiationFailed && fallbackVideo("浏览器无法协商当前画质")) return;
     retryConnection(error, generation);
-  } finally { if (generation === state.generation) state.connecting = false; }
+  } finally {
+    if (generation === state.generation) {
+      state.connecting = false;
+      updateQuality();
+    }
+  }
 }
 
 function updateFrame() {
@@ -330,6 +425,16 @@ function updateFrame() {
   if (state.connected && state.frame) {
     clearTimeout(state.deadline);
     state.deadline = null;
+    if (state.firstFrameMs === null) {
+      state.attempts = 0;
+      state.firstFrameMs = performance.now() - state.startedAt;
+      // Save only a working stream, never the draft or an accepted SDP alone.
+      if (!sameVideo(state.video, savedVideo[state.workspace])) {
+        savedVideo[state.workspace] = state.video;
+        try { localStorage.setItem(`abolt.video.${state.workspace}`, JSON.stringify(state.video)); }
+        catch { /* Keep the in-memory preference if storage is disabled. */ }
+      }
+    }
   } else clearGesture();
   render();
 }
@@ -356,6 +461,9 @@ async function refreshStatus() {
       } else {
         if (!state.appsLoaded) void refreshApps();
         const ws = status.workspaces?.[state.workspace];
+        if (generation === state.generation && geometryID && ws?.geometry_id === geometryID) {
+          state.stats?.encoder(ws.video);
+        }
         if (generation === state.generation && geometryID && geometryID === state.geometry?.geometry_id &&
             state.connected && (!ws?.geometry_id || ws.geometry_id !== geometryID)) {
           void connect();
@@ -449,6 +557,7 @@ function inputTimeout(pipe) {
 function acknowledge(pipe, error) {
   if (state.input !== pipe) return;
   const event = pipe.sent.shift();
+  if (!error) state.stats?.confirmed(event);
   pipe.http = false;
   inputTimeout(pipe);
   if (error) {
@@ -476,6 +585,7 @@ function pumpInput(pipe) {
     if (!useChannel && pipe.sent.length) return;
     const event = pipe.queue.shift();
     pipe.sent.push(event);
+    state.stats?.sent(event);
     if (pipe.sent.length === 1) inputTimeout(pipe);
     if (useChannel) {
       try { pipe.channel.send(JSON.stringify(event)); }
@@ -729,9 +839,42 @@ for (const name of ["loadeddata", "playing", "resize"]) screen.addEventListener(
 window.addEventListener("resize", clearGesture);
 window.addEventListener("blur", () => { clearGesture(); resetTyping(); });
 
+for (const name of ["quality", "stats"]) {
+  const button = $(`${name}-toggle`);
+  button.addEventListener("click", () => {
+    $(name).hidden = !$(name).hidden;
+    button.setAttribute("aria-expanded", String(!$(name).hidden));
+    syncStats();
+  });
+}
+$("preset").addEventListener("change", () => fillQuality(presets[$("preset").value]));
+for (const name of ["size", "fps", "bitrate"]) $(name).addEventListener("input", updateQuality);
+$("quality").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const video = videoDraft();
+  if ($("apply-quality").disabled || !validVideo(video) || sameVideo(video, state.video)) return;
+  const generation = state.generation;
+  const pipe = state.input;
+  state.busy = true;
+  clearGesture();
+  resetTyping();
+  render();
+  if (pipe && (pipe.sent.length || pipe.queue.length)) {
+    await new Promise((resolve) => { pipe.idle = resolve; });
+  }
+  if (generation !== state.generation) return;
+  state.busy = false;
+  state.blocked = false;
+  state.attempts = 0;
+  selectVideo(video);
+  showMessage();
+  void connect();
+});
+
 for (const button of workspaceButtons) button.addEventListener("click", () => {
   if (state.workspace === button.dataset.ws) return;
   state.workspace = button.dataset.ws;
+  selectVideo(savedVideo[state.workspace]);
   try { localStorage.setItem("abolt.workspace", state.workspace); } catch { /* Storage may be disabled. */ }
   state.attempts = 0;
   state.blocked = false;
@@ -805,6 +948,7 @@ async function boot() {
     if (!window.isSecureContext || !window.crypto?.getRandomValues) throw new APIError("请使用手机输出的 HTTPS 地址访问，并核对、信任其证书。");
     state.tab = randomID();
     try { if (localStorage.getItem("abolt.workspace") === "ai") state.workspace = "ai"; } catch { /* Optional preference. */ }
+    selectVideo(savedVideo[state.workspace]);
     const session = await api("/api/session");
     if (session.paired) await startPaired(); else render();
   } catch (error) {

@@ -36,7 +36,7 @@ var tabPattern = regexp.MustCompile(`^[a-f0-9]{32}$`)
 type console struct {
 	ctx context.Context
 	bridge bridge
-	api *webrtc.API
+	settings webrtc.SettingEngine
 	address, fingerprint string
 	mu sync.Mutex // Protects pairing, peer ownership and stream state.
 	controlMu sync.Mutex // Keeps input actions ordered without blocking revoke and lease requests.
@@ -55,14 +55,7 @@ func newConsole(ctx context.Context, b bridge, ip net.IP, addr, fingerprint stri
 	settings.SetIPFilter(func(candidate net.IP) bool { return candidate.Equal(ip) })
 	settings.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4})
 	if err := settings.SetEphemeralUDPPortRange(41000, 41015); err != nil { return nil, err }
-	// The bridge produces only constrained-baseline H.264. Advertising the default
-	// VP8/VP9/AV1 codecs can leave a valid SDP answer with no usable screen track.
-	media := &webrtc.MediaEngine{}
-	if err := media.RegisterCodec(webrtc.RTPCodecParameters{
-		RTPCodecCapability: h264Codec, PayloadType: 102,
-	}, webrtc.RTPCodecTypeVideo); err != nil { return nil, err }
-	return &console{ctx: ctx, bridge: b, address: addr, fingerprint: fingerprint,
-		api: webrtc.NewAPI(webrtc.WithMediaEngine(media), webrtc.WithSettingEngine(settings)),
+	return &console{ctx: ctx, bridge: b, address: addr, fingerprint: fingerprint, settings: settings,
 		stopped: make(map[streamRef]time.Time)}, nil
 }
 
@@ -134,13 +127,15 @@ func (s *console) handleLocal(c *net.UnixConn) {
 func (s *console) routes() http.Handler {
 	mux := http.NewServeMux()
 	web, _ := fs.Sub(webFiles, "web")
-	for _, name := range []string{"index.html", "app.js", "app.css"} {
+	for name, kind := range map[string]string{
+		"index.html": "text/html", "app.css": "text/css",
+		"app.js": "text/javascript", "stats.js": "text/javascript",
+	} {
 		path := "/" + name
 		if name == "index.html" { path = "/{$}" }
 		mux.HandleFunc("GET "+path, func(w http.ResponseWriter, r *http.Request) {
 			data, err := fs.ReadFile(web, name)
 			if err != nil { http.NotFound(w, r); return }
-			kind := map[string]string{"index.html":"text/html", "app.js":"text/javascript", "app.css":"text/css"}[name]
 			w.Header().Set("Content-Type", kind+"; charset=utf-8")
 			w.Write(data)
 		})

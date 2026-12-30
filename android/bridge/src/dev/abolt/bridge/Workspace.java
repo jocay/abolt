@@ -42,17 +42,14 @@ import java.util.concurrent.TimeUnit;
  * capture pipeline ("still" lossless ImageReader vs "video" H.264 MediaCodec Surface).
  */
 final class Workspace implements AutoCloseable {
-    static final int WIDTH = 720;
-    static final int HEIGHT = 1280;
-    static final int DPI = 280;
-
     private final String workspaceId;
     private final HandlerThread captureThread;
     private final Handler captureHandler;
     private ImageReader reader;
     private final VirtualDisplay display;
     private final String instanceId = UUID.randomUUID().toString();
-    private int naturalWidth = WIDTH, naturalHeight = HEIGHT;
+    private VideoPipeline.Settings settings = VideoPipeline.Settings.DEFAULT;
+    private int naturalWidth = settings.size(), naturalHeight = settings.longEdge();
     private Geometry surfaceGeometry;
     private long generation;
 
@@ -84,7 +81,7 @@ final class Workspace implements AutoCloseable {
     Workspace(String workspaceId, DisplayManager displays) throws Exception {
         this.workspaceId = workspaceId;
         this.captureThread = new HandlerThread("abolt-capture-" + workspaceId);
-        this.reader = ImageReader.newInstance(WIDTH, HEIGHT, PixelFormat.RGBA_8888, 3);
+        this.reader = ImageReader.newInstance(naturalWidth, naturalHeight, PixelFormat.RGBA_8888, 3);
         this.captureThread.start();
         this.captureHandler = new Handler(captureThread.getLooper());
         try {
@@ -93,8 +90,8 @@ final class Workspace implements AutoCloseable {
                     | DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
                     | displayFlag("TRUSTED") | displayFlag("SUPPORTS_TOUCH")
                     | displayFlag("DESTROY_CONTENT_ON_REMOVAL");
-            this.display = displays.createVirtualDisplay("abolt-" + workspaceId, WIDTH, HEIGHT, DPI,
-                    reader.getSurface(), flags);
+            this.display = displays.createVirtualDisplay("abolt-" + workspaceId, naturalWidth, naturalHeight,
+                    settings.dpi(), reader.getSurface(), flags);
             if (display == null || displayId() <= Display.DEFAULT_DISPLAY) {
                 if (display != null) display.release();
                 throw new IllegalStateException("Android did not create virtual display for " + workspaceId);
@@ -187,7 +184,8 @@ final class Workspace implements AutoCloseable {
             }
             long t0 = SystemClock.elapsedRealtime();
             if ("video".equals(targetMode)) {
-                VideoPipeline pipeline = new VideoPipeline(workspaceId, surfaceGeometry.width, surfaceGeometry.height);
+                VideoPipeline pipeline = new VideoPipeline(workspaceId, surfaceGeometry.width,
+                        surfaceGeometry.height, settings);
                 try {
                     display.setSurface(pipeline.inputSurface());
                     synchronized (frameLock) {
@@ -259,7 +257,7 @@ final class Workspace implements AutoCloseable {
         Display logical = display.getDisplay();
         Point size = new Point();
         logical.getRealSize(size);
-        if (size.x <= 0 || size.y <= 0 || size.x > 1280 || size.y > 1280) {
+        if (size.x <= 0 || size.y <= 0 || size.x > 1920 || size.y > 1920) {
             throw new IllegalStateException("Unsupported virtual display size on " + workspaceId);
         }
         return new Geometry(size.x, size.y, logical.getRotation());
@@ -302,17 +300,38 @@ final class Workspace implements AutoCloseable {
             }
             // Resize the existing display so Android relayouts the same tasks in the new orientation.
             boolean swap = "landscape".equals(orientation) ^ (geometry().rotation % 2 != 0);
-            int width = swap ? HEIGHT : WIDTH, height = swap ? WIDTH : HEIGHT;
-            if (width == naturalWidth && height == naturalHeight) return;
+            resizeDisplay(settings, swap);
+        }
+    }
+
+    // Both manual rotation and quality changes reuse the display under modeLock.
+    // Scaling density with resolution keeps the logical size in dp stable.
+    private void resizeDisplay(VideoPipeline.Settings next, boolean swap) throws Exception {
+        int width = swap ? next.longEdge() : next.size();
+        int height = swap ? next.size() : next.longEdge();
+        if (width != naturalWidth || height != naturalHeight) {
             Geometry previous = geometry();
             synchronized (inputLock) { cancelTouch(); }
-            display.resize(width, height, DPI);
+            display.resize(width, height, next.dpi());
             naturalWidth = width;
             naturalHeight = height;
             long until = SystemClock.elapsedRealtime() + 800;
-            while (geometry().equals(previous) && SystemClock.elapsedRealtime() < until) SystemClock.sleep(20);
-            syncGeometry();
+            while (SystemClock.elapsedRealtime() < until) {
+                Geometry actual = geometry();
+                if (!actual.equals(previous) && matchesSize(actual, next)) break;
+                SystemClock.sleep(20);
+            }
         }
+        syncGeometry();
+        if (!matchesSize(surfaceGeometry, next)) {
+            throw new IOException("Virtual display size did not settle");
+        }
+        settings = next;
+    }
+
+    private static boolean matchesSize(Geometry size, VideoPipeline.Settings settings) {
+        return Math.min(size.width, size.height) == settings.size()
+                && Math.max(size.width, size.height) == settings.longEdge();
     }
 
     final class LiveVideo implements AutoCloseable {
@@ -350,11 +369,19 @@ final class Workspace implements AutoCloseable {
         }
     }
 
-    LiveVideo openLiveVideo() throws Exception {
+    static final class VideoConfigurationException extends IOException {
+        VideoConfigurationException(Exception cause) { super("Video configuration failed", cause); }
+    }
+
+    LiveVideo openLiveVideo(VideoPipeline.Settings next) throws Exception {
         synchronized (modeLock) {
             if (liveOwner != null) throw new IOException("Workspace already has a browser stream");
             Object owner = new Object();
+            VideoPipeline.Settings previous = settings;
+            boolean swap = naturalWidth > naturalHeight;
             try {
+                if (video != null && !next.equals(previous)) switchMode("still");
+                resizeDisplay(next, swap);
                 switchMode("video");
                 // A delayed event from a closed stream must not match a new
                 // owner, even when there was no change in resolution.
@@ -365,6 +392,10 @@ final class Workspace implements AutoCloseable {
                 return live;
             } catch (Exception e) {
                 try { switchMode("still"); } catch (Exception ignored) { }
+                try { resizeDisplay(previous, swap); } catch (Exception restore) { e.addSuppressed(restore); }
+                if (!next.equals(VideoPipeline.Settings.DEFAULT)) {
+                    throw new VideoConfigurationException(e);
+                }
                 throw e;
             }
         }
@@ -731,16 +762,16 @@ final class Workspace implements AutoCloseable {
 
     JSONObject status(List<?> runningTasks, boolean unlocked) throws Exception {
         Display logical = display.getDisplay();
-        Geometry size = geometry();
         JSONObject result = new JSONObject()
                 .put("workspace_id", workspaceId)
                 .put("display_id", logical.getDisplayId())
                 .put("display_valid", logical.isValid())
-                .put("width", size.width).put("height", size.height).put("dpi", DPI)
-                .put("rotation", size.rotation)
                 .put("virtual_display_state", logical.getState());
         synchronized (modeLock) {
-            result.put("capture_mode", captureMode)
+            Geometry size = geometry();
+            result.put("width", size.width).put("height", size.height).put("dpi", settings.dpi())
+                    .put("rotation", size.rotation)
+                    .put("capture_mode", captureMode)
                     .put("geometry_id", size.equals(surfaceGeometry) ? geometryToken() : JSONObject.NULL)
                     .put("last_mode_switch_ms", lastModeSwitchMs < 0 ? JSONObject.NULL : lastModeSwitchMs)
                     .put("last_first_frame_ms",

@@ -1,6 +1,6 @@
 # P1 Android 桥接
 
-`app_process` 以本机 Root 运行 Java 桥接。桥接同时持有两个独立持久化虚拟屏工作区（`human` 与 `ai`），生命周期独立于 CLI 和浏览器连接。当前仅支持 SDK 36、主用户 0，默认竖屏 720 × 1280、280 dpi，可切换横屏。桥接退出时通过关闭钩子自动恢复物理触控、释放视频编码器与虚拟屏；桥接重启会创建新的显示 ID。P1 新增能力尚待构建和双机验收，P0b 小米 11 的既有验收记录不变。
+`app_process` 以本机 Root 运行 Java 桥接。桥接同时持有两个独立持久化虚拟屏工作区（`human` 与 `ai`），生命周期独立于 CLI 和浏览器连接。当前仅支持 SDK 36、主用户 0，默认竖屏 720 × 1280、280 dpi，可切换横屏。桥接退出时通过关闭钩子自动恢复物理触控、释放视频编码器与虚拟屏。桥接重启会创建新的显示 ID。P1.2 画质调节尚待构建和真机验证。
 
 - **按屏双模式采集（`still` ↔ `video`）**：每个工作区默认为 `still` 模式（`ImageReader` RGBA 读回编码无损 PNG，零视频编码器占用）。执行 `mode <ws> video` 后，通过 `VirtualDisplay.setSurface` 将同一虚拟屏无缝切到硬件 H.264 `MediaCodec`（`video/avc`）输入 Surface，并仅对该虚拟屏 ID 做一次电源翻转以规避 Android 16 SurfaceFlinger 重建虚拟屏后 `powerMode=Off` 及静态页面首帧黑屏问题；切回 `still` 时立即释放 `MediaCodec`。单屏严格互斥：`video` 模式下拒绝 PNG `frame`、提供带 `SPS/PPS + IDR` 缓存的 `video-sample`（Annex-B H.264 码流）；`controls`/`tap`/`back` 在两种模式下均可正常使用。
 - **按屏无障碍控件**：进程内共享单实例 `UiAutomation`（保留现有无障碍服务），按目标工作区 `displayId` 过滤窗口。过滤不可见节点并裁剪至屏幕边界，忽略密码节点的文本与描述，限制树深度与节点预算。自绘界面可能没有可用节点。
@@ -24,7 +24,11 @@ P1 的 agent 请求在参数个数之前先发送能力密钥；Root CLI 不发�
 | `orient WS portrait\|landscape` | 调整虚拟屏尺寸；旧视频和旧坐标随之失效 |
 | `video-sync WS` | agent 请求同步关键帧 |
 
-实时视频使用独立抽象 socket `abolt.video`，仅允许携带能力密钥的 agent 连接。请求为 64 字节密钥 + Java `writeUTF` 工作区名。首个响应沿用 RPC 响应格式，JSON 包含 `geometry_id`、`width`、`height`、`rotation`；后续每帧为大端 32 位长度 + 大端 64 位微秒 PTS + Annex-B H.264 访问单元。长度为 0 表示心跳，无后续 PTS 或数据。
+实时视频使用独立抽象 socket `abolt.video`，仅允许携带能力密钥的 agent 连接。请求以 64 字节密钥开头。默认画质沿用 Java `writeUTF(工作区名)`，对应 720p、30 FPS、2 Mbps。P1.2 自定义画质依次写入 `writeUTF("video/2")`、`writeUTF(工作区名)` 及三个大端 32 位整数，分别为短边像素、帧率上限和每秒比特数。agent 与桥接均限制短边为 540、720 或 1080，帧率为 30 或 60，码率为 500000 至 12000000 且为 500000 的整数倍。
+
+首个响应沿用 RPC 响应格式，成功时 JSON 包含 `geometry_id`、`width`、`height`、`rotation`。自定义画质启动失败时，桥接尝试恢复之前的虚拟屏尺寸并返回 `video_config_failed`。后续每帧为大端 32 位长度 + 大端 64 位微秒 PTS + Annex-B H.264 访问单元。长度为 0 表示心跳，无后续 PTS 或数据。
+
+虚拟屏以 9∶16 或 16∶9 显示，三档 DPI 分别为 210、280 和 420。切回 `still` 后保留该屏的尺寸和方向。状态中 `video.fps` 和 `video.bitrate` 为配置值，在同一 `geometry_id` 内用 `frames_encoded` 增量除以 `elapsed_ms` 增量并乘 1000 可得到实际编码 FPS。
 
 一次只提供一条实时视频连接。每个 IDR 随附缓存的 SPS/PPS，静态页可请求关键帧。关闭视频连接时切回 `still` 并释放编码器，虚拟屏和应用任务继续保留。旋转或尺寸变化结束旧流，网页必须重新协商并使用新的 `geometry_id`；坐标直接对应视频首包的逻辑宽高，不能再按 `rotation` 重复旋转。状态中的 `visible_top_activity == null` 仅在已解锁且任务查询成功时用于判断空栈。
 

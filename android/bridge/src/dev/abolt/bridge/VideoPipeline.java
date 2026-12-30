@@ -20,13 +20,35 @@ import java.util.ArrayDeque;
  */
 final class VideoPipeline implements AutoCloseable {
     private static final String MIME = MediaFormat.MIMETYPE_VIDEO_AVC;
-    private static final int DEFAULT_BITRATE = 2_000_000;
-    private static final int DEFAULT_FPS = 30;
+    record Settings(int size, int fps, int bitrate) {
+        static final Settings DEFAULT = new Settings(720, 30, 2_000_000);
+
+        Settings {
+            if ((size != 540 && size != 720 && size != 1080) || (fps != 30 && fps != 60)
+                    || bitrate < 500_000 || bitrate > 12_000_000 || bitrate % 500_000 != 0) {
+                throw new IllegalArgumentException("Invalid video settings");
+            }
+        }
+
+        int longEdge() { return size * 16 / 9; }
+        int dpi() { return size * 280 / 720; }
+
+        int level() {
+            if (size == 1080) {
+                return fps == 60 ? MediaCodecInfo.CodecProfileLevel.AVCLevel42
+                        : MediaCodecInfo.CodecProfileLevel.AVCLevel4;
+            }
+            return fps == 60 ? MediaCodecInfo.CodecProfileLevel.AVCLevel32
+                    : MediaCodecInfo.CodecProfileLevel.AVCLevel31;
+        }
+    }
+
     private static final int I_FRAME_INTERVAL_SEC = 1;
     // Repeat the last surface buffer after 100 ms so static pages still emit keyframes smoothly.
     private static final long REPEAT_FRAME_AFTER_US = 100_000L;
 
     private final String workspaceId;
+    private final Settings settings;
     private final MediaCodec codec;
     private final Surface inputSurface;
     private final String codecName;
@@ -49,18 +71,21 @@ final class VideoPipeline implements AutoCloseable {
     private SampleCollector activeCollector;
     private LiveReader liveReader;
 
-    VideoPipeline(String workspaceId, int width, int height) throws IOException {
+    VideoPipeline(String workspaceId, int width, int height, Settings settings) throws IOException {
         this.workspaceId = workspaceId;
+        this.settings = settings;
         this.startedElapsed = SystemClock.elapsedRealtime();
 
         MediaFormat format = MediaFormat.createVideoFormat(MIME, width, height);
         format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
-        format.setInteger(MediaFormat.KEY_BIT_RATE, DEFAULT_BITRATE);
-        format.setInteger(MediaFormat.KEY_FRAME_RATE, DEFAULT_FPS);
+        format.setInteger(MediaFormat.KEY_BIT_RATE, settings.bitrate());
+        format.setInteger(MediaFormat.KEY_FRAME_RATE, settings.fps());
+        // Limit Surface input before encoding. Discarding interframes later would break the GOP.
+        format.setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, settings.fps());
         format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, I_FRAME_INTERVAL_SEC);
         format.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, REPEAT_FRAME_AFTER_US);
         format.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileConstrainedBaseline);
-        format.setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.AVCLevel31);
+        format.setInteger(MediaFormat.KEY_LEVEL, settings.level());
 
         MediaCodec created = MediaCodec.createEncoderByType(MIME);
         Surface surface = null;
@@ -121,7 +146,7 @@ final class VideoPipeline implements AutoCloseable {
     boolean awaitFirstFrame(long timeoutMs) {
         long deadline = SystemClock.elapsedRealtime() + timeoutMs;
         synchronized (stateLock) {
-            while (!closed && framesEncoded == 0) {
+            while (!closed && lastError == null && framesEncoded == 0) {
                 long remain = deadline - SystemClock.elapsedRealtime();
                 if (remain <= 0) break;
                 try {
@@ -145,6 +170,7 @@ final class VideoPipeline implements AutoCloseable {
 
     LiveReader openLiveReader() throws IOException {
         synchronized (stateLock) {
+            if (lastError != null) throw new IOException(lastError);
             if (closed || liveReader != null) throw new IOException("Video already has a live reader");
             liveReader = new LiveReader();
             if (codecConfig != null && latestKeyFrame != null) {
@@ -255,8 +281,9 @@ final class VideoPipeline implements AutoCloseable {
         synchronized (stateLock) {
             JSONObject obj = new JSONObject()
                     .put("codec_name", codecName)
-                    .put("bitrate", DEFAULT_BITRATE)
-                    .put("fps", DEFAULT_FPS)
+                    .put("bitrate", settings.bitrate())
+                    .put("fps", settings.fps())
+                    .put("elapsed_ms", SystemClock.elapsedRealtime() - startedElapsed)
                     .put("frames_encoded", framesEncoded)
                     .put("keyframes_encoded", keyframesEncoded)
                     .put("bytes_encoded", bytesEncoded)

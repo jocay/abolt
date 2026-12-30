@@ -15,10 +15,46 @@ import (
 	"github.com/pion/webrtc/v4/pkg/media"
 )
 
-var h264Codec = webrtc.RTPCodecCapability{
-	MimeType: webrtc.MimeTypeH264, ClockRate: 90000,
-	SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
-	RTCPFeedback: []webrtc.RTCPFeedback{{Type: "nack"}, {Type: "nack", Parameter: "pli"}, {Type: "ccm", Parameter: "fir"}},
+// Size is the short edge of a 16:9 virtual display, independent of rotation.
+type videoSettings struct {
+	Size    int `json:"size"`
+	FPS     int `json:"fps"`
+	Bitrate int `json:"bitrate"`
+}
+
+var defaultVideo = videoSettings{Size: 720, FPS: 30, Bitrate: 2_000_000}
+
+func (v videoSettings) valid() bool {
+	return (v.Size == 540 || v.Size == 720 || v.Size == 1080) && (v.FPS == 30 || v.FPS == 60) &&
+		v.Bitrate >= 500_000 && v.Bitrate <= 12_000_000 && v.Bitrate%500_000 == 0
+}
+
+func (v videoSettings) codec() webrtc.RTPCodecCapability {
+	// Match VideoPipeline.Settings.level() for the local constrained-baseline track.
+	level := "1f" // 3.1
+	switch {
+	case v.Size == 1080 && v.FPS == 60:
+		level = "2a" // 4.2
+	case v.Size == 1080:
+		level = "28" // 4.0
+	case v.FPS == 60:
+		level = "20" // 3.2
+	}
+	return webrtc.RTPCodecCapability{
+		MimeType: webrtc.MimeTypeH264, ClockRate: 90000,
+		SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e0" + level,
+		RTCPFeedback: []webrtc.RTCPFeedback{{Type: "nack"}, {Type: "nack", Parameter: "pli"}, {Type: "ccm", Parameter: "fir"}},
+	}
+}
+
+func (s *console) newVideoPeer(codec webrtc.RTPCodecCapability) (*webrtc.PeerConnection, error) {
+	// Register only the screen format, keeping codec selection local to this offer.
+	engine := &webrtc.MediaEngine{}
+	if err := engine.RegisterCodec(webrtc.RTPCodecParameters{
+		RTPCodecCapability: codec, PayloadType: 102,
+	}, webrtc.RTPCodecTypeVideo); err != nil { return nil, err }
+	api := webrtc.NewAPI(webrtc.WithMediaEngine(engine), webrtc.WithSettingEngine(s.settings))
+	return api.NewPeerConnection(webrtc.Configuration{})
 }
 
 type stream struct {
@@ -57,12 +93,16 @@ func (s *console) offer(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		streamRef
 		Workspace string `json:"workspace"`
+		Video *videoSettings `json:"video"`
 		SDP string `json:"sdp"`
 	}
 	if !readJSON(w,r,96<<10,&req) { return }
 	if !tabPattern.MatchString(req.Tab) || !tabPattern.MatchString(req.ID) || !workspaceID(req.Workspace) || !videoOffer(req.SDP) {
 		writeError(w,400,"Expected receive-only video and optional input channel"); return
 	}
+	video := defaultVideo
+	if req.Video != nil { video = *req.Video }
+	if !video.valid() { writeError(w,422,"Invalid video settings"); return }
 	ctx, cancel := context.WithTimeout(r.Context(), 16*time.Second)
 	ticket := &offerTicket{streamRef:req.streamRef, cancel:cancel}
 	defer cancel()
@@ -88,13 +128,14 @@ func (s *console) offer(w http.ResponseWriter, r *http.Request) {
 		s.mu.Unlock()
 	}()
 
-	pc, err := s.api.NewPeerConnection(webrtc.Configuration{})
+	codec := video.codec()
+	pc, err := s.newVideoPeer(codec)
 	if err != nil { writeError(w,503,"Could not create WebRTC connection"); return }
 	live, stop := context.WithCancel(s.ctx)
 	p := &stream{streamRef:req.streamRef, workspace:req.Workspace, pc:pc, ctx:live, cancel:stop}
 	committed := false
 	defer func() { if !committed { p.close() } }()
-	p.track, err = webrtc.NewTrackLocalStaticSample(h264Codec, "screen", req.Workspace)
+	p.track, err = webrtc.NewTrackLocalStaticSample(codec, "screen", req.Workspace)
 	if err != nil { writeError(w,503,"Could not create H.264 track"); return }
 	sender, err := pc.AddTrack(p.track)
 	if err != nil { writeError(w,503,"Could not attach H.264 track"); return }
@@ -114,8 +155,13 @@ func (s *console) offer(w http.ResponseWriter, r *http.Request) {
 	if local == nil || !strings.Contains(local.SDP, "a=sendonly") || !strings.Contains(local.SDP, "a=candidate:") {
 		writeError(w,503,"H.264 or LAN ICE candidates unavailable"); return
 	}
-	p.source, err = s.bridge.video(ctx, p.workspace)
-	if err != nil { reportBridgeError(w,err); return }
+	p.source, err = s.bridge.video(ctx, p.workspace, video)
+	if err != nil {
+		if errors.Is(err, bridgeRejection("video_config_failed")) {
+			writeError(w,422,"Video configuration failed"); return
+		}
+		reportBridgeError(w,err); return
+	}
 	pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
 		p.connected.Store(state == webrtc.PeerConnectionStateConnected)
 		if state == webrtc.PeerConnectionStateConnected {
@@ -136,12 +182,13 @@ func (s *console) offer(w http.ResponseWriter, r *http.Request) {
 	s.stream = p
 	committed = true
 	s.mu.Unlock()
-	go p.sendVideo(s.bridge)
+	go p.sendVideo(s.bridge, video.FPS)
 	go p.readFeedback(s.bridge, sender)
 	writeJSON(w,200,struct {
 		Answer *webrtc.SessionDescription `json:"answer"`
+		Video videoSettings `json:"video"`
 		geometry
-	}{local,p.source.geometry})
+	}{local,video,p.source.geometry})
 }
 
 func videoOffer(sdp string) bool {
@@ -256,8 +303,9 @@ func annexBIDR(data []byte) bool {
 	return false
 }
 
-func (p *stream) sendVideo(b bridge) {
+func (p *stream) sendVideo(b bridge, fps int) {
 	defer p.close()
+	frameDuration := time.Second / time.Duration(fps)
 	var lastPTS int64
 	started := false
 	var lastRequest time.Time
@@ -274,7 +322,7 @@ func (p *stream) sendVideo(b bridge) {
 			continue
 		}
 		if len(data) == 0 { continue }
-		duration := 33*time.Millisecond
+		duration := frameDuration
 		if started && pts > lastPTS {
 			delta := pts-lastPTS
 			// After an idle screen or a lost GOP, do not apply that whole pause

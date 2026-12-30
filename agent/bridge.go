@@ -102,10 +102,17 @@ type videoSource struct {
 	geometry
 }
 
-func (b bridge) video(ctx context.Context, ws string) (*videoSource, error) {
+func (b bridge) video(ctx context.Context, ws string, video videoSettings) (*videoSource, error) {
 	var request bytes.Buffer
 	request.Write(b.key)
+	if video != defaultVideo {
+		if err := writeJavaUTF(&request, "video/2"); err != nil { return nil, err }
+	}
 	if err := writeJavaUTF(&request, ws); err != nil { return nil, err }
+	if video != defaultVideo {
+		fields := [3]int32{int32(video.Size), int32(video.FPS), int32(video.Bitrate)}
+		if err := binary.Write(&request, binary.BigEndian, fields); err != nil { return nil, err }
+	}
 	conn, err := b.open(ctx, "video")
 	if err != nil { return nil, err }
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
@@ -116,7 +123,10 @@ func (b bridge) video(ctx context.Context, ws string) (*videoSource, error) {
 	reply, err := readReply(source.reader)
 	if err != nil { return fail(err) }
 	if err := json.Unmarshal(reply, &source.geometry); err != nil { return fail(err) }
-	if source.ID == "" || source.Width <= 0 || source.Height <= 0 { return fail(errors.New("bridge returned invalid geometry")) }
+	short, long := video.Size, video.Size*16/9
+	if source.ID == "" || !((source.Width == short && source.Height == long) || (source.Width == long && source.Height == short)) {
+		return fail(errors.New("bridge returned invalid geometry"))
+	}
 	return source, nil
 }
 

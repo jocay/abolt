@@ -187,9 +187,19 @@ public final class Main {
                 DataOutputStream output = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream()));
                 Workspace.LiveVideo video;
                 try {
+                    // A bare workspace id is the original 720p30 request.
                     String id = input.readUTF();
+                    VideoPipeline.Settings settings = VideoPipeline.Settings.DEFAULT;
+                    if ("video/2".equals(id)) {
+                        id = input.readUTF();
+                        settings = new VideoPipeline.Settings(input.readInt(), input.readInt(), input.readInt());
+                    }
                     bridge.requireUnlockedOwner();
-                    video = bridge.workspace(id).openLiveVideo();
+                    video = bridge.workspace(id).openLiveVideo(settings);
+                } catch (Workspace.VideoConfigurationException e) {
+                    System.err.println("abolt video configuration failed: " + message(e.getCause()));
+                    writeReply(output, false, "video_config_failed".getBytes(StandardCharsets.UTF_8));
+                    continue;
                 } catch (Exception e) {
                     writeReply(output, false, message(e).getBytes(StandardCharsets.UTF_8));
                     continue;
@@ -605,7 +615,7 @@ public final class Main {
         private JSONObject baseSystemStatus() throws Exception {
             Display primary = displays.getDisplay(Display.DEFAULT_DISPLAY);
             return new JSONObject()
-                    .put("bridge_version", "p1.1")
+                    .put("bridge_version", "p1.2")
                     .put("primary_logical_display_state", primary == null ? JSONObject.NULL : primary.getState())
                     .put("interactive", power.isInteractive())
                     .put("user_id", user())
