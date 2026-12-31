@@ -1,6 +1,6 @@
-# P1 Android 桥接
+# P2.2 Android 桥接
 
-`app_process` 以本机 Root 运行 Java 桥接。桥接同时持有两个独立持久化虚拟屏工作区（`human` 与 `ai`），生命周期独立于 CLI 和浏览器连接。当前仅支持 SDK 36、主用户 0，默认竖屏 720 × 1280、280 dpi，可切换横屏。桥接退出时通过关闭钩子自动恢复物理触控、释放视频编码器与虚拟屏。桥接重启会创建新的显示 ID。P1.2 画质调节尚待构建和真机验证。
+`app_process` 以本机 Root 运行 Java 桥接。桥接同时持有两个独立持久化虚拟屏工作区（`human` 与 `ai`），生命周期独立于 CLI 和浏览器连接。当前仅支持 SDK 36、主用户 0，默认竖屏 720 × 1280、280 dpi，可切换横屏。桥接退出时通过关闭钩子自动恢复物理触控、释放视频编码器与虚拟屏。桥接重启会创建新的显示 ID。
 
 - **按屏双模式采集（`still` ↔ `video`）**：每个工作区默认为 `still` 模式（`ImageReader` RGBA 读回编码无损 PNG，零视频编码器占用）。执行 `mode <ws> video` 后，通过 `VirtualDisplay.setSurface` 将同一虚拟屏无缝切到硬件 H.264 `MediaCodec`（`video/avc`）输入 Surface，并仅对该虚拟屏 ID 做一次电源翻转以规避 Android 16 SurfaceFlinger 重建虚拟屏后 `powerMode=Off` 及静态页面首帧黑屏问题；切回 `still` 时立即释放 `MediaCodec`。单屏严格互斥：`video` 模式下拒绝 PNG `frame`、提供带 `SPS/PPS + IDR` 缓存的 `video-sample`（Annex-B H.264 码流）；`controls`/`tap`/`back` 在两种模式下均可正常使用。
 - **按屏无障碍控件**：进程内共享单实例 `UiAutomation`（保留现有无障碍服务），按目标工作区 `displayId` 过滤窗口。过滤不可见节点并裁剪至屏幕边界，忽略密码节点的文本与描述，限制树深度与节点预算。自绘界面可能没有可用节点。
@@ -8,9 +8,37 @@
 - **物理误触防护与紧急恢复**：`TouchGuard` 通过 `InputManager.disableInputDevice/enableInputDevice` 仅禁用非虚拟物理触控屏（不影响虚拟屏与实体按键），并在启动、退出及恢复路径上自动恢复；`EmergencyKeyWatcher` 以只读方式监听包含音量键的 `/dev/input/event*` 节点（支持高通机型 `KEY_VOLUMEUP` 与 `KEY_VOLUMEDOWN` 分属不同事件节点的情况），**同时按住 音量上 + 音量下 ≥ 0.5 秒**立即触发物理触控恢复、释放唤醒租约并执行 `cmd display power-reset 0`。
 - **权限与安全**：桥接不监听网络。Root CLI 保留本地管理权限；Go 网络服务以 UID 9999 + AID_INET 运行，须携带 64 字节能力密钥，并且只能访问受限命令。Go 也校验桥接对端为 Root。观察与写操作前均校验主用户及解锁状态（`touch-guard off`/`wake-release` 例外，保证锁定/BFU 状态下也能安全恢复）。所有调用 `/system/bin/cmd` 的路径均隔离日志文件 FD，避免 SELinux `Enforcing` 下 Binder 拒绝。
 
-内部 socket 使用抽象命名空间 `abolt.bridge`。一个连接处理一条请求（1..5 个参数），由桥接串行执行。请求为大端 32 位参数个数加 Java `DataOutputStream.writeUTF` 参数；响应为成功标志字节、大端 32 位长度与原始字节负载。失败返回 UTF-8 错误；成功时 `frame` 返回 PNG、`video-sample` 返回 Annex-B H.264 码流，其余命令返回 UTF-8 JSON。
+内部 socket 使用抽象命名空间 `abolt.bridge`。一个连接处理一条请求（1..5 个参数），由桥接串行执行。请求为大端 32 位参数个数加 Java `DataOutputStream.writeUTF` 参数；响应为成功标志字节、大端 32 位长度与原始字节负载（上限 10 MiB）。失败返回 UTF-8 错误。成功时 `frame` 和 `ai-preview` 返回 PNG，`video-sample` 返回 Annex-B H.264 码流，`ai-observe` 使用下述组合格式，其余命令返回 UTF-8 JSON。
 
 P1 的 agent 请求在参数个数之前先发送能力密钥；Root CLI 不发送这一前缀。模块以 `Main serve /data/adb/abolt/bridge.key` 启动桥接，网络服务降权前读取同一文件。
+
+## P2.2 启动黑屏与实时通道
+
+本机服务可在首次启动桥接时附加 `--black-screen <panel-lease.sh 路径>`。启动黑屏使用独立看门狗和限期唤醒锁，复用面板恢复命令、物理触控防护和音量组合键。配置、状态和恢复方法见[使用说明](../../docs/p2.2-performance.md)。
+
+抽象 Socket `abolt.input` 仅供通过 UID 和能力密钥认证的 agent 使用。握手依次发送 64 字节密钥、工作区及当前视频几何编号两个 Java UTF 字段。收到成功响应后，每帧以单字节操作码开始，后接 Java UTF 字段。1 为触点阶段与坐标，2 为滚动坐标和增量，3 为按键名与修饰键，4 为插入文本。逐条确认，响应与普通 RPC 相同。每条输入仍检查解锁状态和画面编号，不能通过此通道发送任意命令。
+
+内部 RPC `video-bitrate WS GEOMETRY BPS` 仅调整当前工作区匹配代际的活动编码器。目标介于 500000 bps 和建流请求上限之间。`video.bitrate` 保留上限，`target_bitrate`、`bitrate_updates`、`bitrate_rejected` 分别表示当前请求目标、调节次数和硬件是否拒绝调节。
+
+## P2.1 锁屏策略
+
+桥接启动时读取 `/data/adb/abolt/lock-policy`。缺失、无效或读取失败均采用严格策略。本机 Root CLI 执行 `abolt lock-policy [strict|swipe]` 时更新或查询配置并通知桥接重新读取。网络服务没有修改该策略的权限。
+
+状态中的 `keyguard_locked` 表示 Android 锁屏界面是否显示，`device_locked` 表示用户是否需要身份验证。`workspace_access` 是桥接结合当前用户、首次解锁、锁屏状态和本地策略给出的访问判定。仅在非安全滑动锁屏时，`swipe` 可允许虚拟屏请求。凭据锁屏仍阻止访问，物理触控防护启用和唤醒租约仍需完全解锁。详见[主屏锁屏策略](../../docs/p2-mcp.md#主屏锁屏策略)。
+
+## P2 内部命令
+
+Go 服务负责鉴权和控制权切换，以下命令固定使用 `ai` 屏，网络客户端不能指定桥接指令或 Android 显示 ID。
+
+| 命令 | 行为 |
+| --- | --- |
+| `ai-observe controls\|image\|both` | 在静帧模式采集快照，返回大端 32 位 JSON 字节数、UTF-8 JSON 和可选原始 PNG。JSON 带尺寸、方向、几何代际、栈顶、快照编号及可选窗口树。 |
+| `ai-preview` | 网页低频旁观，只取 PNG，不创建操作快照。 |
+| `ai-launch COMPONENT` | 静帧模式启动 Launcher 列表中的应用，保留同包跨屏检查。 |
+| `ai-action SNAPSHOT ACTION ARG TEXT` | 消费快照，按动作传入控件编号、坐标序列或按键。最后一项仅在填写控件时使用。 |
+| `ai-reset` | 两次控制权切换都要执行。使旧快照和输入失效，取消手势，结束旧视频并恢复静帧。允许在锁屏期间清理。 |
+
+快照不跨桥接进程，限最近一次，60 秒过期。动作前复查几何代际、前台 Activity、用户解锁状态；控件操作还会刷新节点并核对目标屏窗口、控件属性及位置。Go 撤销操作时关闭 RPC 连接，桥接在注入手势期间检查连接并对未结束触控发送取消。已交给 Android 的动作无法撤回。具体对外用法见 [P2 接入指南](../../docs/p2-mcp.md)。
 
 ## P1 命令与实时视频
 

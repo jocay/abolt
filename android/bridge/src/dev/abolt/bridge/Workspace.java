@@ -2,7 +2,6 @@ package dev.abolt.bridge;
 
 import android.app.ActivityManager;
 import android.app.UiAutomation;
-import android.content.ComponentName;
 import android.graphics.Bitmap;
 import android.graphics.PixelFormat;
 import android.graphics.Point;
@@ -11,6 +10,7 @@ import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
 import android.media.Image;
 import android.media.ImageReader;
+import android.net.LocalSocket;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
@@ -29,13 +29,19 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
+import java.io.DataOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.Callable;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Owns one persistent VirtualDisplay ("human" or "ai") and manages its mutually-exclusive
@@ -50,8 +56,16 @@ final class Workspace implements AutoCloseable {
     private final String instanceId = UUID.randomUUID().toString();
     private VideoPipeline.Settings settings = VideoPipeline.Settings.DEFAULT;
     private int naturalWidth = settings.size(), naturalHeight = settings.longEdge();
-    private Geometry surfaceGeometry;
+    private volatile Geometry surfaceGeometry;
     private long generation;
+    private static final long SNAPSHOT_TTL = 60_000;
+    private record Control(AccessibilityNodeInfo node, String identity) { }
+    private record Snapshot(String id, String geometry, String top, long expires, List<Control> controls) { }
+    private final AtomicReference<Snapshot> snapshot = new AtomicReference<>();
+    private final Runnable discardExpired = () -> {
+        Snapshot seen = snapshot.get();
+        if (seen != null && SystemClock.elapsedRealtime() >= seen.expires) snapshot.compareAndSet(seen, null);
+    };
 
     private final Object frameLock = new Object();
     private Image latest;
@@ -271,6 +285,7 @@ final class Workspace implements AutoCloseable {
     private void syncGeometry() throws Exception {
         Geometry actual = geometry();
         if (actual.equals(surfaceGeometry)) return;
+        snapshot.set(null);
         endInput();
         ImageReader next = ImageReader.newInstance(actual.width, actual.height, PixelFormat.RGBA_8888, 3);
         try {
@@ -406,6 +421,7 @@ final class Workspace implements AutoCloseable {
     LiveVideo openLiveVideo(VideoPipeline.Settings next) throws Exception {
         synchronized (modeLock) {
             if (liveOwner != null) throw new IOException("Workspace already has a browser stream");
+            snapshot.set(null);
             Object owner = new Object();
             VideoPipeline.Settings previous = settings;
             boolean swap = naturalWidth > naturalHeight;
@@ -433,6 +449,22 @@ final class Workspace implements AutoCloseable {
                 }
                 throw e;
             }
+        }
+    }
+
+    void requireLive(String expected) {
+        synchronized (modeLock) {
+            if (liveOwner == null || video == null || !geometryToken().equals(expected)
+                    || !surfaceGeometry.equals(geometry())) {
+                throw new IllegalStateException("Video geometry changed; wait for a new frame");
+            }
+        }
+    }
+
+    boolean setVideoBitrate(String expected, int bps) throws IOException {
+        synchronized (modeLock) {
+            requireLive(expected);
+            return video.setTargetBitrate(bps);
         }
     }
 
@@ -488,6 +520,9 @@ final class Workspace implements AutoCloseable {
                         "Workspace '" + workspaceId + "' is in video mode; switch to still mode for PNG capture");
             }
         }
+        long before;
+        synchronized (frameLock) { before = latest == null ? frameSequence : -1; }
+        if (before >= 0) awaitStillFrameAfter(before, 1000);
         int width = size.width, height = size.height;
         int[] pixels = new int[width * height];
         synchronized (frameLock) {
@@ -534,6 +569,10 @@ final class Workspace implements AutoCloseable {
     }
 
     JSONObject controls(UiAutomation automation) throws Exception {
+        return controls(automation, null);
+    }
+
+    private JSONObject controls(UiAutomation automation, List<Control> refs) throws Exception {
         int target = liveDisplay();
         Geometry size = geometry();
         List<AccessibilityWindowInfo> found = automation.getWindowsOnAllDisplays().get(target);
@@ -551,7 +590,7 @@ final class Workspace implements AutoCloseable {
                 AccessibilityNodeInfo root = window.getRoot();
                 if (root != null) {
                     JSONArray nodes = new JSONArray();
-                    flatten(root, nodes, budget, 0, size);
+                    flatten(root, nodes, budget, 0, size, refs);
                     item.put("nodes", nodes);
                 }
                 windows.put(item);
@@ -564,6 +603,126 @@ final class Workspace implements AutoCloseable {
                 .put("rotation", size.rotation)
                 .put("node_limit_reached", budget[0] == 0)
                 .put("windows", windows);
+    }
+
+    // Serial RPC barrier between owners, including interrupted pointer drags.
+    // An old LiveVideo.close() cannot tear down a replacement after reset.
+    void resetAI() throws Exception {
+        synchronized (modeLock) {
+            snapshot.set(null);
+            endInput();
+            liveOwner = null;
+            generation++;
+            switchMode("still");
+        }
+    }
+
+    private void requireStill() throws Exception {
+        liveDisplay();
+        if (liveOwner != null || !"still".equals(captureMode)) throw new IOException("display_busy");
+        syncGeometry();
+    }
+
+    void prepareLaunch() throws Exception {
+        synchronized (modeLock) {
+            requireStill();
+            snapshot.set(null);
+        }
+    }
+
+    byte[] observe(UiAutomation ui, String mode, String top) throws Exception {
+        synchronized (modeLock) {
+            requireStill();
+            snapshot.set(null);
+            String token = geometryToken();
+            List<Control> refs = new ArrayList<>();
+            JSONObject data = ui == null ? new JSONObject() : controls(ui, refs);
+            byte[] image = "controls".equals(mode) ? null : frame();
+            if (!geometry().equals(surfaceGeometry) || !token.equals(geometryToken())) {
+                throw new IOException("stale_snapshot");
+            }
+            String id = UUID.randomUUID().toString();
+            data.put("workspace_id", workspaceId).put("display_id", displayId())
+                    .put("snapshot_id", id).put("valid_for_ms", SNAPSHOT_TTL).put("geometry_id", token)
+                    .put("width", surfaceGeometry.width).put("height", surfaceGeometry.height)
+                    .put("rotation", surfaceGeometry.rotation)
+                    .put("visible_top_activity", top == null ? JSONObject.NULL : top);
+            byte[] metadata = data.toString().getBytes(StandardCharsets.UTF_8);
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream(4 + metadata.length + (image == null ? 0 : image.length));
+            DataOutputStream out = new DataOutputStream(bytes);
+            out.writeInt(metadata.length);
+            out.write(metadata);
+            if (image != null) out.write(image);
+            snapshot.set(new Snapshot(id, token, top, SystemClock.elapsedRealtime() + SNAPSHOT_TTL, refs));
+            captureHandler.removeCallbacks(discardExpired);
+            captureHandler.postDelayed(discardExpired, SNAPSHOT_TTL);
+            return bytes.toByteArray();
+        }
+    }
+
+    private void verifySnapshot(Snapshot seen, LocalSocket socket, Callable<String> top) throws Exception {
+        if (seen == null || !Objects.equals(seen.top, top.call()) ||
+                SystemClock.elapsedRealtime() >= seen.expires || !geometryToken().equals(seen.geometry) ||
+                !geometry().equals(surfaceGeometry)) throw new IOException("stale_snapshot");
+        Main.requireConnected(socket);
+    }
+
+    void act(UiAutomation ui, String id, String action, String arg, String text,
+             LocalSocket socket, Callable<String> top) throws Exception {
+        synchronized (modeLock) {
+            requireStill();
+            Snapshot seen = snapshot.getAndSet(null);
+            if (seen == null || !seen.id.equals(id)) throw new IOException("stale_snapshot");
+            if (ui != null) {
+                int index = Integer.parseInt(arg) - 1;
+                if (index < 0 || index >= seen.controls.size()) throw new IOException("stale_snapshot");
+                Control ref = seen.controls.get(index);
+                AccessibilityNodeInfo node = ref.node;
+                int target = liveDisplay();
+                List<AccessibilityWindowInfo> windows = ui.getWindowsOnAllDisplays().get(target);
+                if (windows == null || windows.stream().noneMatch(w ->
+                        w.getDisplayId() == target && w.getId() == node.getWindowId())) {
+                    throw new IOException("stale_snapshot");
+                }
+                if (!node.refresh() || !node.isVisibleToUser() || !node.isEnabled() || node.isPassword()
+                        || !ref.identity.equals(identity(node, surfaceGeometry))) throw new IOException("stale_snapshot");
+                Bundle bundle = new Bundle();
+                int op = switch (action) {
+                    case "click" -> node.isClickable() ? AccessibilityNodeInfo.ACTION_CLICK : 0;
+                    case "scroll_forward" -> node.isScrollable() ? AccessibilityNodeInfo.ACTION_SCROLL_FORWARD : 0;
+                    case "scroll_backward" -> node.isScrollable() ? AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD : 0;
+                    case "set_text" -> {
+                        if (!node.isEditable() || text.length() > 1000) throw new IOException("unsupported_control");
+                        bundle.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text);
+                        yield AccessibilityNodeInfo.ACTION_SET_TEXT;
+                    }
+                    default -> 0;
+                };
+                verifySnapshot(seen, socket, top);
+                if (op == 0 || !node.performAction(op, bundle)) throw new IOException("unsupported_control");
+                return;
+            }
+            verifySnapshot(seen, socket, top);
+            // Grant a still-mode input generation only for this single RPC.
+            synchronized (inputLock) { inputGeometry = seen.geometry; }
+            try {
+                if ("key".equals(action)) {
+                    if (!List.of("back","enter","delete","tab","left","right","up","down").contains(arg)) {
+                        throw new IOException("Invalid gesture key");
+                    }
+                    key(arg, 0, seen.geometry);
+                } else {
+                    String[] p = arg.split(",", -1);
+                    boolean swipe = "swipe".equals(action);
+                    if (p.length != (swipe ? 5 : 2) || (!swipe && !"tap".equals(action))) {
+                        throw new IOException("Invalid gesture");
+                    }
+                    int x = Integer.parseInt(p[0]), y = Integer.parseInt(p[1]);
+                    gesture(seen.geometry, x, y, swipe ? Integer.parseInt(p[2]) : x,
+                            swipe ? Integer.parseInt(p[3]) : y, swipe ? Integer.parseInt(p[4]) : 0, socket);
+                }
+            } finally { endInput(); }
+        }
     }
 
     void tap(int x, int y) throws Exception {
@@ -672,19 +831,27 @@ final class Workspace implements AutoCloseable {
     // Compatibility path for the original CLI and P1 clients. No display or
     // input lock is held between samples.
     void gesture(String expected, int x, int y, int endX, int endY, int duration) throws Exception {
+        gesture(expected, x, y, endX, endY, duration, null);
+    }
+
+    private void gesture(String expected, int x, int y, int endX, int endY, int duration,
+                         LocalSocket request) throws Exception {
         Geometry size = inputSize(expected);
         checkPoint(size, x, y);
         checkPoint(size, endX, endY);
         if (duration < 0 || duration > 700) throw new IllegalArgumentException("Invalid gesture duration");
         long down = SystemClock.uptimeMillis();
+        if (request != null) Main.requireConnected(request);
         pointer(expected, "down", x, y);
         try {
             for (int elapsed = 16; elapsed < duration; elapsed += 16) {
                 SystemClock.sleep(Math.max(0, down + elapsed - SystemClock.uptimeMillis()));
+                if (request != null) Main.requireConnected(request);
                 pointer(expected, "move", x + (endX - x) * elapsed / duration,
                         y + (endY - y) * elapsed / duration);
             }
             SystemClock.sleep(Math.max(0, down + duration - SystemClock.uptimeMillis()));
+            if (request != null) Main.requireConnected(request);
             pointer(expected, "up", endX, endY);
         } catch (Exception e) {
             try { pointer(expected, "cancel", x, y); } catch (Exception ignored) { }
@@ -728,8 +895,12 @@ final class Workspace implements AutoCloseable {
                     || ((modifiers & 2) != 0 && !"acvxyz".contains(value))) {
                 throw new IllegalArgumentException("Unsupported key");
             }
-            if (keyboard == null) keyboard = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD);
-            KeyEvent[] events = keyboard.getEvents(value.toCharArray());
+            KeyCharacterMap map;
+            synchronized (inputLock) {
+                if (keyboard == null) keyboard = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD);
+                map = keyboard;
+            }
+            KeyEvent[] events = map.getEvents(value.toCharArray());
             // Fold Shift into the printable key so a dropped connection can
             // never leave a standalone modifier pressed.
             if (events != null) for (KeyEvent event : events) {
@@ -795,6 +966,18 @@ final class Workspace implements AutoCloseable {
         throw new IOException("No supported focused text field on this workspace");
     }
 
+    String topActivity(List<?> runningTasks) throws Exception {
+        int target = displayId();
+        for (Object candidate : runningTasks) {
+            if (Main.taskDisplay(candidate) != target) continue;
+            ActivityManager.RunningTaskInfo task = (ActivityManager.RunningTaskInfo) candidate;
+            if (task.topActivity != null && (boolean) task.getClass().getField("isVisible").get(task)) {
+                return task.topActivity.flattenToShortString();
+            }
+        }
+        return null;
+    }
+
     JSONObject status(List<?> runningTasks, boolean unlocked) throws Exception {
         Display logical = display.getDisplay();
         JSONObject result = new JSONObject()
@@ -814,16 +997,8 @@ final class Workspace implements AutoCloseable {
                     .put("video", video == null ? JSONObject.NULL : video.stats());
         }
         if (unlocked && runningTasks != null) {
-            ComponentName top = null;
-            for (Object candidate : runningTasks) {
-                if (Main.taskDisplay(candidate) != logical.getDisplayId()) continue;
-                ActivityManager.RunningTaskInfo task = (ActivityManager.RunningTaskInfo) candidate;
-                if (task.topActivity != null && (boolean) task.getClass().getField("isVisible").get(task)) {
-                    top = task.topActivity;
-                    break;
-                }
-            }
-            result.put("visible_top_activity", top == null ? JSONObject.NULL : top.flattenToShortString());
+            String top = topActivity(runningTasks);
+            result.put("visible_top_activity", top == null ? JSONObject.NULL : top);
         }
         synchronized (frameLock) {
             result.put("frame_sequence", frameSequence)
@@ -869,7 +1044,18 @@ final class Workspace implements AutoCloseable {
         }
     }
 
-    private static void flatten(AccessibilityNodeInfo node, JSONArray out, int[] budget, int depth, Geometry size)
+    private static String identity(AccessibilityNodeInfo node, Geometry size) {
+        Rect bounds = new Rect();
+        node.getBoundsInScreen(bounds);
+        if (!bounds.intersect(0, 0, size.width, size.height)) return "";
+        return new JSONArray().put(node.getWindowId()).put(bounds.flattenToString())
+                .put(excerpt(node.getClassName())).put(excerpt(node.getViewIdResourceName()))
+                .put(excerpt(node.getPackageName())).put(excerpt(node.getText()))
+                .put(excerpt(node.getContentDescription())).toString();
+    }
+
+    private static void flatten(AccessibilityNodeInfo node, JSONArray out, int[] budget, int depth, Geometry size,
+                                List<Control> refs)
             throws Exception {
         if (budget[0] <= 0 || depth > 24) return;
         budget[0]--;
@@ -883,12 +1069,16 @@ final class Workspace implements AutoCloseable {
                     .put("editable", node.isEditable()).put("scrollable", node.isScrollable());
             if (!node.isPassword()) {
                 entry.put("text", excerpt(node.getText())).put("description", excerpt(node.getContentDescription()));
+                if (refs != null && node.isEnabled() && (node.isClickable() || node.isEditable() || node.isScrollable())) {
+                    refs.add(new Control(node, identity(node, size)));
+                    entry.put("control_id", refs.size());
+                }
             }
             out.put(entry);
         }
         for (int i = 0; depth < 24 && i < node.getChildCount() && budget[0] > 0 && i < 250; i++) {
             AccessibilityNodeInfo child = node.getChild(i);
-            if (child != null) flatten(child, out, budget, depth + 1, size);
+            if (child != null) flatten(child, out, budget, depth + 1, size, refs);
         }
     }
 

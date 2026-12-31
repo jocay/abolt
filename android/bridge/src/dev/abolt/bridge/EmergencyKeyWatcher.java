@@ -34,6 +34,8 @@ final class EmergencyKeyWatcher implements AutoCloseable {
     private final List<String> watchedDevices = new ArrayList<>();
     private final List<Thread> threads = new ArrayList<>();
     private final List<FileInputStream> openStreams = new ArrayList<>();
+    private int upReaders;
+    private int downReaders;
 
     private volatile boolean closed;
     private boolean volUpPressed;
@@ -69,7 +71,8 @@ final class EmergencyKeyWatcher implements AutoCloseable {
             synchronized (stateLock) {
                 watchedDevices.add(name + (label.isEmpty() ? "" : "(" + label + ")"));
             }
-            Thread worker = new Thread(() -> watchNode(devNode), "abolt-key-" + name);
+            Thread worker = new Thread(() -> watchNode(devNode, hasKeyBit(keyCaps, KEY_VOLUMEUP),
+                    hasKeyBit(keyCaps, KEY_VOLUMEDOWN)), "abolt-key-" + name);
             worker.setDaemon(true);
             synchronized (stateLock) {
                 threads.add(worker);
@@ -78,14 +81,24 @@ final class EmergencyKeyWatcher implements AutoCloseable {
         }
     }
 
-    private void watchNode(File devNode) {
+    boolean comboAvailable() {
+        synchronized (stateLock) {
+            return !closed && upReaders > 0 && downReaders > 0;
+        }
+    }
+
+    private void watchNode(File devNode, boolean up, boolean down) {
         byte[] raw = new byte[eventSize];
         ByteBuffer buf = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN);
         int typeOffset = eventSize == 24 ? 16 : 8;
+        boolean opened = false;
         try (FileInputStream in = new FileInputStream(devNode)) {
             synchronized (stateLock) {
                 if (closed) return;
                 openStreams.add(in);
+                if (up) upReaders++;
+                if (down) downReaders++;
+                opened = true;
             }
             while (!closed) {
                 int read = 0;
@@ -105,6 +118,11 @@ final class EmergencyKeyWatcher implements AutoCloseable {
             if (!closed) {
                 System.err.printf("abolt emergency-key watcher stopped on %s: %s%n",
                         devNode.getName(), e.getMessage());
+            }
+        } finally {
+            synchronized (stateLock) {
+                if (opened && up) upReaders--;
+                if (opened && down) downReaders--;
             }
         }
     }
@@ -161,6 +179,7 @@ final class EmergencyKeyWatcher implements AutoCloseable {
             for (String d : watchedDevices) devs.put(d);
             return new JSONObject()
                     .put("active", !closed && !watchedDevices.isEmpty())
+                    .put("combo_available", comboAvailable())
                     .put("combo", "VOLUME_UP+VOLUME_DOWN_500MS")
                     .put("watched_devices", devs)
                     .put("trigger_count", triggerCount);

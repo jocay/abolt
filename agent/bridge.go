@@ -15,10 +15,9 @@ import (
 	"net"
 	"syscall"
 	"time"
-	"unicode/utf16"
 )
 
-const maxBridgePayload = 8 << 20
+const maxBridgePayload = 10 << 20 // Full-size RGBA PNG plus bounded accessibility metadata.
 
 type bridge struct{ key []byte }
 
@@ -42,25 +41,6 @@ func (b bridge) open(ctx context.Context, name string) (*net.UnixConn, error) {
 	return conn, nil
 }
 
-// DataOutputStream.writeUTF uses modified UTF-8, including surrogate pairs and an escaped NUL.
-func writeJavaUTF(dst *bytes.Buffer, s string) error {
-	encoded := make([]byte, 0, len(s))
-	for _, c := range utf16.Encode([]rune(s)) {
-		switch {
-		case c > 0 && c <= 0x7f:
-			encoded = append(encoded, byte(c))
-		case c <= 0x7ff:
-			encoded = append(encoded, byte(0xc0|(c>>6)), byte(0x80|(c&0x3f)))
-		default:
-			encoded = append(encoded, byte(0xe0|(c>>12)), byte(0x80|((c>>6)&0x3f)), byte(0x80|(c&0x3f)))
-		}
-	}
-	if len(encoded) > 65535 { return errors.New("bridge argument is too long") }
-	binary.Write(dst, binary.BigEndian, uint16(len(encoded)))
-	dst.Write(encoded)
-	return nil
-}
-
 type bridgeRejection string
 func (e bridgeRejection) Error() string { return string(e) }
 
@@ -76,6 +56,7 @@ func readReply(r io.Reader) ([]byte, error) {
 }
 
 func (b bridge) call(ctx context.Context, args ...string) ([]byte, error) {
+	if err := ctx.Err(); err != nil { return nil, err }
 	var message bytes.Buffer
 	message.Write(b.key)
 	binary.Write(&message, binary.BigEndian, uint32(len(args)))
@@ -85,8 +66,36 @@ func (b bridge) call(ctx context.Context, args ...string) ([]byte, error) {
 	defer conn.Close()
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stop()
+	if err := ctx.Err(); err != nil { return nil, err }
 	if _, err := message.WriteTo(conn); err != nil { return nil, err }
 	return readReply(conn)
+}
+
+// One RPC carries a length-prefixed JSON observation and optional raw PNG.
+// This avoids a second bridge round trip and double base64 encoding.
+func (b bridge) observe(ctx context.Context, mode string) ([]byte, string, []byte, error) {
+	data, err := b.call(ctx, "ai-observe", mode)
+	if err != nil { return nil, "", nil, err }
+	bad := errors.New("invalid observation from bridge")
+	if len(data) < 4 { return nil, "", nil, bad }
+	n := int(binary.BigEndian.Uint32(data))
+	if n <= 0 || n > len(data)-4 { return nil, "", nil, bad }
+	meta, png := data[4:4+n], data[4+n:]
+	var obs struct {
+		geometry
+		Workspace string `json:"workspace_id"`
+		Snapshot string `json:"snapshot_id"`
+	}
+	if json.Unmarshal(meta, &obs) != nil || obs.Workspace != "ai" || obs.Snapshot == "" || obs.ID == "" {
+		return nil, "", nil, bad
+	}
+	if mode == "controls" {
+		if len(png) != 0 { return nil, "", nil, bad }
+	} else if len(png) < 24 || !bytes.HasPrefix(png, []byte("\x89PNG\r\n\x1a\n")) ||
+		int(binary.BigEndian.Uint32(png[16:20])) != obs.Width || int(binary.BigEndian.Uint32(png[20:24])) != obs.Height {
+		return nil, "", nil, bad
+	}
+	return meta, obs.Snapshot, png, nil
 }
 
 type geometry struct {

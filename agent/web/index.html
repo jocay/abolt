@@ -9,16 +9,27 @@
   <script type="module" src="/app.js"></script>
 </head>
 <body>
-  <header class="masthead"><a href="/" class="brand">abolt<span>.</span></a><span class="tag">Android 远控 / P1.2</span></header>
+  <header class="masthead"><a href="/" class="brand">abolt<span>.</span></a><span class="tag">Android 远控 / P2.2</span></header>
   <main>
     <section id="pair" class="card pair" hidden>
-      <p class="eyebrow">浏览器配对</p>
+      <p class="eyebrow">浏览器登录</p>
       <h1>连接你的手机</h1>
-      <p>在手机本机执行 <code>abolt pair</code>，核对 HTTPS 证书指纹后，输入一次性配对码。</p>
+      <div class="switcher login-method" role="group" aria-label="登录方式">
+        <button type="button" data-login="pair" aria-pressed="true" aria-controls="pair-form">一次性配对码</button>
+        <button type="button" data-login="token" aria-pressed="false" aria-controls="token-form">固定密码 · Token</button>
+      </div>
       <form id="pair-form">
+        <p>在手机本机执行 <code>abolt pair</code>，核对 HTTPS 证书指纹后输入配对码。</p>
         <label for="code">配对码</label>
         <input id="code" name="code" autocomplete="one-time-code" autocapitalize="none" spellcheck="false" maxlength="20" required placeholder="例如 12345-abcde">
         <button class="primary" type="submit">配对</button>
+      </form>
+      <form id="token-form" hidden>
+        <p>首次使用请在手机 Root 终端执行 <code>abolt web-token set</code>。核对证书指纹后，使用设置的网页密码登录。</p>
+        <label for="web-password">网页密码</label>
+        <input id="web-password" name="password" type="password" autocomplete="current-password" maxlength="256" required placeholder="请输入固定密码">
+        <button class="primary" type="submit">登录</button>
+        <p class="login-hint">与手机解锁密码和 MCP 令牌分开使用。</p>
       </form>
     </section>
 
@@ -26,12 +37,19 @@
       <div class="console-bar">
         <div class="switcher" aria-label="选择工作区">
           <button type="button" data-ws="human" aria-pressed="true">人工屏 <small>human</small></button>
-          <button type="button" data-ws="ai" aria-pressed="false">AI 屏 <small>ai</small></button>
+          <button type="button" data-ws="ai" aria-pressed="false">AI 屏 <small id="ai-badge">ai</small></button>
         </div>
         <div class="connection"><span id="conn" role="status">等待连接</span><button id="reconnect" type="button">重连</button></div>
       </div>
 
-      <section class="card stream-tools" aria-label="视频设置与性能">
+      <section id="ownership" class="card" aria-label="AI 屏控制权" hidden>
+        <div>
+          <h2 id="owner-title" role="status">正在读取控制权</h2>
+          <p id="owner-note"></p>
+        </div>
+        <button type="button" id="owner-button" class="primary" disabled>接管 AI 屏</button>
+      </section>
+      <section id="stream-tools" class="card stream-tools" aria-label="视频设置与性能">
         <div class="stream-bar">
           <button id="quality-toggle" type="button" aria-expanded="false" aria-controls="quality">画质设置</button>
           <span id="target"></span>
@@ -58,17 +76,30 @@
             <label>帧率上限
               <select id="fps"><option value="30">30 FPS</option><option value="60">60 FPS</option></select>
             </label>
-            <label>目标码率 (Mbps)
+            <label>码率 (Mbps)
               <input id="bitrate" type="number" min="0.5" max="12" step="0.5" inputmode="decimal" required>
+            </label>
+            <label>码率策略
+              <select id="rate-mode">
+                <option value="adaptive">动态</option>
+                <option value="fixed">固定</option>
+              </select>
+            </label>
+            <label>渲染方式
+              <select id="renderer">
+                <option value="native">WebRTC 原生</option>
+                <option value="webcodecs">WebCodecs（实验）</option>
+              </select>
             </label>
             <button id="apply-quality" class="primary" type="submit" disabled>应用并重连</button>
           </div>
-          <p>码率可选 0.5–12 Mbps，每次调整 0.5。横屏自动交换宽高，两个工作区分别记忆设置。</p>
+          <p>可选 0.5–12 Mbps。动态模式将此值作为上限，丢包时降低码率。两个工作区分别记忆设置。</p>
+          <p id="render-hint">WebCodecs 使用独立线程解码，失败时自动切回原生播放。</p>
         </form>
         <p id="quality-notice" role="status" hidden></p>
         <div id="stats" hidden>
           <dl>
-            <div><dt>显示 FPS</dt><dd id="stat-display">—</dd></div>
+            <div><dt id="display-label">显示 FPS</dt><dd id="stat-display">—</dd></div>
             <div><dt>解码 FPS</dt><dd id="stat-decode">—</dd></div>
             <div><dt>接收 FPS</dt><dd id="stat-receive">—</dd></div>
             <div><dt>编码 FPS</dt><dd id="stat-encode">—</dd></div>
@@ -87,18 +118,32 @@
             <div><dt>IDR 请求</dt><dd id="stat-sync-requests">—</dd></div>
             <div><dt>已编关键帧</dt><dd id="stat-keyframes">—</dd></div>
           </dl>
+          <p id="playback"></p>
           <p>静止画面会降低帧率和码率。输入确认是从发送到手机回复的耗时，不含画面回传。</p>
         </div>
       </section>
 
       <div class="layout">
         <section class="viewer" aria-label="虚拟屏画面">
+          <img id="preview" hidden alt="AI 屏只读预览" draggable="false">
           <video id="screen" muted autoplay playsinline disablepictureinpicture tabindex="0" aria-label="远控画面，支持点击、长按、拖动和滚轮。右键或 Escape 返回。"></video>
           <p id="screen-note" class="screen-note" role="status">等待画面</p>
           <div class="screen-caption"><span id="device">读取手机状态</span><span id="resolution">—</span></div>
         </section>
 
-        <aside class="card tools">
+        <aside id="observer" class="card tools" hidden>
+          <section>
+            <h2>当前应用</h2>
+            <p id="preview-activity"></p>
+            <p id="preview-time"></p>
+          </section>
+          <section>
+            <h2>MCP 控机</h2>
+            <p id="mcp-status"></p>
+            <p>接管后可以启动应用、调整画质和使用键鼠。退出接管时保留当前页面，AI 需要重新观察。</p>
+          </section>
+        </aside>
+        <aside class="card tools" id="input-tools">
           <section>
             <h2>应用</h2>
             <p id="activity">读取工作区状态</p>

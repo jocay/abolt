@@ -12,14 +12,25 @@ const presets = {
   hd: { size: 1080, fps: 60, bitrate: 8_000_000 },
 };
 const savedVideo = { human: loadVideo("human"), ai: loadVideo("ai") };
+const canDecode = !!(window.RTCRtpScriptTransform && window.RTCRtpReceiver &&
+  "transform" in RTCRtpReceiver.prototype && window.Worker && window.VideoDecoder &&
+  window.EncodedVideoChunk && HTMLCanvasElement.prototype.transferControlToOffscreen);
+if (!canDecode) {
+  $("renderer").querySelector('[value="webcodecs"]').disabled = true;
+  $("render-hint").textContent = "当前浏览器缺少 WebCodecs、接收端编码变换或离屏画布支持，使用 WebRTC 原生播放。";
+}
+const savedModes = { human: loadMode("human"), ai: loadMode("ai") };
 const state = {
   paired: false, suspended: document.hidden, workspace: "human", tab: "",
   generation: 0, peer: null, ref: null, abort: null, geometry: null,
   connected: false, connecting: false, frame: false, busy: false, status: null, statusFresh: false,
   retry: null, attempts: 0, blocked: false, lease: null, deadline: null,
+  firstDeadline: null, waitingForApp: false,
   statusTimer: null, statusRequest: null, appsRequest: null, appsLoaded: false, gesture: null,
   input: null, rotating: false, composing: false, commitTimer: null,
   video: presets.default, startedAt: 0, firstFrameMs: null, stats: null,
+  mode: savedModes.human, decoder: null, lowDelay: false,
+  changingOwner: false, previewRequest: null, previewURL: null, previewStamp: null,
 };
 
 function validVideo(video) {
@@ -44,11 +55,26 @@ function videoDraft() {
   return { size: Number($("size").value), fps: Number($("fps").value), bitrate: Math.round($("bitrate").valueAsNumber * 1e6) };
 }
 
+function loadMode(workspace) {
+  let value;
+  try { value = JSON.parse(localStorage.getItem(`abolt.mode.${workspace}`)); } catch { /* Optional. */ }
+  return { adaptive: value?.adaptive !== false,
+    renderer: canDecode && value?.renderer === "webcodecs" ? "webcodecs" : "native" };
+}
+
+function modeDraft() {
+  return { adaptive: $("rate-mode").value === "adaptive", renderer: $("renderer").value };
+}
+
+function sameMode(a, b) {
+  return a.adaptive === b.adaptive && a.renderer === b.renderer;
+}
+
 function updateQuality() {
   const draft = videoDraft();
   $("preset").value = Object.keys(presets).find((name) => sameVideo(draft, presets[name])) ?? "custom";
-  $("apply-quality").disabled = !state.paired || state.suspended || state.busy || state.connecting ||
-    !validVideo(draft) || sameVideo(draft, state.video);
+  $("apply-quality").disabled = !state.paired || state.suspended || state.busy || state.connecting || observing() ||
+    !validVideo(draft) || (sameVideo(draft, state.video) && sameMode(modeDraft(), state.mode));
 }
 
 function fillQuality(video) {
@@ -60,10 +86,30 @@ function fillQuality(video) {
 
 function selectVideo(video, notice = "") {
   state.video = video;
-  $("target").textContent = `目标 ${video.size}p · ${video.fps} FPS · ${video.bitrate / 1e6} Mbps`;
+  $("rate-mode").value = state.mode.adaptive ? "adaptive" : "fixed";
+  $("renderer").value = state.mode.renderer;
   $("quality-notice").textContent = notice;
   $("quality-notice").hidden = !notice;
   fillQuality(video);
+  playbackStatus();
+}
+
+function playbackStatus() {
+  const ws = state.status?.workspaces?.[state.workspace];
+  const active = state.statusFresh && state.geometry && ws?.geometry_id === state.geometry.geometry_id ? ws.video : null;
+  const { size, fps, bitrate } = state.video;
+  const adaptive = state.mode.adaptive && !active?.bitrate_rejected;
+  const rate = ((active?.target_bitrate ?? bitrate) / 1e6).toFixed(2).replace(/0$/, "");
+  const renderName = state.mode.renderer === "webcodecs" ? "WebCodecs" : "WebRTC";
+  $("target").textContent = `${size}p · ${fps} FPS · ${adaptive ? "动态" : "固定"} ${rate} Mbps · ${renderName}`;
+  $("display-label").textContent = state.decoder ? "绘制 FPS" : "显示 FPS";
+  const buffer = state.lowDelay ? "已请求最低缓冲" : "浏览器默认缓冲";
+  const policy = active?.bitrate_rejected ? "编码器拒绝动态调整，已保留上次目标" :
+    adaptive ? `码率上限 ${bitrate / 1e6} Mbps · 调节 ${active?.bitrate_updates ?? 0} 次` : "固定码率";
+  const input = state.status?.input_transport;
+  const transport = active && input?.geometry_id === state.geometry.geometry_id
+    ? `输入建连 ${input.connections} 次 · 长连接确认 ${input.confirmed} 次 · 短连接回退 ${input.fallbacks} 次` : "";
+  $("playback").textContent = [renderName, buffer, policy, transport].filter(Boolean).join(" · ");
 }
 
 function fallbackVideo(reason) {
@@ -78,7 +124,7 @@ function fallbackVideo(reason) {
 
 function syncStats() {
   if (!$("stats").hidden && state.connected && state.geometry && !state.suspended) {
-    state.stats ??= startStats(state.peer, screen);
+    state.stats ??= startStats(state.peer, screen, state.decoder);
     state.stats.firstFrame(state.firstFrameMs);
   } else if (state.stats) {
     state.stats.stop();
@@ -98,7 +144,10 @@ function showMessage(message = "") {
 function friendly(error) {
   const message = error.message || "请求失败";
   const messages = {
-    "Pair this browser first": "配对已失效，请在手机上重新执行 abolt pair。",
+    "Pair this browser first": "会话已失效，请使用配对码或固定密码重新登录。",
+    "Invalid password or token login disabled": "固定密码不正确，或手机尚未启用 Token 登录。",
+    "Web token login temporarily limited": "密码验证中或尝试次数过多，请稍后重试。仍可使用配对码。",
+    "Login state changed": "登录状态已更改，请重新登录。",
     "Generate a fresh pairing code on the phone": "配对码已过期或尝试次数过多，请在手机上重新生成。",
     "Incorrect pairing code": "配对码不正确。",
     "Android bridge unavailable": "Android 桥接暂时离线，恢复后会自动重连。",
@@ -106,6 +155,8 @@ function friendly(error) {
     "Stream ended; reconnect to continue": "推流已结束，正在重新连接。",
     "Invalid video settings": "画质参数超出可用范围，请重新选择。",
     "Video configuration failed": "手机无法启动当前画质，请降低分辨率或帧率。",
+    "AI ownership changed": "AI 屏控制权已变化，请查看当前状态。",
+    "AI control paused; check ownership before retrying": "切换未完成，AI 操作已暂停。请确认手机状态后重试。",
   };
   if (messages[message]) return messages[message];
   if (/Virtual display (resize timed out|changed during resize)/.test(message)) {
@@ -156,24 +207,129 @@ function deviceRestriction() {
   if (!status) return "正在读取设备状态";
   if (!status.credential_storage_unlocked) return "手机重启后等待首次本地解锁（BFU）";
   if (status.user_id !== 0) return "请在手机上切回主用户";
-  if (status.keyguard_locked || status.device_locked) return "系统已锁屏，请在手机上本地解锁";
+  if (status.device_locked || status.workspace_access === false ||
+      (status.keyguard_locked && status.workspace_access !== true)) return "系统已锁屏，请在手机上本地解锁";
   return "";
 }
 
+function observing() {
+  return state.workspace === "ai" && state.status?.ai_control?.mode !== "manual";
+}
+
+function renderOwnership() {
+  const owner = state.status?.ai_control;
+  const manual = owner?.mode === "manual";
+  const pending = state.changingOwner || owner?.mode === "switching";
+  const preview = observing();
+  $("ownership").hidden = state.workspace !== "ai";
+  $("ownership").dataset.mode = owner?.mode || "";
+  $("ai-badge").textContent = manual ? "接管中" : "ai";
+  $("owner-title").textContent = pending ? "正在切换控制权" : !owner ? "正在读取控制权" :
+    manual ? "人工接管中 · AI 已暂停" : "AI 托管 · 只读旁观";
+  $("owner-note").textContent = pending ? "正在结束上一方的输入，请稍候。" : manual ?
+    "切屏、断线或关闭网页都会保留接管。处理完成后请主动交还。" :
+    "画面约每 2.5 秒刷新一次。点击接管后，AI 将停止操作。";
+  $("owner-button").textContent = manual ? "退出接管" : "接管 AI 屏";
+  $("owner-button").disabled = !state.statusFresh || !owner || pending || state.suspended || !!deviceRestriction();
+  $("reconnect").disabled = state.changingOwner;
+  for (const button of workspaceButtons) button.disabled = state.changingOwner;
+  $("preview").hidden = $("observer").hidden = !preview;
+  screen.hidden = $("stream-tools").hidden = $("input-tools").hidden = preview;
+  $("mcp-status").textContent = owner?.mcp_enabled ? "已启用 · 仅允许操作 AI 屏" :
+    "尚未启用。可在手机 Root 终端执行 abolt mcp-token 生成凭据。";
+}
+
+function clearPreview() {
+  state.previewRequest?.abort();
+  state.previewRequest = null;
+  $("preview").removeAttribute("src");
+  if (state.previewURL) URL.revokeObjectURL(state.previewURL);
+  state.previewURL = null;
+  state.previewStamp = null;
+  $("preview-time").textContent = "";
+}
+
+async function refreshPreview() {
+  if (!state.paired || state.suspended || !observing() || state.previewRequest || state.changingOwner ||
+      !state.statusFresh || deviceRestriction() || state.status.ai_control?.mode !== "managed") return;
+  // Reuse the local frame while the compositor is idle. A rotation or
+  // bridge restart invalidates the geometry even if the counter repeats.
+  const ws = state.status.workspaces.ai;
+  const stamp = ws.geometry_id ? `${ws.geometry_id}/${ws.frame_sequence}` : null;
+  if (stamp && stamp === state.previewStamp) return;
+  const request = new AbortController();
+  state.previewRequest = request;
+  const timer = setTimeout(() => request.abort(), 8000);
+  try {
+    const response = await fetch("/api/ai/preview", { cache: "no-store", signal: request.signal });
+    if (state.previewRequest !== request) return;
+    if (response.status === 401) { requirePairing(); return; }
+    if (response.status === 204) return;
+    if (!response.ok || response.headers.get("Content-Type") !== "image/png") throw new Error();
+    const image = await response.blob();
+    if (state.previewRequest !== request || !observing()) return;
+    const old = state.previewURL;
+    state.previewURL = URL.createObjectURL(image);
+    state.previewStamp = stamp;
+    $("preview").src = state.previewURL;
+    if (old) URL.revokeObjectURL(old);
+    $("preview-time").textContent = `最近取帧 · ${new Date().toLocaleTimeString()}`;
+    $("conn").textContent = "只读旁观";
+    render();
+  } catch {
+    if (state.previewRequest !== request) return;
+    clearPreview();
+    $("conn").textContent = "等待预览恢复";
+    render();
+  } finally {
+    clearTimeout(timer);
+    if (state.previewRequest === request) state.previewRequest = null;
+  }
+}
+
+async function changeOwner() {
+  if ($("owner-button").disabled || state.workspace !== "ai") return;
+  const owner = state.status.ai_control;
+  const mode = owner.mode === "manual" ? "managed" : "manual";
+  state.changingOwner = true;
+  state.blocked = false;
+  state.attempts = 0;
+  state.statusRequest?.abort();
+  state.statusRequest = null;
+  clearTimeout(state.statusTimer);
+  void disconnect();
+  showMessage();
+  $("conn").textContent = "正在切换";
+  try {
+    await api("/api/ai/owner", { tab: state.tab, mode, revision: owner.revision });
+  } catch (error) {
+    if (error.status === 401) requirePairing();
+    showMessage(friendly(error));
+  } finally {
+    // A lost response may still represent an accepted handover. Read the
+    // authoritative state; never replay the transition or a previous input.
+    state.changingOwner = false;
+    state.statusFresh = false;
+    render();
+    if (state.paired && !state.suspended) void connect();
+  }
+}
+
 function canControl() {
-  return state.paired && !state.suspended && state.connected && state.geometry &&
+  return state.paired && !state.suspended && !state.changingOwner && !observing() && state.connected && state.geometry &&
     state.statusFresh && !deviceRestriction() && !state.busy;
 }
 
 function canPoint() {
-  return canControl() && state.frame && screen.videoWidth === state.geometry.width &&
-    screen.videoHeight === state.geometry.height;
+  return canControl() && state.frame && frameReady();
 }
 
 function render() {
   $("pair").hidden = state.paired;
   $("console").hidden = !state.paired;
+  renderOwnership();
   updateQuality();
+  playbackStatus();
   syncStats();
   for (const button of workspaceButtons) button.setAttribute("aria-pressed", String(button.dataset.ws === state.workspace));
   for (const button of controls) button.disabled = !canControl();
@@ -184,13 +340,23 @@ function render() {
   screen.setAttribute("aria-disabled", String(!canPoint()));
   const ws = state.status?.workspaces?.[state.workspace];
   const restriction = state.statusFresh ? deviceRestriction() : "设备离线或状态读取中";
-  $("device").textContent = restriction || (state.status.touch_guard?.active
-    ? "设备已解锁 · 物理触控防护开启" : "设备已解锁 · 物理触控防护未开启");
+  const device = state.status?.keyguard_locked ? "主屏滑动锁屏" : "设备已解锁";
+  $("device").textContent = restriction || device + (state.status.startup_black === "active" ? " · 实体屏已关闭" : "") + (state.status.touch_guard?.active
+    ? " · 物理触控防护开启" : " · 物理触控防护未开启");
   $("activity").textContent = restriction || (ws?.visible_top_activity
     ? ws.visible_top_activity : "当前屏为空栈，请启动一个应用。");
+  $("preview-activity").textContent = restriction || ws?.visible_top_activity || "当前屏没有运行中的应用";
   $("resolution").textContent = state.geometry
-    ? `${state.geometry.width} × ${state.geometry.height} · ${state.workspace}` : "—";
+    ? `${state.geometry.width} × ${state.geometry.height} · ${state.workspace}` :
+      observing() && ws ? `${ws.width} × ${ws.height} · ai` : "—";
   let note = restriction;
+  if (!note && observing()) {
+    note = ws?.visible_top_activity === null ? "AI 屏暂无应用，接管后可手动启动。" :
+      state.previewURL ? "" : "等待读取 AI 屏";
+    $("screen-note").textContent = note;
+    $("screen-note").hidden = !note;
+    return;
+  }
   if (!note && state.rotating) note = "正在切换画面方向";
   if (!note && !state.connected) note = state.suspended ? "画面已暂停" : "等待连接画面";
   if (!note && ws?.visible_top_activity === null) note = "当前屏没有运行中的应用，请从右侧选择并启动。";
@@ -232,10 +398,13 @@ function release(ref, beacon = false) {
 
 function disconnect(beacon = false) {
   state.generation++;
+  clearPreview();
   clearTimeout(state.retry);
   clearTimeout(state.lease);
   clearTimeout(state.deadline);
-  state.retry = state.lease = state.deadline = null;
+  clearTimeout(state.firstDeadline);
+  state.retry = state.lease = state.deadline = state.firstDeadline = null;
+  state.waitingForApp = false;
   forgetInput();
   state.abort?.abort();
   state.abort = null;
@@ -243,6 +412,10 @@ function disconnect(beacon = false) {
   state.ref = null;
   const peer = state.peer;
   state.peer = null;
+  state.decoder?.worker.terminate();
+  state.decoder?.canvas.remove();
+  state.decoder = null;
+  state.lowDelay = false;
   peer?.close();
   screen.srcObject = null;
   state.connected = state.connecting = state.frame = state.busy = state.rotating = false;
@@ -261,7 +434,7 @@ function requirePairing() {
   state.appsRequest?.abort();
   clearTimeout(state.statusTimer);
   void disconnect();
-  $("conn").textContent = "等待配对";
+  $("conn").textContent = "等待登录";
   render();
 }
 
@@ -313,10 +486,93 @@ async function renewLease(generation) {
   } catch (error) { retryConnection(error, generation); }
 }
 
+// A connected empty display may legitimately produce no H.264 access units.
+// Only trust the matching generation: the previous stream may have been empty.
+function emptyStream() {
+  const ws = state.status?.workspaces?.[state.workspace];
+  return state.connected && state.statusFresh && !!state.geometry &&
+    ws?.geometry_id === state.geometry.geometry_id && ws.visible_top_activity === null;
+}
+
+function syncFirstDeadline() {
+  if (!state.peer?.remoteDescription || !state.geometry || state.firstFrameMs !== null) return;
+  if (emptyStream()) {
+    clearTimeout(state.firstDeadline);
+    state.firstDeadline = null;
+    state.waitingForApp = true;
+    return;
+  }
+  if (state.waitingForApp) {
+    if (!state.statusFresh || !state.connected) return;
+    state.waitingForApp = false;
+    state.startedAt = performance.now();
+  }
+  if (state.firstDeadline !== null) return;
+  const generation = state.generation;
+  state.firstDeadline = setTimeout(() => {
+    if (generation !== state.generation) return;
+    state.firstDeadline = null;
+    if (emptyStream()) { syncFirstDeadline(); return; }
+    if (state.connected && state.decoder) { fallbackRenderer(generation, "WebCodecs 等待首帧超时"); return; }
+    if (state.connected && fallbackVideo("等待当前画质的首帧超时")) return;
+    retryConnection(new APIError(state.connected ? "应用未输出可用首帧，正在重新连接。" :
+      "未建立实时连接，请确认局域网允许 UDP 41000–41015。"), generation);
+  }, 15000);
+}
+
+function requestLowDelay(receiver) {
+  // Both APIs accept zero. A target is a hint, not a measurement of playout delay.
+  for (const name of ["jitterBufferTarget", "playoutDelayHint"]) {
+    try {
+      if (name in receiver) {
+        receiver[name] = 0;
+        if (receiver[name] === 0) return true;
+      }
+    } catch { /* Some implementations only expose a getter. */ }
+  }
+  return false;
+}
+
+function fallbackRenderer(generation, reason) {
+  if (generation !== state.generation || state.mode.renderer !== "webcodecs") return;
+  state.mode = { ...state.mode, renderer: "native" };
+  selectVideo(state.video, `${reason}，正在用相同画质切回 WebRTC 原生播放。`);
+  void connect();
+}
+
+function attachDecoder(receiver, geometry, generation) {
+  const canvas = document.createElement("canvas");
+  canvas.className = "decoded";
+  canvas.setAttribute("aria-hidden", "true");
+  canvas.width = geometry.width;
+  canvas.height = geometry.height;
+  const surface = canvas.transferControlToOffscreen();
+  const worker = new Worker("/decoder.js");
+  const decoder = { worker, canvas, ready: false };
+  state.decoder = decoder;
+  // The video remains the focus and hit target. Both surfaces use object-fit: contain.
+  screen.after(canvas);
+  worker.onerror = () => fallbackRenderer(generation, "无法启动 WebCodecs 线程");
+  worker.onmessage = ({ data }) => {
+    if (state.decoder !== decoder || generation !== state.generation) return;
+    if (data.error) { fallbackRenderer(generation, data.error); return; }
+    if (data.drawn) {
+      decoder.lastDraw = performance.now();
+      decoder.stalled = 0;
+    }
+    if (data.drawn && !decoder.ready) {
+      decoder.ready = true;
+      updateFrame();
+    }
+    if (data.counters) state.stats?.decoded(data.counters, data.at);
+  };
+  receiver.transform = new RTCRtpScriptTransform(worker, { canvas: surface }, [surface]);
+}
+
 // HTTPS-only signaling is a single retry. Every independent connection can
 // negotiate a new DataChannel, including after a workspace or quality change.
 async function connect({ httpsOnly = false } = {}) {
-  if (!state.paired || state.suspended || state.blocked) return;
+  if (!state.paired || state.suspended || state.blocked || state.changingOwner) return;
   const stopped = disconnect();
   const generation = state.generation;
   const workspace = state.workspace;
@@ -334,6 +590,13 @@ async function connect({ httpsOnly = false } = {}) {
     if (generation !== state.generation) return;
     if (!state.statusFresh) throw new APIError("Android bridge unavailable", 503);
     if (deviceRestriction()) { $("conn").textContent = "等待本地解锁"; render(); return; }
+    if (observing()) {
+      $("conn").textContent = state.status.ai_control?.mode === "managed" ? "只读旁观" : "等待控制权";
+      render();
+      void refreshPreview();
+      return;
+    }
+    const revision = workspace === "ai" ? state.status.ai_control.revision : 0;
     if (!window.RTCPeerConnection) {
       const error = new APIError("当前浏览器不支持 WebRTC，请使用支持 H.264 的浏览器。");
       error.fatal = true;
@@ -342,6 +605,7 @@ async function connect({ httpsOnly = false } = {}) {
     const peer = new RTCPeerConnection({ iceServers: [] });
     state.peer = peer;
     const transceiver = peer.addTransceiver("video", { direction: "recvonly" });
+    state.lowDelay = requestLowDelay(transceiver.receiver);
     setupInput(peer, generation, httpsOnly);
     const capabilities = RTCRtpReceiver.getCapabilities?.("video");
     if (capabilities && transceiver.setCodecPreferences) {
@@ -353,8 +617,10 @@ async function connect({ httpsOnly = false } = {}) {
       }
       transceiver.setCodecPreferences(h264);
     }
-    peer.ontrack = ({ track, streams }) => {
+    peer.ontrack = ({ track, streams, receiver }) => {
       if (generation !== state.generation) return;
+      state.lowDelay = requestLowDelay(receiver) || state.lowDelay;
+      if (state.decoder) return;
       screen.srcObject = streams[0] || new MediaStream([track]);
       screen.play().catch(() => {
         if (generation === state.generation) showMessage("浏览器暂停了自动播放，请点击画面播放。");
@@ -364,6 +630,8 @@ async function connect({ httpsOnly = false } = {}) {
       if (generation !== state.generation) return;
       state.connected = peer.connectionState === "connected";
       if (state.connected) {
+        clearTimeout(state.deadline);
+        state.deadline = null;
         displayConnection();
         showMessage();
       } else if (["failed", "closed"].includes(peer.connectionState)) {
@@ -388,25 +656,26 @@ async function connect({ httpsOnly = false } = {}) {
     if (generation !== state.generation) return;
     const ref = { tab: state.tab, stream_id: randomID() };
     state.ref = ref;
-    const answer = await api("/api/offer", { ...ref, workspace, video, sdp: peer.localDescription.sdp }, { signal: abort.signal });
+    const answer = await api("/api/offer", { ...ref, workspace, revision, video, adaptive: state.mode.adaptive,
+      sdp: peer.localDescription.sdp }, { signal: abort.signal });
     if (generation !== state.generation) { void release(ref); return; }
     if (!answer.geometry_id || !(answer.width > 0 && answer.height > 0)) throw new APIError("服务端返回了无效的画面尺寸");
     if (!sameVideo(answer.video, video) || Math.min(answer.width, answer.height) !== video.size) {
       throw new APIError("服务端返回的画质与请求不一致，请更新手机模块。", 422);
     }
     state.geometry = answer;
+    if (state.mode.renderer === "webcodecs") {
+      try { attachDecoder(transceiver.receiver, answer, generation); }
+      catch { fallbackRenderer(generation, "浏览器无法建立 WebCodecs 解码通道"); return; }
+    }
     await peer.setRemoteDescription(answer.answer);
     if (generation !== state.generation) return;
-    state.deadline = setTimeout(() => {
-      if (generation !== state.generation) return;
-      if (state.connected && fallbackVideo("等待当前画质的首帧超时")) return;
-      retryConnection(new APIError("未收到实时画面，请确认局域网允许 UDP 41000–41015。"), generation);
-    }, 15000);
     void renewLease(generation);
     updateFrame();
   } catch (error) {
     if (generation !== state.generation) return;
     const negotiationFailed = error.name === "OperationError" || error.name === "RTCError";
+    if (state.decoder && negotiationFailed) { fallbackRenderer(generation, "WebCodecs 协商失败"); return; }
     if (state.geometry && negotiationFailed && fallbackVideo("浏览器无法协商当前画质")) return;
     if (state.input?.channel && (error.status === 400 || negotiationFailed)) {
       // Some implementations cannot negotiate SCTP alongside the video track.
@@ -423,12 +692,18 @@ async function connect({ httpsOnly = false } = {}) {
   }
 }
 
+function frameReady() {
+  if (!state.peer || !state.geometry) return false;
+  if (state.decoder) return state.decoder.ready;
+  return !!screen.srcObject && screen.readyState >= 2 &&
+    screen.videoWidth === state.geometry.width && screen.videoHeight === state.geometry.height;
+}
+
 function updateFrame() {
-  state.frame = !!(state.peer && screen.srcObject && screen.readyState >= 2 && state.geometry &&
-    screen.videoWidth === state.geometry.width && screen.videoHeight === state.geometry.height);
+  state.frame = frameReady();
   if (state.connected && state.frame) {
-    clearTimeout(state.deadline);
-    state.deadline = null;
+    clearTimeout(state.firstDeadline);
+    state.firstDeadline = null;
     if (state.firstFrameMs === null) {
       state.attempts = 0;
       state.firstFrameMs = performance.now() - state.startedAt;
@@ -438,14 +713,23 @@ function updateFrame() {
         try { localStorage.setItem(`abolt.video.${state.workspace}`, JSON.stringify(state.video)); }
         catch { /* Keep the in-memory preference if storage is disabled. */ }
       }
+      if (!sameMode(state.mode, savedModes[state.workspace])) {
+        savedModes[state.workspace] = state.mode;
+        try { localStorage.setItem(`abolt.mode.${state.workspace}`, JSON.stringify(state.mode)); }
+        catch { /* In-memory preference only. */ }
+      }
     }
-  } else clearGesture();
+    state.waitingForApp = false;
+  } else {
+    clearGesture();
+    syncFirstDeadline();
+  }
   render();
 }
 
 // A single in-flight status read avoids an old response overwriting newer geometry.
 async function refreshStatus() {
-  if (!state.paired || state.suspended) return;
+  if (!state.paired || state.suspended || state.changingOwner) return;
   if (state.statusRequest) return state.statusRequest.promise;
   clearTimeout(state.statusTimer);
   const request = new AbortController();
@@ -457,21 +741,41 @@ async function refreshStatus() {
       const previousRestriction = deviceRestriction();
       const status = await api("/api/status", undefined, { signal: request.signal });
       if (request.signal.aborted || !state.paired) return;
+      const oldOwner = state.status?.ai_control;
+      const wasFresh = state.statusFresh;
       state.status = status;
       state.statusFresh = true;
       if (deviceRestriction()) {
+        clearPreview();
         if (state.ref || state.peer) void disconnect();
         $("conn").textContent = "等待本地解锁";
       } else {
         if (!state.appsLoaded) void refreshApps();
+        if (state.workspace === "ai" && oldOwner &&
+            (oldOwner.revision !== status.ai_control?.revision || oldOwner.mode !== status.ai_control?.mode)) {
+          state.blocked = false;
+          if (!state.connecting || state.peer) void connect();
+        }
+        if (observing() && !state.connecting) void refreshPreview();
         const ws = status.workspaces?.[state.workspace];
         if (generation === state.generation && geometryID && ws?.geometry_id === geometryID) {
           state.stats?.encoder(ws.video);
+          syncFirstDeadline();
+          const decoder = state.decoder;
+          if (decoder?.ready && state.connected) {
+            // Idle screens can legitimately stop encoding. Fall back only when
+            // new source frames repeatedly fail to produce a canvas update.
+            const frames = ws.video?.frames_encoded;
+            const stuck = frames > decoder.encoded && performance.now() - decoder.lastDraw > 4000;
+            decoder.encoded = frames;
+            decoder.stalled = stuck ? decoder.stalled + 1 : 0;
+            if (decoder.stalled >= 2) { fallbackRenderer(generation, "WebCodecs 画面停止更新"); return; }
+          }
         }
         if (generation === state.generation && geometryID && geometryID === state.geometry?.geometry_id &&
             state.connected && (!ws?.geometry_id || ws.geometry_id !== geometryID)) {
           void connect();
-        } else if (previousRestriction && !state.connecting && !state.peer && !state.ref && !state.retry && !state.blocked) {
+        } else if ((previousRestriction || !wasFresh) && !state.connecting && !state.peer && !state.ref && !state.retry && !state.blocked) {
           // Defer until this status request has been retired.
           state.retry = setTimeout(() => { state.retry = null; void connect(); }, 0);
         }
@@ -480,6 +784,7 @@ async function refreshStatus() {
     } catch (error) {
       if (request.signal.aborted || (generation !== state.generation && error.status !== 401)) return;
       state.statusFresh = false;
+      clearPreview();
       clearGesture();
       if (error.status === 401) { requirePairing(); showMessage(friendly(error)); }
       else if (state.input?.sent.length) retryConnection(error, state.generation);
@@ -658,6 +963,7 @@ async function control(action, extra = {}) {
       $("conn").textContent = "正在切换方向";
       render();
     }
+    if (action === "launch" && state.waitingForApp) state.startedAt = performance.now();
     await api("/api/control", {
       ...state.ref, workspace: state.workspace, action, ...extra,
     }, { signal: state.abort.signal });
@@ -862,11 +1168,12 @@ $("preset").addEventListener("change", () => {
   const preset = presets[$("preset").value];
   if (preset) fillQuality(preset);
 });
-for (const name of ["size", "fps", "bitrate"]) $(name).addEventListener("input", updateQuality);
+for (const name of ["size", "fps", "bitrate", "rate-mode", "renderer"]) $(name).addEventListener("input", updateQuality);
 $("quality").addEventListener("submit", async (event) => {
   event.preventDefault();
   const video = videoDraft();
-  if ($("apply-quality").disabled || !validVideo(video) || sameVideo(video, state.video)) return;
+  const mode = modeDraft();
+  if ($("apply-quality").disabled || !validVideo(video) || (sameVideo(video, state.video) && sameMode(mode, state.mode))) return;
   const generation = state.generation;
   const pipe = state.input;
   state.busy = true;
@@ -880,6 +1187,7 @@ $("quality").addEventListener("submit", async (event) => {
   state.busy = false;
   state.blocked = false;
   state.attempts = 0;
+  state.mode = mode;
   selectVideo(video);
   showMessage();
   void connect();
@@ -888,6 +1196,7 @@ $("quality").addEventListener("submit", async (event) => {
 for (const button of workspaceButtons) button.addEventListener("click", () => {
   if (state.workspace === button.dataset.ws) return;
   state.workspace = button.dataset.ws;
+  state.mode = savedModes[state.workspace];
   selectVideo(savedVideo[state.workspace]);
   try { localStorage.setItem("abolt.workspace", state.workspace); } catch { /* Storage may be disabled. */ }
   state.attempts = 0;
@@ -903,6 +1212,7 @@ $("launch").addEventListener("click", () => void control("launch", { value: $("a
 $("send").addEventListener("click", () => void control("text", { value: $("text").value }));
 $("app").addEventListener("change", render);
 $("refresh").addEventListener("click", () => void refreshApps());
+$("owner-button").addEventListener("click", changeOwner);
 $("reconnect").addEventListener("click", () => {
   state.blocked = false;
   state.attempts = 0;
@@ -922,18 +1232,42 @@ async function startPaired() {
   void connect();
 }
 
-$("pair-form").addEventListener("submit", async (event) => {
-  event.preventDefault();
-  const button = event.submitter || $("pair-form").querySelector("button");
-  button.disabled = true;
-  showMessage();
-  try {
-    await api("/api/pair", { code: $("code").value.trim() });
-    $("code").value = "";
-    await startPaired();
-  } catch (error) { showMessage(friendly(error)); }
-  finally { button.disabled = false; }
-});
+const loginMethods = document.querySelectorAll("[data-login]");
+for (const method of loginMethods) {
+  const form = $(method.getAttribute("aria-controls"));
+  const password = method.dataset.login === "token";
+  const field = $(password ? "web-password" : "code");
+  method.addEventListener("click", () => {
+    for (const other of loginMethods) {
+      other.setAttribute("aria-pressed", String(other === method));
+      $(other.getAttribute("aria-controls")).hidden = other !== method;
+    }
+    if (!password) $("web-password").value = "";
+    showMessage();
+    field.focus();
+  });
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const submit = form.querySelector("button");
+    if (submit.disabled || form.hidden) return;
+    for (const item of loginMethods) item.disabled = true;
+    submit.disabled = true;
+    showMessage();
+    try {
+      if (password) await api("/api/web-token", { password: field.value });
+      else await api("/api/pair", { code: field.value.trim() });
+      $("code").value = "";
+      $("web-password").value = "";
+      await startPaired();
+    } catch (error) {
+      if (password) field.value = "";
+      showMessage(friendly(error));
+    } finally {
+      for (const item of loginMethods) item.disabled = false;
+      submit.disabled = false;
+    }
+  });
+}
 
 function suspend() {
   state.suspended = true;
@@ -961,6 +1295,7 @@ async function boot() {
     if (!window.isSecureContext || !window.crypto?.getRandomValues) throw new APIError("请使用手机输出的 HTTPS 地址访问，并核对、信任其证书。");
     state.tab = randomID();
     try { if (localStorage.getItem("abolt.workspace") === "ai") state.workspace = "ai"; } catch { /* Optional preference. */ }
+    state.mode = savedModes[state.workspace];
     selectVideo(savedVideo[state.workspace]);
     const session = await api("/api/session");
     if (session.paired) await startPaired(); else render();

@@ -20,12 +20,15 @@ import android.os.PowerManager;
 import android.os.SystemClock;
 import android.os.UserManager;
 import android.system.Os;
+import android.system.OsConstants;
+import android.system.StructPollfd;
 import android.view.Display;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
+import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
@@ -46,10 +49,11 @@ import java.util.concurrent.TimeUnit;
 public final class Main {
     private static final String SOCKET = "abolt.bridge";
     private static final String VIDEO_SOCKET = "abolt.video";
+    private static final String INPUT_SOCKET = "abolt.input";
     private static final int AGENT_UID = 9999;
     private static final String DEFAULT_WORKSPACE = "human";
     private static final String[] WORKSPACE_IDS = { "human", "ai" };
-    private static final int MAX_RESPONSE = 8 * 1024 * 1024;
+    private static final int MAX_RESPONSE = 10 * 1024 * 1024;
     private static final String COMPONENT = "[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+/[A-Za-z_.$][A-Za-z0-9_.$]*";
 
     public static void main(String[] args) {
@@ -57,13 +61,14 @@ public final class Main {
             if (Os.getuid() != 0) {
                 throw new SecurityException("abolt bridge requires local root");
             }
-            if ((args.length == 1 || args.length == 2) && "serve".equals(args[0])) {
+            boolean startupBlack = args.length == 4 && "--black-screen".equals(args[2]);
+            if ((args.length == 1 || args.length == 2 || startupBlack) && "serve".equals(args[0])) {
                 if (Build.VERSION.SDK_INT != 36) {
                     throw new IllegalStateException("Only Android SDK 36 is supported by this prototype");
                 }
                 // Bind before creating virtual displays to prevent duplicate bridge instances.
-                byte[] capability = args.length == 2 ? Files.readAllBytes(Path.of(args[1])) : new byte[0];
-                if (args.length == 2 && capability.length != 64) throw new IOException("Invalid agent capability");
+                byte[] capability = args.length >= 2 ? Files.readAllBytes(Path.of(args[1])) : new byte[0];
+                if (args.length >= 2 && capability.length != 64) throw new IOException("Invalid agent capability");
                 try (LocalServerSocket server = new LocalServerSocket(SOCKET);
                      LocalServerSocket video = new LocalServerSocket(VIDEO_SOCKET)) {
                     if (Looper.getMainLooper() == null) Looper.prepareMainLooper();
@@ -91,6 +96,10 @@ public final class Main {
                         Thread stream = new Thread(() -> serveVideo(video, bridge, capability), "abolt-video-rpc");
                         stream.setDaemon(true);
                         stream.start();
+                        Thread input = new Thread(() -> serveInput(bridge, capability), "abolt-input-rpc");
+                        input.setDaemon(true);
+                        input.start();
+                        if (startupBlack) bridge.startupPanel.arm(args[3]);
                         Looper.loop();
                     }
                 }
@@ -147,10 +156,11 @@ public final class Main {
                     String[] args = new String[count];
                     for (int i = 0; i < count; i++) args[i] = input.readUTF();
                     if (agent && !List.of("status", "apps", "launch-app", "gesture", "pointer",
-                            "scroll", "key", "text", "insert", "orient", "video-sync").contains(args[0])) {
+                            "scroll", "key", "text", "insert", "orient", "video-sync", "video-bitrate",
+                            "ai-observe", "ai-action", "ai-launch", "ai-preview", "ai-reset").contains(args[0])) {
                         throw new SecurityException("Command unavailable");
                     }
-                    response = bridge.dispatch(args);
+                    response = bridge.dispatch(args, socket);
                     if (response.length > MAX_RESPONSE) throw new IOException("Response is too large");
                     success = true;
                 } catch (Exception e) {
@@ -167,6 +177,15 @@ public final class Main {
         }
     }
 
+    // Only one outstanding request per socket. EOF or a second request before
+    // the reply means the current action must not start.
+    static void requireConnected(LocalSocket socket) throws Exception {
+        StructPollfd poll = new StructPollfd();
+        poll.fd = socket.getFileDescriptor();
+        poll.events = (short) OsConstants.POLLIN;
+        if (Os.poll(new StructPollfd[]{poll}, 0) != 0) throw new IOException("Request cancelled");
+    }
+
     private static boolean authenticate(LocalSocket socket, DataInputStream input, byte[] capability) throws IOException {
         int uid = socket.getPeerCredentials().getUid();
         if (uid == 0) return false;
@@ -175,6 +194,53 @@ public final class Main {
         input.readFully(presented);
         if (!MessageDigest.isEqual(presented, capability)) throw new SecurityException("Peer is not authorized");
         return true;
+    }
+
+    // One ordered input connection for the single live video. Bind workspace
+    // and geometry once. No command on this socket can change either field.
+    private static void serveInput(Bridge bridge, byte[] capability) {
+        try (LocalServerSocket server = new LocalServerSocket(INPUT_SOCKET)) {
+            while (true) {
+                try (LocalSocket socket = server.accept()) {
+                    socket.setSoTimeout(2000);
+                    DataInputStream in = new DataInputStream(new BufferedInputStream(socket.getInputStream()));
+                    DataOutputStream out = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream()));
+                    if (!authenticate(socket, in, capability)) continue;
+                    String id = in.readUTF(), geometry = in.readUTF();
+                    try {
+                        bridge.requireUnlockedOwner();
+                        bridge.workspace(id).requireLive(geometry);
+                    } catch (Exception e) {
+                        writeReply(out, false, message(e).getBytes(StandardCharsets.UTF_8));
+                        continue;
+                    }
+                    writeReply(out, true, new byte[0]);
+                    socket.setSoTimeout(0);
+                    while (true) {
+                        int op = in.readUnsignedByte();
+                        String[] args = switch (op) {
+                            case 1 -> new String[]{"pointer", id, geometry, in.readUTF(), in.readUTF()};
+                            case 2 -> new String[]{"scroll", id, geometry, in.readUTF()};
+                            case 3 -> new String[]{"key", id, in.readUTF(), in.readUTF(), geometry};
+                            case 4 -> new String[]{"insert", id, in.readUTF(), geometry};
+                            default -> throw new IOException("Unknown input");
+                        };
+                        byte[] data;
+                        try {
+                            data = bridge.dispatchInput(op, args, socket);
+                        } catch (Exception e) {
+                            writeReply(out, false, message(e).getBytes(StandardCharsets.UTF_8));
+                            continue;
+                        }
+                        writeReply(out, true, data);
+                    }
+                } catch (IOException | SecurityException ignored) {
+                    // Stream closure cancels input. LiveVideo.close also cancels held touches.
+                }
+            }
+        } catch (IOException e) {
+            System.err.println("abolt persistent input unavailable, using control RPC");
+        }
     }
 
     private static void serveVideo(LocalServerSocket server, Bridge bridge, byte[] capability) {
@@ -195,6 +261,7 @@ public final class Main {
                         settings = new VideoPipeline.Settings(input.readInt(), input.readInt(), input.readInt());
                     }
                     bridge.requireUnlockedOwner();
+                    requireConnected(socket);
                     video = bridge.workspace(id).openLiveVideo(settings);
                 } catch (Workspace.VideoConfigurationException e) {
                     System.err.println("abolt video configuration failed: " + message(e.getCause()));
@@ -271,6 +338,7 @@ public final class Main {
         private final DisplayManager displays;
         private final PackageManager packages;
         private final KeyguardManager keyguard;
+        private volatile boolean allowSwipe = readSwipePolicy();
         private final UserManager users;
         private final PowerManager power;
         private final PowerManager.WakeLock wake;
@@ -281,6 +349,7 @@ public final class Main {
         private final HandlerThread automationThread;
         private final TouchGuard touchGuard;
         private final EmergencyKeyWatcher emergencyKeys;
+        private final StartupPanel startupPanel;
         private final Map<String, Workspace> workspaces = new LinkedHashMap<>();
         private final Object closeLock = new Object();
         private boolean closed;
@@ -308,6 +377,8 @@ public final class Main {
             // Always clean up any physical touchscreen disabled by a previously killed bridge.
             this.touchGuard.restoreAllPhysicalTouchscreens();
             this.emergencyKeys = new EmergencyKeyWatcher(this::emergencyRestore);
+            this.startupPanel = new StartupPanel(() -> power.isInteractive() && isUnlockedOwner()
+                    && !keyguard.isKeyguardLocked(), wake, touchGuard, emergencyKeys);
 
             try {
                 for (String id : WORKSPACE_IDS) {
@@ -334,9 +405,27 @@ public final class Main {
             return (int) currentUser.invoke(null);
         }
 
+        private static boolean readSwipePolicy() {
+            Path path = Path.of("/data/adb/abolt/lock-policy");
+            try {
+                return !Files.isSymbolicLink(path) && Files.isRegularFile(path) && Files.size(path) <= 16
+                        && "swipe".equals(Files.readString(path).trim());
+            } catch (IOException | SecurityException e) {
+                return false;
+            }
+        }
+
+        // A swipe-only keyguard can be showing without a device lock. Never
+        // dismiss it, change Android policy, or allow a credential/SIM lock.
         private boolean isUnlockedOwner() throws Exception {
-            return user() == 0 && users.isUserUnlocked()
-                    && !keyguard.isKeyguardLocked() && !keyguard.isDeviceLocked();
+            if (user() != 0 || !users.isUserUnlocked() || keyguard.isDeviceLocked()) return false;
+            return !keyguard.isKeyguardLocked() || (allowSwipe && !keyguard.isKeyguardSecure());
+        }
+
+        private void requireLocalSession() throws Exception {
+            if (!isUnlockedOwner() || keyguard.isKeyguardLocked()) {
+                throw new IllegalStateException("Physical panel changes require a locally unlocked phone");
+            }
         }
 
         private void requireUnlockedOwner() throws Exception {
@@ -358,29 +447,106 @@ public final class Main {
         }
 
         private void emergencyRestore() {
+            startupPanel.cancel();
             touchGuard.disableGuard();
             if (wake.isHeld()) {
                 try { wake.release(); } catch (Exception ignored) { }
             }
-            try {
-                File devNull = new File("/dev/null");
-                Process child = new ProcessBuilder("/system/bin/cmd", "display", "power-reset", "0")
-                        .redirectInput(devNull)
-                        .redirectOutput(devNull)
-                        .redirectError(devNull)
-                        .start();
-                try {
-                    child.waitFor(4, TimeUnit.SECONDS);
-                } finally {
-                    if (child.isAlive()) child.destroyForcibly();
-                }
-            } catch (Exception e) {
-                System.err.println("abolt emergency panel power-reset failed: " + e.getMessage());
-            }
+            if (!StartupPanel.power("power-reset")) System.err.println("abolt emergency panel power-reset failed");
         }
 
-        private byte[] dispatch(String[] args) throws Exception {
+        // Fast path for the persistent input socket: pointer/scroll/key only use the
+        // target workspace's inputLock and do not wait on global RPCs (status, apps,
+        // video-bitrate, or MCP operations on the other workspace). Only insert shares
+        // the single UiAutomation instance and therefore synchronizes on Bridge.
+        private byte[] dispatchInput(int op, String[] args, LocalSocket socket) throws Exception {
+            if (op == 4) {
+                synchronized (this) {
+                    requireConnected(socket);
+                    return dispatch(args, socket);
+                }
+            }
+            requireConnected(socket);
+            requireUnlockedOwner();
+            switch (op) {
+                case 1 -> {
+                    String[] p = args[4].split(",", -1);
+                    if (p.length != 2) throw new IllegalArgumentException("Invalid pointer coordinates");
+                    workspace(args[1]).pointer(args[2], args[3], Integer.parseInt(p[0]), Integer.parseInt(p[1]));
+                }
+                case 2 -> {
+                    String[] p = args[3].split(",", -1);
+                    if (p.length != 4) throw new IllegalArgumentException("Invalid scroll coordinates");
+                    workspace(args[1]).scroll(args[2], Integer.parseInt(p[0]), Integer.parseInt(p[1]),
+                            Integer.parseInt(p[2]), Integer.parseInt(p[3]));
+                }
+                case 3 -> workspace(args[1]).key(args[2], Integer.parseInt(args[3]), args[4]);
+                default -> throw new IllegalArgumentException("Unknown input");
+            }
+            return json(new JSONObject().put("injected", true));
+        }
+
+        private synchronized byte[] dispatch(String[] args, LocalSocket socket) throws Exception {
             switch (args[0]) {
+                case "lock-policy":
+                    // Root CLI only. Deliberately excluded from the agent command list.
+                    if (args.length != 1) throw new IllegalArgumentException("Invalid policy request");
+                    allowSwipe = readSwipePolicy();
+                    return json(new JSONObject().put("lock_policy", allowSwipe ? "swipe" : "strict")
+                            .put("keyguard_locked", keyguard.isKeyguardLocked())
+                            .put("device_locked", keyguard.isDeviceLocked())
+                            .put("keyguard_secure", keyguard.isKeyguardSecure())
+                            .put("workspace_access", isUnlockedOwner()));
+                case "ai-reset": {
+                    if (args.length != 1) throw new IllegalArgumentException("Invalid reset");
+                    workspace("ai").resetAI();
+                    return json(new JSONObject().put("capture_mode", "still"));
+                }
+                case "ai-preview": {
+                    if (args.length != 1) throw new IllegalArgumentException("Invalid preview");
+                    requireUnlockedOwner();
+                    byte[] png = workspace("ai").frame();
+                    requireUnlockedOwner();
+                    return png;
+                }
+                case "ai-observe": {
+                    if (args.length != 2 || !List.of("controls", "image", "both").contains(args[1])) {
+                        throw new IllegalArgumentException("Invalid observation");
+                    }
+                    requireConnected(socket);
+                    requireUnlockedOwner();
+                    Workspace ws = workspace("ai");
+                    UiAutomation ui = "image".equals(args[1]) ? null : automation();
+                    String top = ws.topActivity(runningTasks());
+                    byte[] result = ws.observe(ui, args[1], top);
+                    requireUnlockedOwner();
+                    if (!java.util.Objects.equals(top, ws.topActivity(runningTasks()))) {
+                        throw new IllegalStateException("stale_snapshot");
+                    }
+                    return result;
+                }
+                case "ai-action": {
+                    if (args.length != 5) throw new IllegalArgumentException("Invalid action");
+                    requireUnlockedOwner();
+                    requireConnected(socket);
+                    Workspace ws = workspace("ai");
+                    boolean gesture = List.of("tap", "swipe", "key").contains(args[2]);
+                    UiAutomation ui = gesture ? null : automation();
+                    ws.act(ui, args[1], args[2], args[3], args[4], socket, () -> {
+                        requireUnlockedOwner();
+                        return ws.topActivity(runningTasks());
+                    });
+                    return json(new JSONObject().put("applied", true));
+                }
+                case "ai-launch": {
+                    requireUnlockedOwner();
+                    if (args.length != 2 || !launcherComponents().containsKey(args[1])) {
+                        throw new SecurityException("Component is not an exported launcher activity");
+                    }
+                    Workspace ws = workspace("ai");
+                    ws.prepareLaunch();
+                    return json(launch(ws, args[1], socket));
+                }
                 case "status":
                     if (args.length == 1) return json(statusAll());
                     if (args.length == 2) return json(statusOne(workspace(args[1])));
@@ -443,6 +609,12 @@ public final class Main {
                     if (args.length != 3) throw new IllegalArgumentException("Usage: orient WS portrait|landscape");
                     workspace(args[1]).resize(args[2]);
                     return json(statusOne(workspace(args[1])));
+                case "video-bitrate":
+                    if (args.length != 4) throw new IllegalArgumentException("Invalid rate request");
+                    requireUnlockedOwner();
+                    requireConnected(socket);
+                    boolean applied = workspace(args[1]).setVideoBitrate(args[2], Integer.parseInt(args[3]));
+                    return json(new JSONObject().put("applied", applied));
                 case "video-sync":
                     requireUnlockedOwner();
                     if (args.length != 2) throw new IllegalArgumentException("Usage: video-sync WS");
@@ -549,10 +721,11 @@ public final class Main {
                     if (args.length != 2) throw new IllegalArgumentException("Usage: touch-guard on|off|status");
                     switch (args[1]) {
                         case "on":
-                            requireUnlockedOwner();
+                            requireLocalSession();
                             return json(touchGuard.enableGuard());
                         case "off":
                             // Always allow disabling touch-guard, even if locked or BFU, for safe recovery.
+                            startupPanel.cancel();
                             return json(touchGuard.disableGuard());
                         case "status":
                             return json(touchGuard.status());
@@ -562,7 +735,7 @@ public final class Main {
                 }
                 case "wake-for": {
                     if (args.length != 2) throw new IllegalArgumentException("Usage: wake-for SECONDS");
-                    requireUnlockedOwner();
+                    requireLocalSession();
                     int seconds = Integer.parseInt(args[1]);
                     if (seconds < 5 || seconds > 150) throw new IllegalArgumentException("Invalid wake lease");
                     if (!power.isInteractive()) throw new IllegalStateException("Device is not interactive");
@@ -571,6 +744,7 @@ public final class Main {
                 }
                 case "wake-release": {
                     if (args.length != 1) throw new IllegalArgumentException("Usage: wake-release");
+                    startupPanel.cancel();
                     if (wake.isHeld()) wake.release();
                     return json(new JSONObject().put("wake_lease_held", wake.isHeld()));
                 }
@@ -615,7 +789,10 @@ public final class Main {
         private JSONObject baseSystemStatus() throws Exception {
             Display primary = displays.getDisplay(Display.DEFAULT_DISPLAY);
             return new JSONObject()
-                    .put("bridge_version", "p1.2")
+                    .put("bridge_version", "p2.2")
+                    .put("startup_black", startupPanel.state())
+                    .put("lock_policy", allowSwipe ? "swipe" : "strict")
+                    .put("workspace_access", isUnlockedOwner())
                     .put("primary_logical_display_state", primary == null ? JSONObject.NULL : primary.getState())
                     .put("interactive", power.isInteractive())
                     .put("user_id", user())
@@ -652,6 +829,10 @@ public final class Main {
         }
 
         private JSONObject launch(Workspace ws, String name) throws Exception {
+            return launch(ws, name, null);
+        }
+
+        private JSONObject launch(Workspace ws, String name, LocalSocket request) throws Exception {
             if (!name.matches(COMPONENT)) throw new IllegalArgumentException("Use an explicit package/activity");
             int target = ws.liveDisplay();
             ComponentName component = ComponentName.unflattenFromString(name);
@@ -666,6 +847,10 @@ public final class Main {
                     throw new IllegalStateException("Package already has a running task on display "
                             + taskDisplay + " (" + describeDisplay(taskDisplay) + ")");
                 }
+            }
+            if (request != null) {
+                requireUnlockedOwner();
+                requireConnected(request);
             }
             // Never inherit log file FDs into /system/bin/cmd: Binder transfers fds 0/1/2
             // to system_server, which SELinux denies writing to module system_file logs.
@@ -694,7 +879,11 @@ public final class Main {
             drain.setDaemon(true);
             drain.start();
             try {
-                if (!child.waitFor(8, TimeUnit.SECONDS)) throw new IOException("Activity launch timed out");
+                long until = SystemClock.elapsedRealtime() + 8000;
+                while (!child.waitFor(100, TimeUnit.MILLISECONDS)) {
+                    if (request != null) requireConnected(request);
+                    if (SystemClock.elapsedRealtime() >= until) throw new IOException("Activity launch timed out");
+                }
                 try {
                     drain.join(500);
                 } catch (InterruptedException e) {
@@ -704,7 +893,7 @@ public final class Main {
                 synchronized (errBuf) {
                     stderr = new String(errBuf.toByteArray(), StandardCharsets.UTF_8).trim();
                 }
-                if (!stderr.isEmpty()) System.err.println(stderr);
+                if (request == null && !stderr.isEmpty()) System.err.println(stderr);
                 if (child.exitValue() != 0) {
                     throw new IOException("Activity manager returned " + child.exitValue()
                             + (stderr.isEmpty() ? "" : ": " + stderr));
@@ -714,6 +903,7 @@ public final class Main {
             }
             long deadline = SystemClock.elapsedRealtime() + 3000;
             do {
+                if (request != null) requireConnected(request);
                 requireUnlockedOwner();
                 List<?> after = runningTasks();
                 boolean foundOnTarget = false;
@@ -779,6 +969,8 @@ public final class Main {
                 if (closed) return;
                 closed = true;
             }
+            boolean hadStartupPanel = startupPanel.cancel();
+            if (hadStartupPanel) StartupPanel.power("power-reset");
             emergencyKeys.close();
             touchGuard.disableGuard();
             if (automation != null) disconnect(automation);

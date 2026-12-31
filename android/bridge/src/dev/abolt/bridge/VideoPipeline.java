@@ -65,6 +65,9 @@ final class VideoPipeline implements AutoCloseable {
     private long keyframesEncoded;
     private long syncFrameRequests;
     private long bytesEncoded;
+    private int targetBitrate;
+    private int bitrateUpdates;
+    private boolean bitrateRejected;
     private long firstFrameElapsed = -1;
     private long lastFrameElapsed = -1;
     private String lastError;
@@ -75,6 +78,7 @@ final class VideoPipeline implements AutoCloseable {
     VideoPipeline(String workspaceId, int width, int height, Settings settings) throws IOException {
         this.workspaceId = workspaceId;
         this.settings = settings;
+        this.targetBitrate = settings.bitrate();
         this.startedElapsed = SystemClock.elapsedRealtime();
 
         MediaFormat format = MediaFormat.createVideoFormat(MIME, width, height);
@@ -118,6 +122,30 @@ final class VideoPipeline implements AutoCloseable {
 
     String codecName() {
         return codecName;
+    }
+
+    // Called under Workspace.modeLock so the encoder cannot be replaced mid-change.
+    boolean setTargetBitrate(int bps) throws IOException {
+        if (bps < 500_000 || bps > settings.bitrate()) throw new IllegalArgumentException("Invalid target bitrate");
+        synchronized (stateLock) {
+            if (closed || liveReader == null) throw new IOException("Video reader closed");
+            if (bitrateRejected) return false;
+            if (bps == targetBitrate) return true;
+        }
+        Bundle params = new Bundle();
+        params.putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, bps);
+        try {
+            codec.setParameters(params);
+        } catch (RuntimeException unsupported) {
+            // Keep the last working rate; never interrupt a drag by restarting the encoder.
+            synchronized (stateLock) { bitrateRejected = true; }
+            return false;
+        }
+        synchronized (stateLock) {
+            targetBitrate = bps;
+            bitrateUpdates++;
+        }
+        return true;
     }
 
     void requestSyncFrame() {
@@ -298,6 +326,9 @@ final class VideoPipeline implements AutoCloseable {
             JSONObject obj = new JSONObject()
                     .put("codec_name", codecName)
                     .put("bitrate", settings.bitrate())
+                    .put("target_bitrate", targetBitrate)
+                    .put("bitrate_updates", bitrateUpdates)
+                    .put("bitrate_rejected", bitrateRejected)
                     .put("fps", settings.fps())
                     .put("elapsed_ms", SystemClock.elapsedRealtime() - startedElapsed)
                     .put("frames_encoded", framesEncoded)

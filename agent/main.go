@@ -1,3 +1,5 @@
+//go:build linux
+
 package main
 
 import (
@@ -42,16 +44,22 @@ func main() {
 func run(args []string) error {
 	if os.Geteuid() != 0 { return errors.New("start the agent and local management from the KernelSU module") }
 	switch {
+	case len(args) == 2 && args[0] == "web-token":
+		return webTokenCLI(args[1])
 	case len(args) == 2 && args[0] == "bridge-key":
 		key, err := randomHex(32)
 		if err != nil { return err }
 		return writePrivate(args[1], []byte(key))
-	case len(args) == 1 && (args[0] == "pair" || args[0] == "unpair"):
-		return localClient(args[0])
+	case len(args) == 1:
+		switch args[0] {
+		case "pair", "unpair", "mcp-token", "mcp-revoke", "mcp-status", "mcp-cert":
+			return localClient(args[0])
+		}
+		return errors.New("unknown local command")
 	case len(args) == 3 && args[0] == "serve":
 		return serve(args[1], args[2])
 	default:
-		return errors.New("usage: abolt-agent serve CONFIG_DIR BRIDGE_KEY | bridge-key FILE | pair | unpair")
+		return errors.New("usage: abolt-agent serve CONFIG_DIR BRIDGE_KEY | bridge-key FILE | pair | unpair | web-token set|generate|status|off | mcp-token | mcp-revoke | mcp-status | mcp-cert")
 	}
 }
 
@@ -133,12 +141,23 @@ func serve(dir, keyFile string) error {
 	if len(key) != 64 { return errors.New("invalid bridge capability") }
 	cert, fingerprint, err := readCertificate(dir, ip)
 	if err != nil { return err }
+	// Open only the fixed state files before dropping root. The network
+	// process has no directory access and cannot choose a path to write.
+	ai, err := openWorkspace(dir)
+	if err != nil { return err }
+	defer ai.close()
+	web, err := openWebLogin(dir)
+	if err != nil { return err }
+	defer web.file.Close()
 	if err := dropPrivileges(); err != nil { return fmt.Errorf("drop network agent privileges: %w", err) }
 	address := net.JoinHostPort(ip.String(), "8443")
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
 	defer cancel()
 	s, err := newConsole(ctx, bridge{key: key}, ip, address, fingerprint)
 	if err != nil { return err }
+	s.ai = ai
+	s.web = web
+	s.publicCert = pem.EncodeToMemory(&pem.Block{Type:"CERTIFICATE", Bytes:cert.Certificate[0]})
 	ln, err := net.Listen("tcp4", address)
 	if err != nil { return err }
 	defer ln.Close()
@@ -153,7 +172,7 @@ func serve(dir, keyFile string) error {
 		IdleTimeout: 35*time.Second, MaxHeaderBytes: 16<<10,
 	}
 	go func() { <-ctx.Done(); _ = server.Close(); _ = local.Close(); s.close() }()
-	log.Printf("P1 listening at https://%s", address)
+	log.Printf("P2.2 listening at https://%s", address)
 	err = server.ServeTLS(ln, "", "")
 	s.close()
 	if errors.Is(err, http.ErrServerClosed) { return nil }

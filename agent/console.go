@@ -1,3 +1,5 @@
+//go:build linux
+
 package main
 
 import (
@@ -36,6 +38,9 @@ var tabPattern = regexp.MustCompile(`^[a-f0-9]{32}$`)
 type console struct {
 	ctx context.Context
 	bridge bridge
+	ai *aiWorkspace
+	web webLogin
+	publicCert []byte
 	settings webrtc.SettingEngine
 	address, fingerprint string
 	mu sync.Mutex // Protects pairing, peer ownership and stream state.
@@ -101,9 +106,17 @@ func (s *console) handleLocal(c *net.UnixConn) {
 	uid, err := socketUID(c)
 	if err != nil || uid != 0 { return }
 	c.SetDeadline(time.Now().Add(3*time.Second))
-	cmd, err := bufio.NewReaderSize(c, 32).ReadSlice('\n')
+	cmd, err := bufio.NewReaderSize(c, 256).ReadSlice('\n')
 	if err != nil { return }
+	if strings.HasPrefix(string(cmd), "web-token ") {
+		s.manageWebToken(c, strings.TrimSpace(string(cmd)))
+		return
+	}
 	switch string(cmd) {
+	case "mcp-cert\n":
+		_, _ = c.Write(s.publicCert)
+	case "mcp-token\n", "mcp-revoke\n", "mcp-status\n":
+		s.manageMCP(c, strings.TrimSpace(string(cmd)))
 	case "pair\n":
 		code, err := randomHex(5)
 		if err != nil { fmt.Fprintln(c, "error: could not generate pairing code"); return }
@@ -114,9 +127,8 @@ func (s *console) handleLocal(c *net.UnixConn) {
 			s.address, s.fingerprint, code[:5], code[5:])
 	case "unpair\n":
 		s.mu.Lock()
-		s.token, s.code = "", ""
-		s.cancelOfferLocked()
-		s.stopStreamLocked()
+		s.code = ""
+		s.endBrowserLocked()
 		s.mu.Unlock()
 		fmt.Fprintln(c, "Browser session revoked.")
 	default:
@@ -130,6 +142,7 @@ func (s *console) routes() http.Handler {
 	for name, kind := range map[string]string{
 		"index.html": "text/html", "app.css": "text/css",
 		"app.js": "text/javascript", "stats.js": "text/javascript",
+		"decoder.js": "text/javascript",
 	} {
 		path := "/" + name
 		if name == "index.html" { path = "/{$}" }
@@ -141,19 +154,27 @@ func (s *console) routes() http.Handler {
 		})
 	}
 	mux.HandleFunc("POST /api/pair", s.pair)
+	mux.HandleFunc("POST /api/web-token", s.passwordLogin)
 	mux.HandleFunc("GET /api/session", s.session)
-	mux.HandleFunc("GET /api/status", s.readBridge("status"))
+	mux.HandleFunc("GET /api/status", s.webStatus)
+	mux.HandleFunc("GET /api/ai/preview", s.preview)
+	mux.HandleFunc("POST /api/ai/owner", s.changeOwner)
 	mux.HandleFunc("GET /api/apps", s.readBridge("apps"))
 	mux.HandleFunc("POST /api/offer", s.offer)
 	mux.HandleFunc("POST /api/lease", s.lease)
 	mux.HandleFunc("POST /api/stop", s.stop)
 	mux.HandleFunc("POST /api/control", s.control)
+	mcpHandler := s.mcpHandler()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; media-src 'self' blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; media-src 'self' blob:; img-src 'self' blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		if r.Host != s.address { writeError(w, http.StatusMisdirectedRequest, "Use the address printed by abolt pair"); return }
+		if r.URL.Path == "/mcp" {
+			mcpHandler.ServeHTTP(w,r)
+			return
+		}
 		if r.Method == http.MethodPost {
 			kind, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
 			if r.Header.Get("Origin") != "https://"+s.address || kind != "application/json" {
@@ -205,11 +226,24 @@ func (s *console) pair(w http.ResponseWriter, r *http.Request) {
 	if subtle.ConstantTimeCompare([]byte(code), []byte(s.code)) != 1 {
 		writeError(w, 403, "Incorrect pairing code"); return
 	}
-	token, err := randomHex(32)
-	if err != nil { writeError(w, 500, "Could not create browser session"); return }
-	s.code, s.token, s.tokenExpiry = "", token, time.Now().Add(loginDuration)
+	s.startBrowserLocked(w, false)
+}
+
+func (s *console) endBrowserLocked() {
+	s.web.epoch++
+	s.web.viaPassword = false
+	s.token = ""
+	s.ai.reservedTab = ""
 	s.cancelOfferLocked()
 	s.stopStreamLocked()
+}
+
+func (s *console) startBrowserLocked(w http.ResponseWriter, password bool) {
+	token, err := randomHex(32)
+	if err != nil { writeError(w, 500, "Could not create browser session"); return }
+	s.endBrowserLocked()
+	s.web.viaPassword = password
+	s.code, s.token, s.tokenExpiry = "", token, time.Now().Add(loginDuration)
 	http.SetCookie(w, &http.Cookie{Name: cookieName, Value: token, Path: "/", Secure: true, HttpOnly: true,
 		SameSite: http.SameSiteStrictMode, MaxAge: int(loginDuration/time.Second)})
 	writeJSON(w, 200, map[string]bool{"paired":true})
@@ -259,7 +293,8 @@ func workspaceID(v string) bool { return v == "human" || v == "ai" }
 type streamRef struct { Tab string `json:"tab"`; ID string `json:"stream_id"` }
 
 func (s *console) owns(ref streamRef) bool {
-	return s.stream != nil && s.stream.streamRef == ref && !s.stream.closed.Load() && time.Now().Before(s.stream.expires)
+	return s.stream != nil && s.stream.streamRef == ref && !s.stream.closed.Load() &&
+		s.mayStream(s.stream.workspace, s.stream.revision) && time.Now().Before(s.stream.expires)
 }
 
 func (s *console) lease(w http.ResponseWriter, r *http.Request) {
@@ -397,8 +432,9 @@ func (s *console) control(w http.ResponseWriter, r *http.Request) {
 		Workspace string `json:"workspace"`
 	}
 	if !readJSON(w,r,8192,&req) { return }
-	s.controlMu.Lock()
-	defer s.controlMu.Unlock()
+	lock := s.inputLock(req.Workspace)
+	lock.Lock()
+	defer lock.Unlock()
 	s.mu.Lock()
 	if !s.guard(w,r) { s.mu.Unlock(); return }
 	if !s.owns(req.streamRef) || s.stream.workspace != req.Workspace {
@@ -407,11 +443,13 @@ func (s *console) control(w http.ResponseWriter, r *http.Request) {
 	}
 	activeStream := s.stream
 	var args []string
+	var fastInput bool
 	switch req.Action {
 	case "launch":
 		if len(req.Value) == 0 || len(req.Value) > 512 { s.mu.Unlock(); writeError(w,400,"Invalid launcher component"); return }
 		args = []string{"launch-app", req.Workspace, req.Value}
 	case "pointer", "scroll", "key", "insert":
+		fastInput = true
 		// P1's original four buttons predate geometry-bound keyboard input.
 		if req.Action == "key" && req.Geometry == "" && req.Modifiers == 0 &&
 			(req.Value == "back" || req.Value == "enter" || req.Value == "delete" || req.Value == "tab") {
@@ -453,7 +491,14 @@ func (s *console) control(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithCancel(r.Context())
 	stopOnStreamEnd := context.AfterFunc(activeStream.ctx, cancel)
 	defer func() { stopOnStreamEnd(); cancel() }()
-	data, err := s.bridge.call(ctx,args...)
+	var data []byte
+	var err error
+	if fastInput {
+		data, err = activeStream.inputCall(ctx, s.bridge, args)
+	} else {
+		data, err = s.bridge.call(ctx,args...)
+	}
+	auditWeb(activeStream.workspace, req.inputEvent, err)
 	s.mu.Lock()
 	paired := s.authorized(r)
 	current := s.owns(req.streamRef) && s.stream == activeStream

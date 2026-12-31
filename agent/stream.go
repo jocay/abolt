@@ -1,3 +1,5 @@
+//go:build linux
+
 package main
 
 import (
@@ -5,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -63,9 +66,11 @@ func (s *console) newVideoPeer(codec webrtc.RTPCodecCapability) (*webrtc.PeerCon
 type stream struct {
 	streamRef
 	workspace string
+	revision uint64
 	pc *webrtc.PeerConnection
 	track *webrtc.TrackLocalStaticRTP
 	source *videoSource
+	input inputPipe
 	expires time.Time // console.mu
 	ctx context.Context
 	cancel context.CancelFunc
@@ -76,6 +81,7 @@ type stream struct {
 
 type offerTicket struct {
 	streamRef
+	workspace string
 	cancel context.CancelFunc
 }
 
@@ -96,7 +102,9 @@ func (s *console) offer(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		streamRef
 		Workspace string `json:"workspace"`
+		Revision uint64 `json:"revision"`
 		Video *videoSettings `json:"video"`
+		Adaptive bool `json:"adaptive"`
 		SDP string `json:"sdp"`
 	}
 	if !readJSON(w,r,96<<10,&req) { return }
@@ -107,16 +115,18 @@ func (s *console) offer(w http.ResponseWriter, r *http.Request) {
 	if req.Video != nil { video = *req.Video }
 	if !video.valid() { writeError(w,422,"Invalid video settings"); return }
 	ctx, cancel := context.WithTimeout(r.Context(), 16*time.Second)
-	ticket := &offerTicket{streamRef:req.streamRef, cancel:cancel}
+	ticket := &offerTicket{streamRef:req.streamRef, workspace:req.Workspace, cancel:cancel}
 	defer cancel()
 	s.mu.Lock()
 	if !s.guard(w,r) { s.mu.Unlock(); return }
+	if !s.mayStream(req.Workspace, req.Revision) {
+		s.mu.Unlock(); writeError(w,409,"AI ownership changed"); return
+	}
 	if until, ok := s.stopped[req.streamRef]; ok && time.Now().Before(until) {
 		s.mu.Unlock()
 		writeError(w,409,"Stream request was stopped"); return
 	}
-	if (s.pending != nil && s.pending.Tab != req.Tab) || (s.stream != nil &&
-		!s.stream.closed.Load() && time.Now().Before(s.stream.expires) && s.stream.Tab != req.Tab) {
+	if s.otherTab(req.Tab) {
 		s.mu.Unlock()
 		writeError(w,409,"Another tab is controlling the phone; close it first")
 		return
@@ -135,7 +145,7 @@ func (s *console) offer(w http.ResponseWriter, r *http.Request) {
 	pc, err := s.newVideoPeer(codec)
 	if err != nil { writeError(w,503,"Could not create WebRTC connection"); return }
 	live, stop := context.WithCancel(s.ctx)
-	p := &stream{streamRef:req.streamRef, workspace:req.Workspace, pc:pc, ctx:live, cancel:stop}
+	p := &stream{streamRef:req.streamRef, workspace:req.Workspace, revision:req.Revision, pc:pc, ctx:live, cancel:stop}
 	committed := false
 	defer func() { if !committed { p.close() } }()
 	p.track, err = webrtc.NewTrackLocalStaticRTP(codec, "screen", req.Workspace)
@@ -158,6 +168,11 @@ func (s *console) offer(w http.ResponseWriter, r *http.Request) {
 	if local == nil || !strings.Contains(local.SDP, "a=sendonly") || !strings.Contains(local.SDP, "a=candidate:") {
 		writeError(w,503,"H.264 or LAN ICE candidates unavailable"); return
 	}
+	if p.workspace == "ai" {
+		s.ai.ops.Lock()
+		defer s.ai.ops.Unlock()
+		if ctx.Err() != nil { writeError(w,409,"AI ownership changed"); return }
+	}
 	p.source, err = s.bridge.video(ctx, p.workspace, video)
 	if err != nil {
 		if errors.Is(err, bridgeRejection("video_config_failed")) {
@@ -176,17 +191,18 @@ func (s *console) offer(w http.ResponseWriter, r *http.Request) {
 		}
 	})
 	s.mu.Lock()
-	if ctx.Err() != nil || s.pending != ticket || !s.authorized(r) {
+	if ctx.Err() != nil || s.pending != ticket || !s.authorized(r) || !s.mayStream(p.workspace, p.revision) {
 		s.mu.Unlock()
 		writeError(w,409,"Stream request was superseded"); return
 	}
 	s.pending = nil
 	p.expires = time.Now().Add(streamLease)
 	s.stream = p
+	if s.ai.reservedTab == req.Tab { s.ai.reservedTab = "" }
 	committed = true
 	s.mu.Unlock()
 	go p.sendVideo(s.bridge, video.FPS)
-	go p.readFeedback(s.bridge, sender)
+	go p.readFeedback(s.bridge, sender, video.Bitrate, req.Adaptive)
 	writeJSON(w,200,struct {
 		Answer *webrtc.SessionDescription `json:"answer"`
 		Video videoSettings `json:"video"`
@@ -262,8 +278,9 @@ func (s *console) acceptInput(p *stream) {
 // One reply per event gives the client a small sliding window without a full
 // request/response round trip per move. No input data is echoed or logged.
 func (s *console) applyInput(p *stream, event inputEvent) string {
-	s.controlMu.Lock()
-	defer s.controlMu.Unlock()
+	lock := s.inputLock(p.workspace)
+	lock.Lock()
+	defer lock.Unlock()
 	s.mu.Lock()
 	valid := s.stream == p && s.owns(p.streamRef) && s.token != "" && time.Now().Before(s.tokenExpiry)
 	s.mu.Unlock()
@@ -272,7 +289,8 @@ func (s *console) applyInput(p *stream, event inputEvent) string {
 	if problem != "" { return problem }
 	ctx, cancel := context.WithTimeout(p.ctx, 3*time.Second)
 	defer cancel()
-	_, err := s.bridge.call(ctx, args...)
+	_, err := p.inputCall(ctx, s.bridge, args)
+	auditWeb(p.workspace, event, err)
 	if err == nil { return "ok" }
 	var rejected bridgeRejection
 	if errors.As(err, &rejected) { return rejected.Error() }
@@ -285,13 +303,61 @@ func (p *stream) syncFrame(b bridge) {
 	_, _ = b.call(ctx,"video-sync",p.workspace)
 }
 
-func (p *stream) readFeedback(b bridge, sender *webrtc.RTPSender) {
+// Run control RPCs outside the RTCP reader. One worker and a bounded queue
+// per live stream prevent slow devices from accumulating changes.
+func (p *stream) adjustRate(b bridge, ssrc uint32, ceiling int, feedback <-chan rtcp.ReceptionReport) {
+	controller := rateController{ssrc: ssrc, ceiling: ceiling, current: ceiling}
+	for {
+		select {
+		case <-p.ctx.Done():
+			return
+		case report := <-feedback:
+			if !p.connected.Load() || p.ctx.Err() != nil {
+				continue
+			}
+			target := controller.target(time.Now(), report)
+			if target == controller.current {
+				continue
+			}
+			ctx, cancel := context.WithTimeout(p.ctx, 1500*time.Millisecond)
+			reply, err := b.call(ctx, "video-bitrate", p.workspace, p.source.ID, strconv.Itoa(target))
+			cancel()
+			controller.changed = time.Now()
+			controller.losses, controller.healthy = 0, 0
+			if err != nil {
+				continue
+			}
+			var result struct{ Applied bool }
+			if json.Unmarshal(reply, &result) != nil || !result.Applied {
+				return // This encoder cannot change bitrate during a live stream.
+			}
+			controller.current = target
+		}
+	}
+}
+
+func (p *stream) readFeedback(b bridge, sender *webrtc.RTPSender, ceiling int, adaptive bool) {
 	var last time.Time
+	var feedback chan rtcp.ReceptionReport
+	if adaptive && ceiling > minimumBitrate {
+		if enc := sender.GetParameters().Encodings; len(enc) == 1 {
+			feedback = make(chan rtcp.ReceptionReport, 4)
+			go p.adjustRate(b, uint32(enc[0].SSRC), ceiling, feedback)
+		}
+	}
 	for {
 		packets, _, err := sender.ReadRTCP()
 		if err != nil { return }
 		for _, packet := range packets {
-			switch packet.(type) {
+			switch report := packet.(type) {
+			case *rtcp.ReceiverReport:
+				if feedback == nil { continue }
+				for _, block := range report.Reports {
+					select {
+					case feedback <- block:
+					default:
+					}
+				}
 			case *rtcp.PictureLossIndication, *rtcp.FullIntraRequest:
 				if time.Since(last) > 500*time.Millisecond { last = time.Now(); p.syncFrame(b) }
 			}

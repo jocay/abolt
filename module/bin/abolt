@@ -25,7 +25,44 @@ reload_web() {
 }
 
 case "${1:-}" in
-  pair|unpair)
+  startup-black)
+    [ "$#" -le 2 ] || { echo "Usage: abolt startup-black [on|off|status]" >&2; exit 2; }
+    case "${2:-status}" in
+      on)
+        prepare_config && write_config startup-black 1 || exit 1
+        echo "Enabled for the next module start after local unlock. Hold both volume keys to restore."
+        ;;
+      off)
+        prepare_config && write_config startup-black 0 || exit 1
+        echo "Startup black screen disabled. Restoring the panel."
+        exec /system/bin/sh "$BIN/abolt" panel-restore
+        ;;
+      status)
+        if [ ! -L "$CONFIG/startup-black" ] && [ "$(cat "$CONFIG/startup-black" 2>/dev/null)" = 1 ]; then
+          echo on
+        else
+          echo off
+        fi
+        ;;
+      *) echo "Usage: abolt startup-black [on|off|status]" >&2; exit 2 ;;
+    esac
+    ;;
+  lock-policy)
+    [ "$#" -le 2 ] || { echo "Usage: abolt lock-policy [strict|swipe]" >&2; exit 2; }
+    if [ "$#" -eq 2 ]; then
+      case "$2" in
+        strict|swipe) prepare_config && write_config lock-policy "$2" || exit 1 ;;
+        *) echo "Usage: abolt lock-policy [strict|swipe]" >&2; exit 2 ;;
+      esac
+    fi
+    export CLASSPATH="$BIN/core-bridge.jar"
+    exec /system/bin/app_process /system/bin dev.abolt.bridge.Main lock-policy
+    ;;
+  web-token)
+    [ "$#" -eq 2 ] || { echo "Usage: abolt web-token set|generate|status|off" >&2; exit 2; }
+    exec "$BIN/abolt-agent" web-token "$2"
+    ;;
+  pair|unpair|mcp-token|mcp-revoke|mcp-status|mcp-cert)
     [ "$#" -eq 1 ] || exit 2
     exec "$BIN/abolt-agent" "$1"
     ;;
@@ -107,7 +144,8 @@ case "${1:-}" in
     exec /system/bin/app_process /system/bin dev.abolt.bridge.Main "$@"
     ;;
   *)
-    echo "Usage: abolt {listen [PHONE_LAN_IPV4]|pair|unpair|web-start|web-stop|web-restart|status [WS]|apps|launch [WS] PKG/ACT|frame [WS]|controls [WS]|tap [WS] X Y|back [WS]|mode [WS] still|video|video-sample [WS] [MS]|touch-guard on|off|status|panel-off SECONDS|panel-restore}" >&2
+    echo "Startup panel setting: abolt startup-black [on|off|status]" >&2
+    echo "Usage: abolt {listen [PHONE_LAN_IPV4]|pair|unpair|web-token set|generate|status|off|lock-policy [strict|swipe]|mcp-token|mcp-revoke|mcp-status|mcp-cert|web-start|web-stop|web-restart|status [WS]|apps|launch [WS] PKG/ACT|frame [WS]|controls [WS]|tap [WS] X Y|back [WS]|mode [WS] still|video|video-sample [WS] [MS]|touch-guard on|off|status|panel-off SECONDS|panel-restore}" >&2
     exit 2
     ;;
 esac

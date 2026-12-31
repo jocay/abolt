@@ -44,6 +44,12 @@ while enabled; do
 done
 
 export CLASSPATH="$MODDIR/bin/core-bridge.jar"
+# Only arm the first bridge. An automatic crash restart must leave the phone usable.
+black=0
+if [ "${1:-}" = --black-screen ] || { [ ! -L "$CONFIG/startup-black" ] &&
+     [ "$(cat "$CONFIG/startup-black" 2>/dev/null)" = 1 ]; }; then
+  black=1
+fi
 bridge_supervisor=
 web_supervisor=
 stop_services() {
@@ -77,8 +83,13 @@ supervise() {
     started=$(date +%s)
     revision=$(cat "$CONFIG/web-revision" 2>/dev/null)
     if [ "$kind" = bridge ]; then
+      set -- serve "$CONFIG/bridge.key"
+      if [ "$black" = 1 ]; then
+        set -- "$@" --black-screen "$MODDIR/bin/panel-lease.sh"
+        black=0
+      fi
       /system/bin/app_process /system/bin --nice-name=abolt-bridge \
-        dev.abolt.bridge.Main serve "$CONFIG/bridge.key" &
+        dev.abolt.bridge.Main "$@" &
     else
       # The agent reads root-only configuration, then drops to UID 9999 + AID_INET itself.
       "$MODDIR/bin/abolt-agent" serve "$CONFIG" "$CONFIG/bridge.key" \

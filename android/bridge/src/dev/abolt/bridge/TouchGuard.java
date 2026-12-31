@@ -130,6 +130,22 @@ final class TouchGuard {
         }
     }
 
+    boolean protectedPanel() {
+        synchronized (lock) {
+            if (!active || guardedDeviceIds.isEmpty()) return false;
+            int[] ids = inputManager.getInputDeviceIds();
+            if (ids == null) return false;
+            boolean found = false;
+            for (int id : ids) {
+                InputDevice dev = inputManager.getInputDevice(id);
+                if (!isPhysicalTouchscreen(dev)) continue;
+                if (!guardedDeviceIds.contains(id) || dev.isEnabled()) return false;
+                found = true;
+            }
+            return found;
+        }
+    }
+
     JSONObject status() throws Exception {
         synchronized (lock) {
             JSONArray devices = new JSONArray();

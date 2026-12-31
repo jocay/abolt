@@ -12,7 +12,7 @@ function delta(current, previous, field) {
   return diff >= 0 ? diff : NaN;
 }
 
-function updateNetwork(report, previous) {
+function updateNetwork(report, previous, decoder) {
   let video, nominated;
   for (const entry of report?.values() ?? []) {
     if (entry.type === "inbound-rtp" && (entry.kind ?? entry.mediaType) === "video") video = entry;
@@ -21,17 +21,19 @@ function updateNetwork(report, previous) {
   const transport = video && report.get(video.transportId);
   const pair = report?.get(transport?.selectedCandidatePairId) ?? nominated;
   show("rtt", pair?.currentRoundTripTime * 1000, 1, " ms");
-  show("drops", video?.framesDropped);
 
   // Compare counters from the same RTP stream and use actual report intervals.
   if (video?.id !== previous?.id || video?.ssrc !== previous?.ssrc) previous = null;
   const diff = (name) => delta(video, previous, name);
   const seconds = diff("timestamp") / 1000 || NaN;
-  const decoded = diff("framesDecoded");
   show("receive", diff("framesReceived") / seconds, 1);
-  show("decode", decoded / seconds, 1);
   show("bitrate", diff("bytesReceived") * 8 / seconds / 1e6, 2);
-  show("decode-time", diff("totalDecodeTime") * 1000 / decoded, 1, " ms");
+  if (!decoder) {
+    const decoded = diff("framesDecoded");
+    show("drops", video?.framesDropped);
+    show("decode", decoded / seconds, 1);
+    show("decode-time", diff("totalDecodeTime") * 1000 / decoded, 1, " ms");
+  }
   show("buffer", diff("jitterBufferDelay") * 1000 / diff("jitterBufferEmittedCount"), 1, " ms");
   // A missing counter breaks the interval. Never count the whole cumulative
   // total as new losses when reporting resumes. Late arrivals can lower it.
@@ -52,8 +54,9 @@ function showEncoderCounters(video) {
 
 // One sampler per visible panel and live peer. Only Android's existing status
 // request supplies encoder counters. All other measurements stay in this tab.
-export function startStats(peer, screen) {
+export function startStats(peer, screen, decoder) {
   let stopped = false, timer, callback, presented, lastCount, lastTime, previous, encoder;
+  let lastDecoded;
   let inputCount = 0, inputTime = 0, lastInput = -Infinity, lastEncoder = -Infinity;
   const sent = new WeakMap();
 
@@ -66,21 +69,25 @@ export function startStats(peer, screen) {
     }
     callback = screen.requestVideoFrameCallback(frame);
   }
-  if (screen.requestVideoFrameCallback) callback = screen.requestVideoFrameCallback(frame);
+  if (!decoder && screen.requestVideoFrameCallback) callback = screen.requestVideoFrameCallback(frame);
 
   async function sample() {
     let report;
     try { report = await peer.getStats(); } catch { /* Stats may be unavailable on this browser. */ }
     if (stopped) return;
-    previous = updateNetwork(report, previous);
+    previous = updateNetwork(report, previous, decoder);
     const now = performance.now();
-    if (!screen.requestVideoFrameCallback) {
-      const quality = screen.getVideoPlaybackQuality?.();
-      presented = quality?.totalVideoFrames - quality?.droppedVideoFrames;
+    if (decoder) {
+      decoder.worker.postMessage("counters");
+    } else {
+      if (!screen.requestVideoFrameCallback) {
+        const quality = screen.getVideoPlaybackQuality?.();
+        presented = quality?.totalVideoFrames - quality?.droppedVideoFrames;
+      }
+      show("display", presented >= lastCount ? (presented - lastCount) * 1000 / (now - lastTime) : NaN, 1);
+      lastCount = presented;
+      lastTime = now;
     }
-    show("display", presented >= lastCount ? (presented - lastCount) * 1000 / (now - lastTime) : NaN, 1);
-    lastCount = presented;
-    lastTime = now;
     if (inputCount || now - lastInput > 4000) show("input", inputTime / inputCount, 1, " ms");
     inputCount = inputTime = 0;
     if (Number.isFinite(lastEncoder) && now - lastEncoder > encoderTimeoutMs) {
@@ -95,6 +102,17 @@ export function startStats(peer, screen) {
 
   return {
     firstFrame(ms) { show("first", ms, 0, " ms"); },
+    decoded(counters, at) {
+      if (stopped || !decoder) return;
+      const seconds = (at - lastTime) / 1000;
+      const count = delta(counters, lastDecoded, "decoded");
+      show("display", delta(counters, lastDecoded, "drawn") / seconds, 1);
+      show("decode", count / seconds, 1);
+      show("decode-time", delta(counters, lastDecoded, "decodeMs") / count, 1, " ms");
+      show("drops", counters.drops);
+      lastDecoded = counters;
+      lastTime = at;
+    },
     encoder(video) {
       if (!Number.isFinite(video?.elapsed_ms) || !Number.isFinite(video?.frames_encoded) ||
           video.elapsed_ms < 0 || video.frames_encoded < 0 || video.elapsed_ms === encoder?.elapsed_ms) return;
