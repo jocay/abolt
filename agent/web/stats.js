@@ -44,6 +44,9 @@ function updateNetwork(report, previous, decoder) {
 }
 
 function showEncoderCounters(video) {
+  show("queue-wait", video?.queue_wait_us / 1000, 1, " ms");
+  show("socket", video?.socket_write_us / 1000, 1, " ms");
+  show("queue-drops", video?.queue_drops);
   show("queue-depth", video?.queue_depth);
   show("queue-capacity", video?.queue_capacity);
   show("queue-peak", video?.queue_peak);
@@ -57,6 +60,29 @@ function showEncoderCounters(video) {
 export function startStats(peer, screen, decoder) {
   let stopped = false, timer, callback, presented, lastCount, lastTime, previous, encoder;
   let lastDecoded;
+  const acks = [], history = [];
+  const chart = document.getElementById("latency-chart");
+  const ctx = chart.getContext("2d");
+  const row = () => {
+    // Only numeric performance counters leave the tab on explicit export.
+    const stats = { at: Date.now() };
+    for (const item of document.querySelectorAll("#stats dd")) {
+      const value = Number.parseFloat(item.textContent);
+      if (Number.isFinite(value)) stats[item.id.slice(5)] = value;
+    }
+    history.push(stats);
+    while (history.length && stats.at - history[0].at >= 60000) history.shift();
+    if (!ctx) return;
+    const range = Math.max(20, ...history.map(entry => entry.input || 0));
+    ctx.clearRect(0, 0, chart.width, chart.height);
+    ctx.fillStyle = "#b4eb96";
+    for (const entry of history) {
+      if (entry.input == null) continue;
+      const x = (entry.at - stats.at + 60000) * (chart.width - 9) / 60000;
+      const h = Math.max(1, entry.input / range * (chart.height - 3));
+      ctx.fillRect(x, chart.height - h, 8, h);
+    }
+  };
   let inputCount = 0, inputTime = 0, lastInput = -Infinity, lastEncoder = -Infinity;
   const sent = new WeakMap();
 
@@ -89,6 +115,10 @@ export function startStats(peer, screen, decoder) {
       lastTime = now;
     }
     if (inputCount || now - lastInput > 4000) show("input", inputTime / inputCount, 1, " ms");
+    const sorted = acks.filter(a => now - a.at < 60000).map(a => a.ms).sort((a, b) => a - b);
+    for (const q of [50, 95, 99]) {
+      show("ack" + q, sorted[Math.ceil(q * sorted.length / 100) - 1], 1, " ms");
+    }
     inputCount = inputTime = 0;
     if (Number.isFinite(lastEncoder) && now - lastEncoder > encoderTimeoutMs) {
       // Keep the timestamp to reject further duplicates of this stale sample.
@@ -96,6 +126,7 @@ export function startStats(peer, screen, decoder) {
       show("encode", NaN);
       showEncoderCounters(null);
     }
+    row();
     timer = setTimeout(sample, 1000);
   }
   void sample();
@@ -113,7 +144,18 @@ export function startStats(peer, screen, decoder) {
       lastDecoded = counters;
       lastTime = at;
     },
-    encoder(video) {
+    download() {
+      const link = document.createElement("a");
+      const blob = new Blob([JSON.stringify({ unit: "ms, fps, Mbps, %, counts", samples: history }, null, 2)], {type: "application/json"});
+      link.href = URL.createObjectURL(blob);
+      link.download = "abolt-stats-" + Date.now() + ".json";
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+    },
+    encoder(video, transport) {
+      show("packetize", transport?.packetize?.p95_us / 1000, 2, " ms");
+      show("send", transport?.send?.p95_us / 1000, 2, " ms");
+      show("input-queue", transport?.input_queue?.p95_us / 1000, 2, " ms");
       if (!Number.isFinite(video?.elapsed_ms) || !Number.isFinite(video?.frames_encoded) ||
           video.elapsed_ms < 0 || video.frames_encoded < 0 || video.elapsed_ms === encoder?.elapsed_ms) return;
       const now = performance.now();
@@ -130,11 +172,15 @@ export function startStats(peer, screen, decoder) {
     confirmed(event) {
       if (!sent.has(event)) return;
       lastInput = performance.now();
-      inputTime += lastInput - sent.get(event);
+      const ms = lastInput - sent.get(event);
+      inputTime += ms;
+      acks.push({ at: lastInput, ms });
+      if (acks.length > 2048) acks.splice(0, 256);
       inputCount++;
     },
     stop() {
       stopped = true;
+      ctx?.clearRect(0, 0, chart.width, chart.height);
       clearTimeout(timer);
       if (callback !== undefined) screen.cancelVideoFrameCallback?.(callback);
       for (const field of document.querySelectorAll("#stats dd")) field.textContent = "—";

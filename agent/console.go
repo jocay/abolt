@@ -38,13 +38,12 @@ var tabPattern = regexp.MustCompile(`^[a-f0-9]{32}$`)
 type console struct {
 	ctx context.Context
 	bridge bridge
-	ai *aiWorkspace
+	screens *workspaces
 	web webLogin
 	publicCert []byte
 	settings webrtc.SettingEngine
 	address, fingerprint string
 	mu sync.Mutex // Protects pairing, peer ownership and stream state.
-	controlMu sync.Mutex // Keeps input actions ordered without blocking revoke and lease requests.
 	code, token string
 	codeExpiry, tokenExpiry time.Time
 	tries int
@@ -157,8 +156,8 @@ func (s *console) routes() http.Handler {
 	mux.HandleFunc("POST /api/web-token", s.passwordLogin)
 	mux.HandleFunc("GET /api/session", s.session)
 	mux.HandleFunc("GET /api/status", s.webStatus)
-	mux.HandleFunc("GET /api/ai/preview", s.preview)
-	mux.HandleFunc("POST /api/ai/owner", s.changeOwner)
+	mux.HandleFunc("GET /api/{workspace}/preview", s.preview)
+	mux.HandleFunc("POST /api/{workspace}/owner", s.changeOwner)
 	mux.HandleFunc("GET /api/apps", s.readBridge("apps"))
 	mux.HandleFunc("POST /api/offer", s.offer)
 	mux.HandleFunc("POST /api/lease", s.lease)
@@ -233,7 +232,7 @@ func (s *console) endBrowserLocked() {
 	s.web.epoch++
 	s.web.viaPassword = false
 	s.token = ""
-	s.ai.reservedTab = ""
+	s.screens.ai.reservedTab, s.screens.human.reservedTab = "", ""
 	s.cancelOfferLocked()
 	s.stopStreamLocked()
 }
@@ -298,12 +297,19 @@ func (s *console) owns(ref streamRef) bool {
 }
 
 func (s *console) lease(w http.ResponseWriter, r *http.Request) {
-	var ref streamRef
-	if !readJSON(w,r,512,&ref) { return }
+	var update struct {
+		streamRef
+		RTT *int `json:"rtt_ms,omitempty"`
+	}
+	if !readJSON(w,r,512,&update) { return }
+	ref := update.streamRef
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.guard(w,r) { return }
 	if !s.owns(ref) { writeError(w, 409, "Stream ended; reconnect to continue"); return }
+	if update.RTT != nil && *update.RTT >= 0 && *update.RTT <= 60000 {
+		s.stream.metrics.rttSample(*update.RTT, time.Now())
+	}
 	s.stream.expires = time.Now().Add(streamLease)
 	w.WriteHeader(204)
 }
@@ -392,7 +398,7 @@ func validText(value string) bool {
 
 // Shared by the ordered WebRTC input channel and the HTTPS fallback. Scope all
 // events, including keyboard input, to this particular live display generation.
-func (e inputEvent) arguments(p *stream) ([]string, string) {
+func (e inputEvent) arguments(p *stream, legacy bool) ([]string, string) {
 	size := p.source.geometry
 	if e.Geometry != size.ID { return nil, "Video geometry changed" }
 	ws := p.workspace
@@ -406,6 +412,7 @@ func (e inputEvent) arguments(p *stream) ([]string, string) {
 			if len(xy) != 2 { return nil, "Expected X,Y" }
 			switch e.Value {
 			case "down", "move", "up", "cancel":
+				if !legacy { return nil, "" }
 				return []string{"pointer", ws, size.ID, e.Value, fmt.Sprintf("%d,%d", xy[0], xy[1])}, ""
 			}
 			return nil, "Invalid pointer phase"
@@ -413,6 +420,7 @@ func (e inputEvent) arguments(p *stream) ([]string, string) {
 		if len(xy) != 4 || xy[2] < -8000 || xy[2] > 8000 || xy[3] < -8000 || xy[3] > 8000 {
 			return nil, "Invalid scroll delta"
 		}
+		if !legacy { return nil, "" }
 		return []string{"scroll", ws, size.ID, fmt.Sprintf("%d,%d,%d,%d", xy[0], xy[1], xy[2], xy[3])}, ""
 	case "key":
 		if !validKey(e.Value, e.Modifiers) { return nil, "Unsupported key" }
@@ -432,6 +440,7 @@ func (s *console) control(w http.ResponseWriter, r *http.Request) {
 		Workspace string `json:"workspace"`
 	}
 	if !readJSON(w,r,8192,&req) { return }
+	if !workspaceID(req.Workspace) { writeError(w,400,"Invalid workspace"); return }
 	lock := s.inputLock(req.Workspace)
 	lock.Lock()
 	defer lock.Unlock()
@@ -447,7 +456,7 @@ func (s *console) control(w http.ResponseWriter, r *http.Request) {
 	switch req.Action {
 	case "launch":
 		if len(req.Value) == 0 || len(req.Value) > 512 { s.mu.Unlock(); writeError(w,400,"Invalid launcher component"); return }
-		args = []string{"launch-app", req.Workspace, req.Value}
+		args = []string{"launch-app", req.Workspace, req.Value, activeStream.source.ID}
 	case "pointer", "scroll", "key", "insert":
 		fastInput = true
 		// P1's original four buttons predate geometry-bound keyboard input.
@@ -456,7 +465,7 @@ func (s *console) control(w http.ResponseWriter, r *http.Request) {
 			req.Geometry = activeStream.source.ID
 		}
 		var problem string
-		args, problem = req.arguments(activeStream)
+		args, problem = req.arguments(activeStream, false)
 		if problem != "" {
 			s.mu.Unlock()
 			if problem == "Video geometry changed" { writeError(w,409,problem) } else { writeError(w,400,problem) }
@@ -464,10 +473,10 @@ func (s *console) control(w http.ResponseWriter, r *http.Request) {
 		}
 	case "text":
 		if !validText(req.Value) { s.mu.Unlock(); writeError(w,400,"Text exceeds 1000 UTF-16 code units"); return }
-		args = []string{"text", req.Workspace, req.Value}
+		args = []string{"text", req.Workspace, req.Value, activeStream.source.ID}
 	case "orient":
 		if req.Value != "portrait" && req.Value != "landscape" { s.mu.Unlock(); writeError(w,400,"Invalid orientation"); return }
-		args = []string{"orient", req.Workspace, req.Value}
+		args = []string{"orient", req.Workspace, req.Value, activeStream.source.ID}
 	case "gesture":
 		if req.Geometry != activeStream.source.ID { s.mu.Unlock(); writeError(w,409,"Video geometry changed"); return }
 		if len(req.Points) != 5 { s.mu.Unlock(); writeError(w,400,"Expected X,Y,X,Y,MS"); return }
@@ -493,8 +502,11 @@ func (s *console) control(w http.ResponseWriter, r *http.Request) {
 	defer func() { stopOnStreamEnd(); cancel() }()
 	var data []byte
 	var err error
+	if activeStream.ctx.Err() != nil {
+		writeError(w,409,"Stream ended; reconnect to continue"); return
+	}
 	if fastInput {
-		data, err = activeStream.inputCall(ctx, s.bridge, args)
+		data, err = activeStream.inputCall(ctx, s.bridge, args, req.inputEvent)
 	} else {
 		data, err = s.bridge.call(ctx,args...)
 	}

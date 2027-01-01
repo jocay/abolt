@@ -30,7 +30,7 @@ const state = {
   input: null, rotating: false, composing: false, commitTimer: null,
   video: presets.default, startedAt: 0, firstFrameMs: null, stats: null,
   mode: savedModes.human, decoder: null, lowDelay: false,
-  changingOwner: false, previewRequest: null, previewURL: null, previewStamp: null,
+  changingOwner: false, previewRequest: null, previewURL: null, previewStamp: null, previewScreen: null,
 };
 
 function validVideo(video) {
@@ -59,15 +59,16 @@ function loadMode(workspace) {
   let value;
   try { value = JSON.parse(localStorage.getItem(`abolt.mode.${workspace}`)); } catch { /* Optional. */ }
   return { adaptive: value?.adaptive !== false,
+    latency: ["low", "ultra"].includes(value?.latency) ? value.latency : "stable",
     renderer: canDecode && value?.renderer === "webcodecs" ? "webcodecs" : "native" };
 }
 
 function modeDraft() {
-  return { adaptive: $("rate-mode").value === "adaptive", renderer: $("renderer").value };
+  return { adaptive: $("rate-mode").value === "adaptive", renderer: $("renderer").value, latency: $("latency").value };
 }
 
 function sameMode(a, b) {
-  return a.adaptive === b.adaptive && a.renderer === b.renderer;
+  return a.adaptive === b.adaptive && a.renderer === b.renderer && a.latency === b.latency;
 }
 
 function updateQuality() {
@@ -88,6 +89,7 @@ function selectVideo(video, notice = "") {
   state.video = video;
   $("rate-mode").value = state.mode.adaptive ? "adaptive" : "fixed";
   $("renderer").value = state.mode.renderer;
+  $("latency").value = state.mode.latency;
   $("quality-notice").textContent = notice;
   $("quality-notice").hidden = !notice;
   fillQuality(video);
@@ -103,16 +105,23 @@ function playbackStatus() {
   const renderName = state.mode.renderer === "webcodecs" ? "WebCodecs" : "WebRTC";
   $("target").textContent = `${size}p · ${fps} FPS · ${adaptive ? "动态" : "固定"} ${rate} Mbps · ${renderName}`;
   $("display-label").textContent = state.decoder ? "绘制 FPS" : "显示 FPS";
-  const buffer = state.lowDelay ? "已请求最低缓冲" : "浏览器默认缓冲";
+  const buffer = state.lowDelay ? "接收缓冲已调节" : "浏览器默认缓冲";
+  const latency = { stable: "稳定", low: "低延迟", ultra: "极低延迟" }[state.mode.latency];
   const policy = active?.bitrate_rejected ? "编码器拒绝动态调整，已保留上次目标" :
     adaptive ? `码率上限 ${bitrate / 1e6} Mbps · 调节 ${active?.bitrate_updates ?? 0} 次` : "固定码率";
   const input = state.status?.input_transport;
   const transport = active && input?.geometry_id === state.geometry.geometry_id
     ? `输入建连 ${input.connections} 次 · 长连接确认 ${input.confirmed} 次 · 短连接回退 ${input.fallbacks} 次` : "";
-  $("playback").textContent = [renderName, buffer, policy, transport].filter(Boolean).join(" · ");
+  $("playback").textContent = [renderName, latency, buffer, policy, transport].filter(Boolean).join(" · ");
 }
 
 function fallbackVideo(reason) {
+  if (state.mode.latency !== "stable") {
+    state.mode = { ...state.mode, latency: "stable" };
+    selectVideo(state.video, reason + "，正在以原画质重试稳定模式。");
+    void connect();
+    return true;
+  }
   if (sameVideo(state.video, presets.default)) return false;
   const previous = savedVideo[state.workspace];
   const useDefault = sameVideo(previous, state.video) || sameVideo(previous, presets.default);
@@ -155,7 +164,7 @@ function friendly(error) {
     "Stream ended; reconnect to continue": "推流已结束，正在重新连接。",
     "Invalid video settings": "画质参数超出可用范围，请重新选择。",
     "Video configuration failed": "手机无法启动当前画质，请降低分辨率或帧率。",
-    "AI ownership changed": "AI 屏控制权已变化，请查看当前状态。",
+    "Workspace ownership changed": "这块屏的控制权已变化，请查看当前状态。",
     "AI control paused; check ownership before retrying": "切换未完成，AI 操作已暂停。请确认手机状态后重试。",
   };
   if (messages[message]) return messages[message];
@@ -212,30 +221,53 @@ function deviceRestriction() {
   return "";
 }
 
+const screenName = ws => ws === "ai" ? "AI 屏" : "人工屏";
+const otherScreen = () => state.workspace === "human" ? "ai" : "human";
+const ownerOf = (ws = state.workspace, status = state.status) => status?.[ws + "_control"];
+
 function observing() {
-  return state.workspace === "ai" && state.status?.ai_control?.mode !== "manual";
+  return ownerOf()?.mode !== "manual";
+}
+
+function previewTarget() {
+  const ws = observing() ? state.workspace : otherScreen();
+  return ownerOf(ws)?.mode === "managed" ? ws : null;
 }
 
 function renderOwnership() {
-  const owner = state.status?.ai_control;
+  const owner = ownerOf();
   const manual = owner?.mode === "manual";
   const pending = state.changingOwner || owner?.mode === "switching";
   const preview = observing();
-  $("ownership").hidden = state.workspace !== "ai";
+  const current = screenName(state.workspace);
+  $("ownership").hidden = false;
   $("ownership").dataset.mode = owner?.mode || "";
-  $("ai-badge").textContent = manual ? "接管中" : "ai";
+  const requests = [];
+  for (const ws of ["human", "ai"]) {
+    const info = ownerOf(ws);
+    $(ws + "-badge").textContent = info?.help && info.mode === "managed" ? "需协助" :
+      ({ manual: "你操作", managed: info?.mcp_enabled ? "AI 托管" : "待启用", switching: "交接中" })[info?.mode] || "—";
+    if (info?.help && state.statusFresh && !deviceRestriction()) requests.push(screenName(ws) + (info.mode === "manual" ? " 正在协助 · " : " 请求协助 · ") + info.help);
+  }
+  $("help-note").hidden = !requests.length;
+  $("help-note").textContent = requests.join(" / ");
   $("owner-title").textContent = pending ? "正在切换控制权" : !owner ? "正在读取控制权" :
-    manual ? "人工接管中 · AI 已暂停" : "AI 托管 · 只读旁观";
-  $("owner-note").textContent = pending ? "正在结束上一方的输入，请稍候。" : manual ?
-    "切屏、断线或关闭网页都会保留接管。处理完成后请主动交还。" :
-    "画面约每 2.5 秒刷新一次。点击接管后，AI 将停止操作。";
-  $("owner-button").textContent = manual ? "退出接管" : "接管 AI 屏";
+    current + (manual ? (owner.mcp_enabled ? " · 你操作，AI 可旁观" : " · 你操作") :
+      owner.help ? " · AI 正在等你协助" : owner.mcp_enabled ? " · AI 托管，你可旁观" : " · 已交给 AI，MCP 未启用");
+  $("owner-note").textContent = pending ? "正在结束这块屏的上一方输入。" : manual ?
+    "交给 AI 后，它可以操作这块屏。切屏和断线会保留当前分工。" :
+    "旁观约每 2.5 秒刷新，接管只暂停这块屏的 AI 操作。";
+  $("owner-button").textContent = manual ? "交给 AI 操作" : "接管" + current;
+  const companion = !preview && previewTarget() && state.statusFresh && !deviceRestriction();
+  $("companion").hidden = !companion;
+  $("companion-title").textContent = screenName(otherScreen()) + " · 只读";
+  $("companion-open").disabled = pending;
   $("owner-button").disabled = !state.statusFresh || !owner || pending || state.suspended || !!deviceRestriction();
   $("reconnect").disabled = state.changingOwner;
   for (const button of workspaceButtons) button.disabled = state.changingOwner;
   $("preview").hidden = $("observer").hidden = !preview;
   screen.hidden = $("stream-tools").hidden = $("input-tools").hidden = preview;
-  $("mcp-status").textContent = owner?.mcp_enabled ? "已启用 · 仅允许操作 AI 屏" :
+  $("mcp-status").textContent = owner?.mcp_enabled ? "已启用 · AI 只能操作已交给它的屏幕" :
     "尚未启用。可在手机 Root 终端执行 abolt mcp-token 生成凭据。";
 }
 
@@ -243,6 +275,9 @@ function clearPreview() {
   state.previewRequest?.abort();
   state.previewRequest = null;
   $("preview").removeAttribute("src");
+  $("companion-frame").removeAttribute("src");
+  $("companion-note").textContent = "";
+  state.previewScreen = null;
   if (state.previewURL) URL.revokeObjectURL(state.previewURL);
   state.previewURL = null;
   state.previewStamp = null;
@@ -250,36 +285,45 @@ function clearPreview() {
 }
 
 async function refreshPreview() {
-  if (!state.paired || state.suspended || !observing() || state.previewRequest || state.changingOwner ||
-      !state.statusFresh || deviceRestriction() || state.status.ai_control?.mode !== "managed") return;
-  // Reuse the local frame while the compositor is idle. A rotation or
-  // bridge restart invalidates the geometry even if the counter repeats.
-  const ws = state.status.workspaces.ai;
-  const stamp = ws.geometry_id ? `${ws.geometry_id}/${ws.frame_sequence}` : null;
+  const target = previewTarget();
+  if (target !== state.previewScreen) clearPreview();
+  if (!target || !state.paired || state.suspended || state.changingOwner ||
+      !state.statusFresh || deviceRestriction()) return;
+  const main = target === state.workspace;
+  const ws = state.status.workspaces[target];
+  if (ws.visible_top_activity === null) {
+    clearPreview();
+    if (main) $("conn").textContent = "只读旁观";
+    else $("companion-note").textContent = "当前没有运行中的应用";
+    return;
+  }
+  state.previewScreen = target;
+  if (state.previewRequest) return;
+  const stamp = ws.geometry_id ? `${target}/${ws.geometry_id}/${ws.frame_sequence}/${ws.visible_top_activity}` : null;
   if (stamp && stamp === state.previewStamp) return;
   const request = new AbortController();
   state.previewRequest = request;
   const timer = setTimeout(() => request.abort(), 8000);
   try {
-    const response = await fetch("/api/ai/preview", { cache: "no-store", signal: request.signal });
+    const response = await fetch(`/api/${target}/preview`, { cache: "no-store", signal: request.signal });
     if (state.previewRequest !== request) return;
     if (response.status === 401) { requirePairing(); return; }
     if (response.status === 204) return;
     if (!response.ok || response.headers.get("Content-Type") !== "image/png") throw new Error();
     const image = await response.blob();
-    if (state.previewRequest !== request || !observing()) return;
+    if (state.previewRequest !== request || previewTarget() !== target) return;
     const old = state.previewURL;
     state.previewURL = URL.createObjectURL(image);
     state.previewStamp = stamp;
-    $("preview").src = state.previewURL;
+    $(main ? "preview" : "companion-frame").src = state.previewURL;
     if (old) URL.revokeObjectURL(old);
-    $("preview-time").textContent = `最近取帧 · ${new Date().toLocaleTimeString()}`;
-    $("conn").textContent = "只读旁观";
+    $(main ? "preview-time" : "companion-note").textContent = `最近取帧 · ${new Date().toLocaleTimeString()}`;
+    if (main) $("conn").textContent = "只读旁观";
     render();
   } catch {
     if (state.previewRequest !== request) return;
     clearPreview();
-    $("conn").textContent = "等待预览恢复";
+    $(main ? "conn" : "companion-note").textContent = "等待预览恢复";
     render();
   } finally {
     clearTimeout(timer);
@@ -288,8 +332,9 @@ async function refreshPreview() {
 }
 
 async function changeOwner() {
-  if ($("owner-button").disabled || state.workspace !== "ai") return;
-  const owner = state.status.ai_control;
+  if ($("owner-button").disabled) return;
+  const ws = state.workspace;
+  const owner = ownerOf(ws);
   const mode = owner.mode === "manual" ? "managed" : "manual";
   state.changingOwner = true;
   state.blocked = false;
@@ -301,7 +346,7 @@ async function changeOwner() {
   showMessage();
   $("conn").textContent = "正在切换";
   try {
-    await api("/api/ai/owner", { tab: state.tab, mode, revision: owner.revision });
+    await api(`/api/${ws}/owner`, { tab: state.tab, mode, revision: owner.revision });
   } catch (error) {
     if (error.status === 401) requirePairing();
     showMessage(friendly(error));
@@ -317,7 +362,7 @@ async function changeOwner() {
 
 function canControl() {
   return state.paired && !state.suspended && !state.changingOwner && !observing() && state.connected && state.geometry &&
-    state.statusFresh && !deviceRestriction() && !state.busy;
+    state.statusFresh && !deviceRestriction() && !state.busy && !state.decoder?.recovering;
 }
 
 function canPoint() {
@@ -351,7 +396,7 @@ function render() {
       observing() && ws ? `${ws.width} × ${ws.height} · ai` : "—";
   let note = restriction;
   if (!note && observing()) {
-    note = ws?.visible_top_activity === null ? "AI 屏暂无应用，接管后可手动启动。" :
+    note = ws?.visible_top_activity === null ? "当前屏暂无应用，接管后可手动启动。" :
       state.previewURL ? "" : "等待读取 AI 屏";
     $("screen-note").textContent = note;
     $("screen-note").hidden = !note;
@@ -360,6 +405,7 @@ function render() {
   if (!note && state.rotating) note = "正在切换画面方向";
   if (!note && !state.connected) note = state.suspended ? "画面已暂停" : "等待连接画面";
   if (!note && ws?.visible_top_activity === null) note = "当前屏没有运行中的应用，请从右侧选择并启动。";
+  if (!note && state.decoder?.recovering) note = "正在恢复画面，已暂停输入";
   if (!note && !state.frame) note = "等待首帧";
   $("screen-note").textContent = note;
   $("screen-note").hidden = !note;
@@ -416,6 +462,7 @@ function disconnect(beacon = false) {
   state.decoder?.canvas.remove();
   state.decoder = null;
   state.lowDelay = false;
+  state.rtt = undefined;
   peer?.close();
   screen.srcObject = null;
   state.connected = state.connecting = state.frame = state.busy = state.rotating = false;
@@ -478,10 +525,34 @@ function gatherICE(peer, signal) {
   });
 }
 
+// One bounded network sample per lease, independent of the stats panel.
+async function sampleNetwork(peer, generation) {
+  let report;
+  try { report = await peer.getStats(); } catch { return; }
+  if (generation !== state.generation || peer !== state.peer) return;
+  let pair;
+  for (const row of report.values()) {
+    if (row.type === "transport" && row.selectedCandidatePairId) {
+      pair = report.get(row.selectedCandidatePairId);
+      break;
+    }
+    if (row.type === "candidate-pair" && row.nominated && row.state === "succeeded") pair = row;
+  }
+  const rtt = pair?.currentRoundTripTime;
+  state.rtt = Number.isFinite(rtt) && rtt >= 0 ? Math.round(rtt * 1000) : undefined;
+  if (state.mode.latency === "low" && !state.decoder && state.peer) {
+    const receiver = state.peer.getReceivers().find(r => r.track?.kind === "video");
+    if (receiver) state.lowDelay = requestLowDelay(receiver, state.rtt > 60 ? 20 : 0);
+  }
+}
+
 async function renewLease(generation) {
   if (generation !== state.generation || !state.ref) return;
   try {
-    await api("/api/lease", state.ref, { signal: state.abort.signal, timeout: 9000 });
+    const rtt_ms = state.rtt;
+    state.rtt = undefined;
+    void sampleNetwork(state.peer, generation);
+    await api("/api/lease", { ...state.ref, rtt_ms }, { signal: state.abort.signal, timeout: 9000 });
     if (generation === state.generation) state.lease = setTimeout(() => void renewLease(generation), 5000);
   } catch (error) { retryConnection(error, generation); }
 }
@@ -520,13 +591,14 @@ function syncFirstDeadline() {
   }, 15000);
 }
 
-function requestLowDelay(receiver) {
-  // Both APIs accept zero. A target is a hint, not a measurement of playout delay.
+function requestLowDelay(receiver, milliseconds = 0) {
+  // The standard target takes milliseconds. Older implementations use seconds.
   for (const name of ["jitterBufferTarget", "playoutDelayHint"]) {
     try {
       if (name in receiver) {
-        receiver[name] = 0;
-        if (receiver[name] === 0) return true;
+        const target = name === "jitterBufferTarget" ? milliseconds : milliseconds / 1000;
+        receiver[name] = target;
+        if (receiver[name] === target) return true;
       }
     } catch { /* Some implementations only expose a getter. */ }
   }
@@ -556,7 +628,15 @@ function attachDecoder(receiver, geometry, generation) {
   worker.onmessage = ({ data }) => {
     if (state.decoder !== decoder || generation !== state.generation) return;
     if (data.error) { fallbackRenderer(generation, data.error); return; }
+    if (data.recovering) {
+      decoder.ready = false;
+      decoder.recovering = true;
+      resetTyping();
+      updateFrame();
+      return;
+    }
     if (data.drawn) {
+      decoder.recovering = false;
       decoder.lastDraw = performance.now();
       decoder.stalled = 0;
     }
@@ -566,7 +646,7 @@ function attachDecoder(receiver, geometry, generation) {
     }
     if (data.counters) state.stats?.decoded(data.counters, data.at);
   };
-  receiver.transform = new RTCRtpScriptTransform(worker, { canvas: surface }, [surface]);
+  receiver.transform = new RTCRtpScriptTransform(worker, { canvas: surface, fps: state.video.fps, latency: state.mode.latency }, [surface]);
 }
 
 // HTTPS-only signaling is a single retry. Every independent connection can
@@ -591,12 +671,12 @@ async function connect({ httpsOnly = false } = {}) {
     if (!state.statusFresh) throw new APIError("Android bridge unavailable", 503);
     if (deviceRestriction()) { $("conn").textContent = "等待本地解锁"; render(); return; }
     if (observing()) {
-      $("conn").textContent = state.status.ai_control?.mode === "managed" ? "只读旁观" : "等待控制权";
+      $("conn").textContent = ownerOf()?.mode === "managed" ? "只读旁观" : "等待控制权";
       render();
       void refreshPreview();
       return;
     }
-    const revision = workspace === "ai" ? state.status.ai_control.revision : 0;
+    const revision = ownerOf(workspace).revision;
     if (!window.RTCPeerConnection) {
       const error = new APIError("当前浏览器不支持 WebRTC，请使用支持 H.264 的浏览器。");
       error.fatal = true;
@@ -656,11 +736,11 @@ async function connect({ httpsOnly = false } = {}) {
     if (generation !== state.generation) return;
     const ref = { tab: state.tab, stream_id: randomID() };
     state.ref = ref;
-    const answer = await api("/api/offer", { ...ref, workspace, revision, video, adaptive: state.mode.adaptive,
+    const answer = await api("/api/offer", { ...ref, workspace, revision, video: { ...video, latency: state.mode.latency }, adaptive: state.mode.adaptive,
       sdp: peer.localDescription.sdp }, { signal: abort.signal });
     if (generation !== state.generation) { void release(ref); return; }
     if (!answer.geometry_id || !(answer.width > 0 && answer.height > 0)) throw new APIError("服务端返回了无效的画面尺寸");
-    if (!sameVideo(answer.video, video) || Math.min(answer.width, answer.height) !== video.size) {
+    if (answer.video?.latency !== state.mode.latency || !sameVideo(answer.video, video) || Math.min(answer.width, answer.height) !== video.size) {
       throw new APIError("服务端返回的画质与请求不一致，请更新手机模块。", 422);
     }
     state.geometry = answer;
@@ -741,7 +821,7 @@ async function refreshStatus() {
       const previousRestriction = deviceRestriction();
       const status = await api("/api/status", undefined, { signal: request.signal });
       if (request.signal.aborted || !state.paired) return;
-      const oldOwner = state.status?.ai_control;
+      const oldOwner = ownerOf();
       const wasFresh = state.statusFresh;
       state.status = status;
       state.statusFresh = true;
@@ -751,15 +831,14 @@ async function refreshStatus() {
         $("conn").textContent = "等待本地解锁";
       } else {
         if (!state.appsLoaded) void refreshApps();
-        if (state.workspace === "ai" && oldOwner &&
-            (oldOwner.revision !== status.ai_control?.revision || oldOwner.mode !== status.ai_control?.mode)) {
+        if (oldOwner && (oldOwner.revision !== ownerOf()?.revision || oldOwner.mode !== ownerOf()?.mode)) {
           state.blocked = false;
           if (!state.connecting || state.peer) void connect();
         }
-        if (observing() && !state.connecting) void refreshPreview();
+        if (!state.connecting) void refreshPreview();
         const ws = status.workspaces?.[state.workspace];
         if (generation === state.generation && geometryID && ws?.geometry_id === geometryID) {
-          state.stats?.encoder(ws.video);
+          state.stats?.encoder(ws.video, status.transport?.geometry_id === geometryID ? status.transport : null);
           syncFirstDeadline();
           const decoder = state.decoder;
           if (decoder?.ready && state.connected) {
@@ -831,7 +910,8 @@ function displayConnection() {
 // Keep only a few events in flight, so a slow phone cannot build up seconds of
 // delayed motion. Replies arrive in order. Never resend an unconfirmed input.
 function setupInput(peer, generation, httpsOnly) {
-  const pipe = { generation, queue: [], sent: [], channel: null, opened: false, http: false, timer: null, idle: null };
+  const pipe = { generation, sequence: 0, window: state.mode.latency === "stable" ? 6 : 3,
+    queue: [], sent: [], channel: null, opened: false, http: false, timer: null, idle: null };
   state.input = pipe;
   if (httpsOnly) return;
   let channel;
@@ -846,6 +926,15 @@ function setupInput(peer, generation, httpsOnly) {
   };
   channel.onmessage = ({ data }) => {
     if (pipe !== state.input || pipe.http || !pipe.sent.length) return;
+    const first = pipe.sent[0];
+    if (first.sequence) {
+      const prefix = first.sequence + ":";
+      if (typeof data !== "string" || !data.startsWith(prefix)) {
+        retryConnection(new APIError("输入确认顺序异常，正在重连。"), generation);
+        return;
+      }
+      data = data.slice(prefix.length);
+    }
     acknowledge(pipe, data === "ok" ? null : new APIError(String(data), 409));
   };
   channel.onclose = () => {
@@ -873,7 +962,14 @@ function inputTimeout(pipe) {
 function acknowledge(pipe, error) {
   if (state.input !== pipe) return;
   const event = pipe.sent.shift();
-  if (!error) state.stats?.confirmed(event);
+  if (!error) {
+    state.stats?.confirmed(event);
+    if (state.mode.latency !== "stable") {
+      const ms = performance.now() - event.sentAt;
+      const ceiling = state.mode.latency === "ultra" ? 4 : 6;
+      pipe.window = Math.max(2, Math.min(ceiling, pipe.window + (ms > 60 ? -1 : ms < 24 ? 1 : 0)));
+    }
+  }
   pipe.http = false;
   inputTimeout(pipe);
   if (error) {
@@ -894,17 +990,32 @@ function acknowledge(pipe, error) {
   pumpInput(pipe);
 }
 
+function channelFrame(pipe, event) {
+  if (state.mode.latency === "stable" || !["pointer", "scroll"].includes(event.action)) {
+    return JSON.stringify(event);
+  }
+  const op = event.action === "scroll" ? 9 : ({ down: 5, move: 6, up: 7, cancel: 8 })[event.value];
+  const data = new DataView(new ArrayBuffer(5 + event.points.length * 2));
+  pipe.sequence = ((pipe.sequence + 1) >>> 0) || 1;
+  event.sequence = pipe.sequence;
+  data.setUint32(0, event.sequence);
+  data.setUint8(4, op);
+  event.points.forEach((value, index) => data.setInt16(5 + index * 2, value));
+  return data.buffer;
+}
+
 function pumpInput(pipe) {
   if (pipe !== state.input || pipe.http) return;
-  while (pipe.queue.length && pipe.sent.length < 6) {
+  while (pipe.queue.length && pipe.sent.length < pipe.window) {
     const useChannel = pipe.channel?.readyState === "open";
     if (!useChannel && pipe.sent.length) return;
     const event = pipe.queue.shift();
     pipe.sent.push(event);
+    Object.defineProperty(event, "sentAt", { value: performance.now() });
     state.stats?.sent(event);
     if (pipe.sent.length === 1) inputTimeout(pipe);
     if (useChannel) {
-      try { pipe.channel.send(JSON.stringify(event)); }
+      try { pipe.channel.send(channelFrame(pipe, event)); }
       catch { retryConnection(new APIError("发送输入失败，正在重新连接。"), pipe.generation); return; }
     } else {
       // Keep HTTPS strictly serial, including when the channel opens mid-request.
@@ -957,7 +1068,8 @@ async function control(action, extra = {}) {
     if (pipe && (pipe.sent.length || pipe.queue.length)) {
       await new Promise((resolve) => { pipe.idle = resolve; });
     }
-    if (generation !== state.generation || !state.connected || !state.statusFresh || deviceRestriction()) return;
+    if (generation !== state.generation || !state.connected || !state.statusFresh ||
+        state.decoder?.recovering || deviceRestriction()) return;
     if (action === "orient") {
       state.rotating = true;
       $("conn").textContent = "正在切换方向";
@@ -1056,6 +1168,11 @@ screen.addEventListener("pointermove", (event) => {
   if (!xy || (event.pointerType === "mouse" && !(event.buttons & 1))) { clearGesture(); return; }
   event.preventDefault();
   gesture.latest = xy;
+  if (state.mode.latency !== "stable" && !gesture.startedMoving) {
+    gesture.startedMoving = true;
+    movePointer(gesture, xy);
+    return;
+  }
   if (gesture.raf === null) gesture.raf = requestAnimationFrame(() => {
     gesture.raf = null;
     movePointer(gesture, gesture.latest);
@@ -1168,7 +1285,8 @@ $("preset").addEventListener("change", () => {
   const preset = presets[$("preset").value];
   if (preset) fillQuality(preset);
 });
-for (const name of ["size", "fps", "bitrate", "rate-mode", "renderer"]) $(name).addEventListener("input", updateQuality);
+$("export-stats").addEventListener("click", () => state.stats?.download());
+for (const name of ["size", "fps", "bitrate", "rate-mode", "renderer", "latency"]) $(name).addEventListener("input", updateQuality);
 $("quality").addEventListener("submit", async (event) => {
   event.preventDefault();
   const video = videoDraft();
@@ -1193,6 +1311,9 @@ $("quality").addEventListener("submit", async (event) => {
   void connect();
 });
 
+$("companion-open").addEventListener("click", () => {
+  document.querySelector('[data-ws="' + otherScreen() + '"]').click();
+});
 for (const button of workspaceButtons) button.addEventListener("click", () => {
   if (state.workspace === button.dataset.ws) return;
   state.workspace = button.dataset.ws;

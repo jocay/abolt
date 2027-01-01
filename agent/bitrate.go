@@ -13,6 +13,7 @@ const minimumBitrate = 500_000
 type rateController struct {
 	ssrc                uint32
 	ceiling, current    int
+	pending             int // absolute target whose acknowledgement was lost
 	seen                bool
 	lastSeq             uint32
 	lastReport, changed time.Time
@@ -20,6 +21,10 @@ type rateController struct {
 }
 
 func (c *rateController) target(now time.Time, report rtcp.ReceptionReport) int {
+	return c.feedback(now, report, false)
+}
+
+func (c *rateController) feedback(now time.Time, report rtcp.ReceptionReport, pressure bool) int {
 	if report.SSRC != c.ssrc {
 		return c.current
 	}
@@ -34,8 +39,16 @@ func (c *rateController) target(now time.Time, report rtcp.ReceptionReport) int 
 	c.seen, c.lastSeq, c.lastReport = true, report.LastSequenceNumber, now
 
 	since := now.Sub(c.changed)
+	if c.pending != 0 {
+		// The encoder may have changed rate even though the reply timed out.
+		// Reconcile once more before applying any relative changes.
+		if since >= 2*time.Second {
+			return c.pending
+		}
+		return c.current
+	}
 	switch {
-	case report.FractionLost >= 8:
+	case report.FractionLost >= 8 || pressure:
 		c.healthy = 0
 		c.losses++
 		severe := report.FractionLost >= 21
@@ -56,4 +69,13 @@ func (c *rateController) target(now time.Time, report rtcp.ReceptionReport) int 
 		c.losses, c.healthy = 0, 0
 	}
 	return c.current
+}
+
+func (c *rateController) recordChange(now time.Time, target int, confirmed bool) {
+	c.changed, c.losses, c.healthy = now, 0, 0
+	if confirmed {
+		c.current, c.pending = target, 0
+	} else {
+		c.pending = target
+	}
 }

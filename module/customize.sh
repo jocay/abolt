@@ -1,4 +1,4 @@
-ui_print "- abolt P2.2: adaptive WebRTC / WebCodecs / MCP"
+ui_print "- abolt P2.3: dual-screen handoff / MCP diagnostics / low-latency WebRTC"
 [ "$(getprop ro.build.version.sdk)" = 36 ] || abort "! Android SDK 36 is required"
 [ "$(getprop ro.product.cpu.abi)" = arm64-v8a ] || abort "! arm64-v8a is required"
 [ -s "$MODPATH/bin/core-bridge.jar" ] || abort "! core-bridge.jar is missing"

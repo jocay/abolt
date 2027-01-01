@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 	"net"
 	"syscall"
 	"time"
@@ -73,8 +74,8 @@ func (b bridge) call(ctx context.Context, args ...string) ([]byte, error) {
 
 // One RPC carries a length-prefixed JSON observation and optional raw PNG.
 // This avoids a second bridge round trip and double base64 encoding.
-func (b bridge) observe(ctx context.Context, mode string) ([]byte, string, []byte, error) {
-	data, err := b.call(ctx, "ai-observe", mode)
+func (b bridge) observe(ctx context.Context, ws, mode string, readOnly bool) ([]byte, string, []byte, error) {
+	data, err := b.call(ctx, "ai-observe", ws, mode, strconv.FormatBool(readOnly))
 	if err != nil { return nil, "", nil, err }
 	bad := errors.New("invalid observation from bridge")
 	if len(data) < 4 { return nil, "", nil, bad }
@@ -85,11 +86,13 @@ func (b bridge) observe(ctx context.Context, mode string) ([]byte, string, []byt
 		geometry
 		Workspace string `json:"workspace_id"`
 		Snapshot string `json:"snapshot_id"`
+		ReadOnly bool `json:"read_only"`
+		ImageError string `json:"image_error"`
 	}
-	if json.Unmarshal(meta, &obs) != nil || obs.Workspace != "ai" || obs.Snapshot == "" || obs.ID == "" {
+	if json.Unmarshal(meta, &obs) != nil || obs.Workspace != ws || obs.ReadOnly != readOnly || (obs.Snapshot == "") != readOnly || obs.ID == "" {
 		return nil, "", nil, bad
 	}
-	if mode == "controls" {
+	if mode == "controls" || (mode == "both" && readOnly && obs.ImageError != "") {
 		if len(png) != 0 { return nil, "", nil, bad }
 	} else if len(png) < 24 || !bytes.HasPrefix(png, []byte("\x89PNG\r\n\x1a\n")) ||
 		int(binary.BigEndian.Uint32(png[16:20])) != obs.Width || int(binary.BigEndian.Uint32(png[20:24])) != obs.Height {
@@ -108,13 +111,19 @@ type geometry struct {
 type videoSource struct {
 	conn *net.UnixConn
 	reader *bufio.Reader
+	scratch []byte // Owned by the single synchronous read/packetize/write loop.
+	header [16]byte
+	profiled bool
+	queueUs uint32
 	geometry
 }
 
 func (b bridge) video(ctx context.Context, ws string, video videoSettings) (*videoSource, error) {
 	var request bytes.Buffer
 	request.Write(b.key)
-	if video != defaultVideo {
+	if video.Latency != "stable" {
+		if err := writeJavaUTF(&request, "video/3"); err != nil { return nil, err }
+	} else if video != defaultVideo {
 		if err := writeJavaUTF(&request, "video/2"); err != nil { return nil, err }
 	}
 	if err := writeJavaUTF(&request, ws); err != nil { return nil, err }
@@ -122,13 +131,16 @@ func (b bridge) video(ctx context.Context, ws string, video videoSettings) (*vid
 		fields := [3]int32{int32(video.Size), int32(video.FPS), int32(video.Bitrate)}
 		if err := binary.Write(&request, binary.BigEndian, fields); err != nil { return nil, err }
 	}
+	if video.Latency != "stable" {
+		if err := writeJavaUTF(&request, video.Latency); err != nil { return nil, err }
+	}
 	conn, err := b.open(ctx, "video")
 	if err != nil { return nil, err }
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stop()
 	fail := func(err error) (*videoSource, error) { conn.Close(); return nil, err }
 	if _, err := request.WriteTo(conn); err != nil { return fail(err) }
-	source := &videoSource{conn: conn, reader: bufio.NewReader(conn)}
+	source := &videoSource{conn: conn, reader: bufio.NewReader(conn), profiled: video.Latency != "stable"}
 	reply, err := readReply(source.reader)
 	if err != nil { return fail(err) }
 	if err := json.Unmarshal(reply, &source.geometry); err != nil { return fail(err) }
@@ -139,15 +151,28 @@ func (b bridge) video(ctx context.Context, ws string, video videoSettings) (*vid
 	return source, nil
 }
 
+func (s *videoSource) frameBuffer(n int) []byte {
+	// Never pin a multi-megabyte keyframe for the lifetime of an idle session.
+	const maxRetained = 512 << 10
+	if n > maxRetained { return make([]byte, n) }
+	if cap(s.scratch) < n {
+		s.scratch = make([]byte, min(maxRetained, max(n, max(16<<10, 2*cap(s.scratch)))))
+	}
+	return s.scratch[:n:n]
+}
+
 func (s *videoSource) next() (int64, []byte, error) {
 	if err := s.conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil { return 0, nil, err }
-	var head [12]byte
+	head := s.header[:]
 	if _, err := io.ReadFull(s.reader, head[:4]); err != nil { return 0, nil, err }
 	size := binary.BigEndian.Uint32(head[:4])
 	if size == 0 { return 0, nil, nil }
 	if size > maxBridgePayload { return 0, nil, fmt.Errorf("invalid video access unit length %d", size) }
-	if _, err := io.ReadFull(s.reader, head[4:]); err != nil { return 0, nil, err }
-	data := make([]byte, size)
+	end := 12
+	if s.profiled { end = 16 }
+	if _, err := io.ReadFull(s.reader, head[4:end]); err != nil { return 0, nil, err }
+	if s.profiled { s.queueUs = binary.BigEndian.Uint32(head[12:]) }
+	data := s.frameBuffer(int(size))
 	_, err := io.ReadFull(s.reader, data)
 	return int64(binary.BigEndian.Uint64(head[4:])), data, err
 }

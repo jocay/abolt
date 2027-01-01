@@ -68,9 +68,37 @@ func TestAdaptiveRateHysteresis(t *testing.T) {
 			t.Fatalf("at %ds got %d want %d", tt.sec, got, tt.want)
 		}
 		if got != c.current {
-			c.current, c.changed = got, now
-			c.healthy, c.losses = 0, 0
+			c.recordChange(now, got, true)
 		}
+	}
+}
+
+func TestAdaptiveRateLostAcknowledgement(t *testing.T) {
+	c := rateController{ssrc: 7, ceiling: 2_000_000, current: 2_000_000}
+	at := time.Unix(1000, 0)
+	report := func(sec int, seq uint32, lost uint8) int {
+		return c.target(at.Add(time.Duration(sec)*time.Second),
+			rtcp.ReceptionReport{SSRC: 7, LastSequenceNumber: seq, FractionLost: lost})
+	}
+	target := report(0, 10, 40)
+	if target != 1_300_000 {
+		t.Fatalf("initial reduction = %d", target)
+	}
+	c.recordChange(at, target, false)
+	if report(1, 20, 40) != c.current || report(2, 20, 0) != c.current {
+		t.Fatal("retry ignored cooldown or duplicate report")
+	}
+	if report(3, 30, 0) != target {
+		t.Fatal("lost reply left the encoder and controller out of sync")
+	}
+	c.recordChange(at.Add(3*time.Second), target, true)
+	for sec := 4; sec <= 7; sec++ {
+		if report(sec, uint32(sec*10), 0) != target {
+			t.Fatal("early recovery after missing reply")
+		}
+	}
+	if report(8, 80, 0) != 1_500_000 {
+		t.Fatal("rate failed to recover after reconciliation")
 	}
 }
 

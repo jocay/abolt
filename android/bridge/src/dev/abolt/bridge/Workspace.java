@@ -87,6 +87,7 @@ final class Workspace implements AutoCloseable {
     private static final int TOUCH_TIMEOUT_MS = 4000;
     private final Runnable touchTimeout = this::checkTouchTimeout;
     private long touchDown = -1, lastTouch;
+    private LocalSocket touchOwner;
     private int touchX, touchY, touchDisplay;
     private KeyCharacterMap keyboard;
     private Object inputManager;
@@ -312,9 +313,11 @@ final class Workspace implements AutoCloseable {
 
     private enum ResizeIntent { PORTRAIT, LANDSCAPE, QUALITY, RESTORE }
 
-    void resize(String orientation) throws Exception {
+    void resize(String orientation, String expected, LocalSocket request) throws Exception {
         synchronized (modeLock) {
             liveDisplay();
+            if (expected != null) requireLive(expected);
+            Main.requireConnected(request);
             if (!"portrait".equals(orientation) && !"landscape".equals(orientation)) {
                 throw new IllegalArgumentException("Use portrait or landscape");
             }
@@ -393,6 +396,8 @@ final class Workspace implements AutoCloseable {
             this.geometryId = geometryToken();
             this.size = surfaceGeometry;
         }
+
+        void wroteFrame(long elapsedNs) { pipeline.wroteFrame(elapsedNs); }
 
         VideoPipeline.AccessUnit next() throws Exception {
             synchronized (modeLock) {
@@ -545,7 +550,10 @@ final class Workspace implements AutoCloseable {
                 }
             }
         }
-        Bitmap bitmap = Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888);
+        return encodePNG(Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888));
+    }
+
+    private static byte[] encodePNG(Bitmap bitmap) throws IOException {
         try {
             ByteArrayOutputStream out = new ByteArrayOutputStream();
             if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) throw new IOException("PNG encoding failed");
@@ -630,34 +638,109 @@ final class Workspace implements AutoCloseable {
         }
     }
 
-    byte[] observe(UiAutomation ui, String mode, String top) throws Exception {
-        synchronized (modeLock) {
-            requireStill();
-            snapshot.set(null);
-            String token = geometryToken();
-            List<Control> refs = new ArrayList<>();
-            JSONObject data = ui == null ? new JSONObject() : controls(ui, refs);
-            byte[] image = "controls".equals(mode) ? null : frame();
-            if (!geometry().equals(surfaceGeometry) || !token.equals(geometryToken())) {
+    // A spectator must never detach an encoder or fall back to display 0.
+    // Some SDK 36 builds lack the display-specific UiAutomation overload.
+    private byte[] spectatorFrame(UiAutomation ui, int target, Geometry size) throws IOException {
+        try {
+            if (target <= 0 || target != liveDisplay()) throw new IOException("image_unavailable");
+            Bitmap image;
+            try {
+                image = (Bitmap) UiAutomation.class.getMethod("takeScreenshot", int.class).invoke(ui, target);
+            } catch (NoSuchMethodException unavailable) {
+                image = captureByDisplayId(target);
+            }
+            if (image == null) throw new IOException("image_unavailable");
+            if (image.getWidth() != size.width || image.getHeight() != size.height) {
+                image.recycle();
                 throw new IOException("stale_snapshot");
             }
-            String id = UUID.randomUUID().toString();
-            data.put("workspace_id", workspaceId).put("display_id", displayId())
-                    .put("snapshot_id", id).put("valid_for_ms", SNAPSHOT_TTL).put("geometry_id", token)
-                    .put("width", surfaceGeometry.width).put("height", surfaceGeometry.height)
-                    .put("rotation", surfaceGeometry.rotation)
-                    .put("visible_top_activity", top == null ? JSONObject.NULL : top);
-            byte[] metadata = data.toString().getBytes(StandardCharsets.UTF_8);
-            ByteArrayOutputStream bytes = new ByteArrayOutputStream(4 + metadata.length + (image == null ? 0 : image.length));
-            DataOutputStream out = new DataOutputStream(bytes);
-            out.writeInt(metadata.length);
-            out.write(metadata);
-            if (image != null) out.write(image);
-            snapshot.set(new Snapshot(id, token, top, SystemClock.elapsedRealtime() + SNAPSHOT_TTL, refs));
-            captureHandler.removeCallbacks(discardExpired);
-            captureHandler.postDelayed(discardExpired, SNAPSHOT_TTL);
-            return bytes.toByteArray();
+            return encodePNG(image);
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            throw new IOException("image_unavailable", e);
         }
+    }
+
+    // Earlier Android 16 releases expose this through WindowManager only.
+    // Use the logical display ID, with the platform's default capture policy.
+    private static Bitmap captureByDisplayId(int displayId) throws ReflectiveOperationException {
+        Class<?> manager = Class.forName("android.view.IWindowManager");
+        Object service = Class.forName("android.view.WindowManagerGlobal")
+                .getMethod("getWindowManagerService").invoke(null);
+        for (String name : new String[]{"android.window.ScreenCaptureInternal", "android.window.ScreenCapture"}) {
+            try {
+                Method capture = manager.getMethod("captureDisplay", int.class,
+                        Class.forName(name + "$CaptureArgs"), Class.forName(name + "$ScreenCaptureListener"));
+                Object listener = Class.forName(name).getMethod("createSyncCaptureListener").invoke(null);
+                capture.invoke(service, displayId, null, listener);
+                Object shot = Class.forName(name + "$SynchronousScreenCaptureListener")
+                        .getMethod("getBuffer").invoke(listener);
+                if (shot == null) return null;
+                try (android.hardware.HardwareBuffer buffer = (android.hardware.HardwareBuffer)
+                        shot.getClass().getMethod("getHardwareBuffer").invoke(shot)) {
+                    if (buffer == null) return null;
+                    Bitmap hardware = (Bitmap) shot.getClass().getMethod("asBitmap").invoke(shot);
+                    if (hardware == null) return null;
+                    try { return hardware.copy(Bitmap.Config.ARGB_8888, false); }
+                    finally { hardware.recycle(); }
+                }
+            } catch (ClassNotFoundException | NoSuchMethodException unsupported) {
+                // The framework split the internal capture classes in Android 16.
+            }
+        }
+        return null;
+    }
+
+    byte[] observe(UiAutomation ui, String mode, String top, boolean readOnly) throws Exception {
+        String token;
+        Geometry size;
+        boolean streaming;
+        int target = liveDisplay();
+        synchronized (modeLock) {
+            if (!readOnly) {
+                requireStill();
+                snapshot.set(null);
+            }
+            token = geometryToken();
+            size = surfaceGeometry;
+            streaming = !"still".equals(captureMode);
+        }
+        // Never hold modeLock during accessibility traversal or PNG compression.
+        List<Control> refs = readOnly ? null : new ArrayList<>();
+        JSONObject data = "image".equals(mode) ? new JSONObject() : controls(ui, refs);
+        byte[] image = null;
+        if (!"controls".equals(mode)) {
+            try {
+                image = streaming ? spectatorFrame(ui, target, size) : frame();
+            } catch (IOException e) {
+                if (!readOnly || !"both".equals(mode)) throw e;
+                data.put("image_error", "image_unavailable");
+            }
+        }
+        synchronized (modeLock) {
+            if (!size.equals(geometry()) || !token.equals(geometryToken()) || target != liveDisplay()) {
+                throw new IOException("stale_snapshot");
+            }
+            if (!readOnly) {
+                requireStill();
+                String id = UUID.randomUUID().toString();
+                data.put("snapshot_id", id).put("valid_for_ms", SNAPSHOT_TTL);
+                snapshot.set(new Snapshot(id, token, top, SystemClock.elapsedRealtime() + SNAPSHOT_TTL, refs));
+                captureHandler.removeCallbacks(discardExpired);
+                captureHandler.postDelayed(discardExpired, SNAPSHOT_TTL);
+            }
+        }
+        data.put("workspace_id", workspaceId).put("display_id", target)
+                .put("read_only", readOnly).put("geometry_id", token)
+                .put("width", size.width).put("height", size.height)
+                .put("rotation", size.rotation)
+                .put("visible_top_activity", top == null ? JSONObject.NULL : top);
+        byte[] metadata = data.toString().getBytes(StandardCharsets.UTF_8);
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream(4 + metadata.length + (image == null ? 0 : image.length));
+        DataOutputStream out = new DataOutputStream(bytes);
+        out.writeInt(metadata.length);
+        out.write(metadata);
+        if (image != null) out.write(image);
+        return bytes.toByteArray();
     }
 
     private void verifySnapshot(Snapshot seen, LocalSocket socket, Callable<String> top) throws Exception {
@@ -753,6 +836,13 @@ final class Workspace implements AutoCloseable {
         try { injectTouch(touchDisplay, touchX, touchY, touchDown, MotionEvent.ACTION_CANCEL); }
         catch (Exception ignored) { }
         touchDown = -1;
+        touchOwner = null;
+    }
+
+    void cancelPointerFrom(LocalSocket socket) {
+        synchronized (inputLock) {
+            if (socket == touchOwner) cancelTouch();
+        }
     }
 
     private void checkTouchTimeout() {
@@ -764,7 +854,11 @@ final class Workspace implements AutoCloseable {
         }
     }
 
-    void pointer(String expected, String phase, int x, int y) throws Exception {
+    private void pointer(String expected, String phase, int x, int y) throws Exception {
+        pointer(expected, phase, x, y, null);
+    }
+
+    void pointer(String expected, String phase, int x, int y, LocalSocket owner) throws Exception {
         synchronized (inputLock) {
             if (expected != null && !expected.equals(inputGeometry)) {
                 throw new IllegalStateException("Video geometry changed; wait for a new frame");
@@ -783,6 +877,7 @@ final class Workspace implements AutoCloseable {
                     cancelTouch();
                     touchDisplay = liveDisplay();
                     touchDown = SystemClock.uptimeMillis();
+                    touchOwner = owner;
                     captureHandler.postDelayed(touchTimeout, TOUCH_TIMEOUT_MS);
                 } else if (touchDown < 0) {
                     throw new IllegalStateException("Pointer is no longer pressed");
@@ -796,6 +891,7 @@ final class Workspace implements AutoCloseable {
                 if (action == MotionEvent.ACTION_UP) {
                     captureHandler.removeCallbacks(touchTimeout);
                     touchDown = -1;
+                    touchOwner = null;
                 }
             } catch (Exception e) {
                 cancelTouch();
@@ -834,8 +930,8 @@ final class Workspace implements AutoCloseable {
         gesture(expected, x, y, endX, endY, duration, null);
     }
 
-    private void gesture(String expected, int x, int y, int endX, int endY, int duration,
-                         LocalSocket request) throws Exception {
+    void gesture(String expected, int x, int y, int endX, int endY, int duration,
+                 LocalSocket request) throws Exception {
         Geometry size = inputSize(expected);
         checkPoint(size, x, y);
         checkPoint(size, endX, endY);
@@ -923,8 +1019,11 @@ final class Workspace implements AutoCloseable {
         }
     }
 
-    void setFocusedText(UiAutomation automation, String text, String insertGeometry) throws IOException {
-        if (insertGeometry != null) inputSize(insertGeometry);
+    interface BeforeEdit { void check() throws Exception; }
+
+    void setFocusedText(UiAutomation automation, String text, boolean insert, String expected,
+                        BeforeEdit beforeEdit) throws Exception {
+        if (expected != null) inputSize(expected);
         int target = liveDisplay();
         List<AccessibilityWindowInfo> windows = automation.getWindowsOnAllDisplays().get(target);
         if (windows != null) for (AccessibilityWindowInfo window : windows) {
@@ -935,9 +1034,9 @@ final class Workspace implements AutoCloseable {
             if (focused == null || !focused.isVisibleToUser() || !focused.isEditable() || focused.isPassword()) continue;
             int cursor = -1;
             String replacement = text;
-            if (insertGeometry != null) {
-                if (!focused.refresh() || !focused.isFocused() || focused.isPassword()
-                        || !focused.isEditable() || !focused.isVisibleToUser()) continue;
+            if (!focused.refresh() || !focused.isFocused() || focused.isPassword()
+                    || !focused.isEditable() || !focused.isVisibleToUser()) continue;
+            if (insert) {
                 CharSequence current = focused.getText();
                 String previous = current == null || focused.isShowingHintText() ? "" : current.toString();
                 int a = focused.getTextSelectionStart(), b = focused.getTextSelectionEnd();
@@ -950,10 +1049,11 @@ final class Workspace implements AutoCloseable {
                 }
                 replacement = previous.substring(0, start) + text + previous.substring(end);
                 cursor = start + text.length();
-                inputSize(insertGeometry);
             }
             Bundle args = new Bundle();
             args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, replacement);
+            if (expected != null) inputSize(expected);
+            beforeEdit.check();
             if (!focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) continue;
             if (cursor >= 0) {
                 Bundle selection = new Bundle();

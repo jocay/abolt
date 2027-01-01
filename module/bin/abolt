@@ -24,6 +24,15 @@ reload_web() {
   write_config web-revision "$(date +%s)-$$"
 }
 
+restore_command() {
+  # Keep manual recovery available even if BusyBox is no longer installed.
+  if [ -x "$BB" ] && "$BB" --list | grep -qx timeout; then
+    "$BB" timeout 5 "$@"
+  else
+    "$@"
+  fi
+}
+
 case "${1:-}" in
   startup-black)
     [ "$#" -le 2 ] || { echo "Usage: abolt startup-black [on|off|status]" >&2; exit 2; }
@@ -125,19 +134,25 @@ case "${1:-}" in
     ;;
   panel-restore)
     [ "$#" -eq 1 ] || exit 2
-    /system/bin/cmd display power-reset 0 </dev/null >/dev/null 2>/dev/null
+    restore_command /system/bin/cmd display power-reset 0 </dev/null >/dev/null 2>/dev/null
     rc=$?
     # Best-effort restore of touch-guard and wake lease if the bridge is running.
+    touch_ok=0
+    wake_ok=0
     if [ -r "$BIN/core-bridge.jar" ]; then
-      CLASSPATH="$BIN/core-bridge.jar" /system/bin/app_process /system/bin \
-        dev.abolt.bridge.Main touch-guard off </dev/null >/dev/null 2>/dev/null || true
-      CLASSPATH="$BIN/core-bridge.jar" /system/bin/app_process /system/bin \
-        dev.abolt.bridge.Main wake-release </dev/null >/dev/null 2>/dev/null || true
+      export CLASSPATH="$BIN/core-bridge.jar"
+      restore_command /system/bin/app_process /system/bin dev.abolt.bridge.Main \
+        touch-guard off </dev/null >/dev/null 2>/dev/null && touch_ok=1
+      restore_command /system/bin/app_process /system/bin dev.abolt.bridge.Main \
+        wake-release </dev/null >/dev/null 2>/dev/null && wake_ok=1
     fi
+    [ "$touch_ok" = 1 ] || echo "Physical touch recovery unconfirmed" >&2
+    [ "$wake_ok" = 1 ] || echo "Wake lease release unconfirmed" >&2
     if [ "$rc" -ne 0 ]; then
       echo "Panel power reset failed (rc=$rc)" >&2
       exit "$rc"
     fi
+    [ "$touch_ok" = 1 ] && [ "$wake_ok" = 1 ] || exit 1
     ;;
   status|apps|launch|launch-app|frame|controls|tap|gesture|key|text|orient|back|mode|video-sample|touch-guard|wake-for|wake-release)
     export CLASSPATH="$BIN/core-bridge.jar"

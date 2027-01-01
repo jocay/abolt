@@ -22,7 +22,7 @@ func TestWebTokenLifecycle(t *testing.T) {
 		}
 		return v
 	}
-	s := &console{web: open(), ai: &aiWorkspace{}, address: "127.0.0.1:8443"}
+	s := &console{web: open(), screens: &workspaces{}, address: "127.0.0.1:8443"}
 	defer func() { s.web.file.Close() }()
 	routes := s.routes()
 	post := func(path, key, value string) *httptest.ResponseRecorder {

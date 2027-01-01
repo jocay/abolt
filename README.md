@@ -1,47 +1,50 @@
 # abolt
 
-abolt 把闲置 Android 手机用作一台可以远程操作的 AI 工作设备。你可以通过浏览器操作人工屏，AI 通过 MCP 在另一个虚拟屏查看画面、读取控件、操作应用。你也可以在网页接管 AI 屏，处理完成后交还。
+把闲置 Android 手机变成 AI 可以操作的工作设备。你在浏览器里用一块虚拟屏，外部 AI 客户端通过 MCP 在另一块屏查看画面、读控件、操作应用。你可以旁观 AI 的进度，接管它的屏幕处理一步，再交还给它。
 
-**当前版本 P2.2（0.3.2-p2.2）已打包，待真机验收。** 新增[启动黑屏与远控性能设置](./docs/p2.2-performance.md)。网页默认使用持久输入连接、低延迟缓冲请求、动态码率和 WebRTC 原生播放，可切换固定码率或 WebCodecs 实验渲染。
+**小米 11 已完成 P2.1 至 P2.3 核心实测，最终保留 P2.3（`0.3.3-p2.3`）。** 双屏协作、人工求助和交还已跑通。普通休眠会让虚拟屏停止工作，MCP 仍可能报告可操作。下一阶段为 P2.4 无人值守与稳定性优化，LG G8 仍待验证。
 
-P2.1 新增[网页固定密码及锁屏策略](./docs/p2-mcp.md#网页固定密码)，调整空工作区首帧等待。默认仍使用一次性配对码和严格锁屏策略。手机 Root 终端执行 `/data/adb/modules/abolt/bin/abolt web-token set` 后即可选择「固定密码 · Token」登录。
+[真机自主调试手册](./docs/device-debug.md) · [开发计划](./开发计划v2.md) · [项目进度与实测包](./docs/progress.md) · [验收表](./docs/progress.md#本轮验收表) · [已知问题](./docs/progress.md#已知问题)
 
-**P2 核心流程已在小米 11 验证。** [MCP 接入与接管指南](./docs/p2-mcp.md)涵盖令牌、证书、六个工具和测试步骤。MCP 默认关闭。网页切到 AI 屏时默认只读，点击「接管 AI 屏」后才开启实时视频和输入，点击「退出接管」才允许 AI 恢复操作。人工屏沿用原来的操作方式。
+## 两块屏怎么用
 
-**当前已完成 P1（含 P1.1 实时输入与低延迟推流优化）在小米 11 上的全量真机验收，LG G8 待补测。** 已接入 HTTPS 浏览器配对、H.264 → WebRTC 实时画面、WebRTC DataChannel 实时键鼠/滚轮/中文插入交互、断线重连、`human` / `ai` 切屏、应用列表与启动、横竖屏处理；模块同时管理 Android 桥接与 Go 服务。网页资源直接嵌入 Go 服务，无需单独部署前端。
+| 工作区 | 初始分工 | 另一方能做什么 |
+| --- | --- | --- |
+| `human` 人工屏 | 你通过网页操作 | 已授权的 AI 可以读取控件，并在系统支持时查看该虚拟屏画面 |
+| `ai` AI 屏 | AI 通过 MCP 操作 | 你可以在网页侧栏看低频预览，或切到该屏旁观、接管 |
 
-**P1.2 已在小米 11 刷入，用户反馈测试正常。** 浏览器可分别为两屏选择 540p、720p 或 1080p，设置 30/60 FPS 和目标码率。初始仍为 720p、30 FPS、2 Mbps。详见[画质设置与实时性能](./docs/p1-browser-control.md#画质设置与实时性能)。
+每块屏同时只允许一方操作，另一方只读。切换查看对象、关网页和断线都不会自动交权。你可以调换两屏的分工。两屏共享 Android 主用户和应用数据，同一个应用已在其他屏运行时，跨屏启动会被拒绝。
 
-启动黑屏默认关闭。本机 Root 执行 `/data/adb/modules/abolt/bin/abolt startup-black on`，下次模块服务启动并完成本地解锁后生效。同时按住两个音量键至少 0.5 秒可恢复，使用 `startup-black off` 可关闭并恢复面板。黑屏时系统可能保持解锁。网页连接不会切换面板电源。高清兼容模式和终端留在 P3。
+- **网页远控**提供一路 H.264 WebRTC 实时视频，支持键鼠、滚轮、中文输入、旋转和每屏画质设置。默认 720p、30 FPS、2 Mbps 上限、动态码率、原生播放和稳定档。低延迟、极低延迟和 WebCodecs 可选。小米 11 的[同条件复测](./docs/progress.md#性能记录)尚未显示极低延迟档有稳定优势。
+- **AI 接入**提供[八个 MCP 工具](./docs/p2-mcp.md#八个工具)，包含只读诊断和人工协助请求。设备保持可交互时，关闭网页后外部 AI 客户端可继续操作托管屏。手机模块负责控机，任务理解和调度在外部客户端完成。
+- **需要帮忙时**，AI 用 `request_help` 暂停该屏的写操作，网页会显示「需协助」。你点击接管，处理完再点「交给 AI 操作」。AI 重新观察后继续。当前协助提示显示在网页内。
 
-## 首版目标环境
+## 安装与连接
 
-| 项目 | 目标 |
+目标设备为小米 11（内核 5.4）和 LG G8（4.14），系统为 LineageOS 23.2（Android 16 / SDK 36）、arm64、主用户 0、KernelSU Next 3.4.0。
+
+1. **手机**用 KernelSU Next 安装 `abolt-p2.3.zip`，重启后确认主用户已解锁，若系统要求认证则在手机上完成。自行构建见[构建说明](./docs/p1-browser-control.md#构建与安装)。
+2. **浏览器**按[监听与配对说明](./docs/p2-mcp.md#刷入和浏览器配对)连接。HTTPS 默认仅监听本机，需要局域网访问时显式指定手机 IPv4。默认使用一次性配对码，也可在手机 Root 终端执行 `/data/adb/modules/abolt/bin/abolt web-token set` 设置[网页固定密码](./docs/p2-mcp.md#网页固定密码)。
+3. **AI 客户端**按[双屏指南](./docs/p2.3-dual-screen.md#接入-ai)选择 HTTPS 直连，或在 Windows x64 通过 `abolt-mcp.exe` 接入本地 stdio。MCP 默认关闭，使用独立的 Bearer 令牌。已启用 MCP 的设备升级后，原令牌也能旁观人工屏，写操作仍以每屏归属为准。
+
+## 黑屏与锁屏
+
+**普通休眠会影响虚拟屏。** 本轮小米 11 取消锁屏密码后重启可自动进入已解锁状态，但普通休眠后仍会停帧。排查时按[休眠与启动黑屏对照步骤](./docs/device-debug.md#普通休眠与启动黑屏)检查系统交互状态、目标虚拟屏和控件。
+
+[启动黑屏](./docs/p2.2-performance.md#实体屏黑屏)默认关闭。确认音量组合键能恢复后，可在手机 Root 终端执行 `/data/adb/modules/abolt/bin/abolt startup-black on`。下次模块服务启动并满足本机解锁等条件后，才尝试关闭实体面板并防止误触。**黑屏期间手机可能保持解锁。** 同时按住音量上、下键至少 0.5 秒可紧急恢复，`startup-black off` 可关闭设置并请求恢复。
+
+默认采用[严格锁屏策略](./docs/p2-mcp.md#主屏锁屏策略)。`swipe` 仅适用于无需认证的滑动锁屏。系统要求凭据或重启后尚未首次解锁时，需要在手机上解锁。当前版本不保存或代输锁屏密码。
+
+## 代码与文档
+
+| 路径 | 职责与入口 |
 | --- | --- |
-| 手机 | LG G8（内核 4.14）、小米 11（内核 5.4） |
-| 系统 | LineageOS 23.2（Android 16，SDK 36） |
-| 安装 | KernelSU Next 3.4.0 模块 |
-| 访问方式 | HTTPS 默认仅监听本机，可显式配置手机局域网 IPv4。浏览器支持配对码或固定密码。MCP Bearer 令牌独立管理。 |
+| [module/](./module/) | KernelSU Next 模块、服务监督、配置与面板恢复 |
+| [android/bridge/](./android/bridge/README.md) | Java 桥接、虚拟屏、画面采集、控件树和定向输入 |
+| [agent/](./agent/) | Go HTTPS 服务、配对、[MCP](./docs/p2-mcp.md)、每屏控制权和 WebRTC |
+| [agent/web/](./agent/web/) | 嵌入 Go 服务的浏览器控制台，无需单独部署。参见[画质与性能](./docs/p2.2-performance.md#画质与性能)和[延迟与诊断](./docs/p2.3-dual-screen.md#延迟与诊断) |
+| [agent/cmd/abolt-mcp/](./agent/cmd/abolt-mcp/) | Windows 本地 MCP 接入与只读诊断 |
+| [scripts/build-module.ps1](./scripts/build-module.ps1) | Windows 打包脚本，加 `-BuildWindowsClient` 可同时生成桌面客户端 |
+| [docs/](./docs/) | [P0 双机记录](./docs/p0-device-matrix.md)、[P1 浏览器验收](./docs/p1-browser-control.md)、[P2.3 双屏协作](./docs/p2.3-dual-screen.md) |
 
-## 目录
-
-| 路径 | 用途 |
-| --- | --- |
-| `android/bridge/` | Android 桥接，负责虚拟屏、合成画面、控件读取和定向输入 |
-| `agent/` | Go HTTPS 服务、配对、MCP、控制权互斥、WebRTC 信令与 H.264 发送 |
-| `agent/web/` | 嵌入服务的纯浏览器远控台，无前端构建依赖 |
-| `module/` | KernelSU Next 模块元信息、守护脚本和面板恢复入口 |
-| `scripts/` | Windows 打包脚本 |
-| `docs/` | 项目进度和真机验收文档 |
-
-本地的 `ScrcpyOverWebRTC/` 是 Web 控制台的参考项目，已从 abolt 的 Git 跟踪范围排除。
-
-## 文档
-
-- [项目开发进度](./docs/progress.md)
-- [P2.2 启动黑屏、性能设置与实机验收](./docs/p2.2-performance.md)
-- [P2 MCP 接入、人工接管与验收](./docs/p2-mcp.md)
-- [P1 构建、浏览器配对与真机验收](./docs/p1-browser-control.md)
-- [开发计划 v2](./开发计划v2.md)
-- [P0a 构建、安装、恢复与双机验收](./docs/p0-device-matrix.md)
-- [Android 桥接接口和边界](./android/bridge/README.md)
+本地 `ScrcpyOverWebRTC/` 仅作为交互参考，已从 Git 跟踪范围排除。

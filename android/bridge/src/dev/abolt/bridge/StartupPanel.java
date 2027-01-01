@@ -8,6 +8,9 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
 import java.util.concurrent.TimeUnit;
 
 /** One attempt per explicitly armed module start. Never owns the Android keyguard. */
@@ -31,10 +34,10 @@ final class StartupPanel {
 
     String state() { return state; }
 
-    synchronized void arm(String script) {
-        if (cancelled) return;
+    synchronized void arm(String script, boolean configured) {
+        if (cancelled || !"off".equals(state)) return;
         state = "waiting";
-        Thread worker = new Thread(() -> run(script), "abolt-startup-panel");
+        Thread worker = new Thread(() -> run(script, configured), "abolt-startup-panel");
         worker.setDaemon(true);
         worker.start();
     }
@@ -43,23 +46,19 @@ final class StartupPanel {
     // Returns true if this worker currently owns the active panel lease.
     synchronized boolean cancel() {
         cancelled = true;
-        if (!"off".equals(state)) state = "restored";
+        if (acquired) state = "restoring";
+        else if ("waiting".equals(state)) state = "restored";
         notifyAll();
         return acquired;
     }
 
-    private void sleepOrCancelled(long ms) {
+    private void sleepOrCancelled(long ms) throws InterruptedException {
         long deadline = SystemClock.elapsedRealtime() + ms;
         synchronized (this) {
             while (!cancelled) {
                 long remain = deadline - SystemClock.elapsedRealtime();
                 if (remain <= 0) return;
-                try {
-                    wait(remain);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    return;
-                }
+                wait(remain);
             }
         }
     }
@@ -79,9 +78,23 @@ final class StartupPanel {
         }
     }
 
-    private void run(String script) {
+    // The setting may have been revoked while waiting for unlock, even if
+    // the corresponding recovery RPC could not reach the bridge.
+    private boolean enabled(boolean configured) {
+        if (cancelled) return false;
+        if (!configured) return true;
+        Path path = Path.of("/data/adb/abolt/startup-black");
         try {
-            while (!cancelled && !local.ready()) sleepOrCancelled(1500);
+            if (Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS) && Files.size(path) <= 16
+                    && "1".equals(Files.readString(path).trim())) return true;
+        } catch (IOException | SecurityException ignored) { }
+        cancel();
+        return false;
+    }
+
+    private void run(String script, boolean configured) {
+        try {
+            while (enabled(configured) && !local.ready()) sleepOrCancelled(1500);
             if (cancelled) return;
             // The watcher opens its evdev handles asynchronously.
             for (int i = 0; i < 20 && !keys.comboAvailable() && !cancelled; i++) sleepOrCancelled(100);
@@ -97,58 +110,65 @@ final class StartupPanel {
                 }
                 boolean enteredActive = false;
                 try {
-                    synchronized (this) {
-                        if (!cancelled) {
-                            if (!local.ready() || !keys.comboAvailable()) {
-                                throw new IOException("Startup panel preconditions lost before power-off");
-                            }
-                            wake.acquire(30_000);
-                            acquired = true;
-                            guard.enableGuard();
-                            if (!guard.protectedPanel() || !local.ready() || !watchdog.isAlive() || !power("power-off")) {
-                                throw new IOException("Startup panel precondition or power-off failed");
-                            }
-                            state = "active";
-                            enteredActive = true;
-                        }
+                    if (!enabled(configured)) return;
+                    if (!local.ready() || !keys.comboAvailable()) {
+                        throw new IOException("Startup panel preconditions lost before power-off");
                     }
-                    if (enteredActive) {
-                        long renew = SystemClock.elapsedRealtime() + 10_000;
-                        while (!cancelled && watchdog.isAlive() && keys.comboAvailable() && local.ready()
-                                && guard.protectedPanel() && wake.isHeld()) {
-                            if (SystemClock.elapsedRealtime() >= renew) {
-                                synchronized (this) {
-                                    if (cancelled) break;
-                                    wake.acquire(30_000);
-                                }
-                                renew = SystemClock.elapsedRealtime() + 10_000;
-                            }
-                            if (!trySignal(lease, "keep")) break;
-                            sleepOrCancelled(2000);
+                    synchronized (this) {
+                        if (cancelled) return;
+                        wake.acquire(30_000);
+                        acquired = true;
+                        guard.enableGuard();
+                    }
+                    synchronized (this) {
+                        if (!enabled(configured)) return;
+                        if (!guard.protectedPanel() || !local.ready() || !keys.comboAvailable()
+                                || !wake.isHeld() || !watchdog.isAlive() || !power("power-off")) {
+                            throw new IOException("Startup panel precondition or power-off failed");
                         }
+                        state = "active";
+                        enteredActive = true;
+                    }
+                    long renew = SystemClock.elapsedRealtime() + 10_000;
+                    while (enabled(configured) && watchdog.isAlive() && keys.comboAvailable() && local.ready()
+                            && guard.protectedPanel() && wake.isHeld()) {
+                        if (SystemClock.elapsedRealtime() >= renew) {
+                            synchronized (this) {
+                                if (cancelled) break;
+                                wake.acquire(30_000);
+                            }
+                            renew = SystemClock.elapsedRealtime() + 10_000;
+                        }
+                        if (!trySignal(lease, "keep")) break;
+                        sleepOrCancelled(2000);
                     }
                 } finally {
                     boolean needCleanup;
                     synchronized (this) {
                         needCleanup = acquired;
-                        acquired = false;
+                        if (needCleanup) state = "restoring";
                     }
                     boolean reset = !needCleanup || power("power-reset");
                     if (needCleanup) {
-                        guard.disableGuard();
+                        // Try every recovery step even if the preceding one failed.
+                        if (!guard.disableGuard()) reset = false;
                         if (wake.isHeld()) {
-                            try { wake.release(); } catch (Exception ignored) { }
+                            try { wake.release(); } catch (RuntimeException e) { reset = false; }
                         }
+                        if (wake.isHeld()) reset = false;
                     }
-                    if (enteredActive || cancelled) {
-                        state = reset ? "restored" : "failed";
+                    synchronized (this) {
+                        // close() must still see the lease until power and touch are restored.
+                        acquired = false;
+                        state = reset && (enteredActive || cancelled) ? "restored" : "failed";
                     }
                     // On failure, EOF lets the independent shell retry recovery.
                     if (reset && watchdog.isAlive()) trySignal(lease, "restored");
+                    if (!reset) System.err.println("abolt startup panel recovery unconfirmed, requesting watchdog retry");
                 }
             }
         } catch (Exception e) {
-            if (!cancelled) {
+            if (!cancelled && !"restored".equals(state)) {
                 state = "failed";
                 System.err.println("abolt startup panel: " + e.getMessage());
             }

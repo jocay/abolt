@@ -26,12 +26,14 @@ type videoSettings struct {
 	Size    int `json:"size"`
 	FPS     int `json:"fps"`
 	Bitrate int `json:"bitrate"`
+	Latency string `json:"latency,omitempty"`
 }
 
-var defaultVideo = videoSettings{Size: 720, FPS: 30, Bitrate: 2_000_000}
+var defaultVideo = videoSettings{Size: 720, FPS: 30, Bitrate: 2_000_000, Latency: "stable"}
 
 func (v videoSettings) valid() bool {
-	return (v.Size == 540 || v.Size == 720 || v.Size == 1080) && (v.FPS == 30 || v.FPS == 60) &&
+	return (v.Latency == "stable" || v.Latency == "low" || v.Latency == "ultra") &&
+		(v.Size == 540 || v.Size == 720 || v.Size == 1080) && (v.FPS == 30 || v.FPS == 60) &&
 		v.Bitrate >= 500_000 && v.Bitrate <= 12_000_000 && v.Bitrate%500_000 == 0
 }
 
@@ -71,6 +73,8 @@ type stream struct {
 	track *webrtc.TrackLocalStaticRTP
 	source *videoSource
 	input inputPipe
+	metrics streamMetrics
+	settings videoSettings
 	expires time.Time // console.mu
 	ctx context.Context
 	cancel context.CancelFunc
@@ -113,6 +117,7 @@ func (s *console) offer(w http.ResponseWriter, r *http.Request) {
 	}
 	video := defaultVideo
 	if req.Video != nil { video = *req.Video }
+	if video.Latency == "" { video.Latency = "stable" }
 	if !video.valid() { writeError(w,422,"Invalid video settings"); return }
 	ctx, cancel := context.WithTimeout(r.Context(), 16*time.Second)
 	ticket := &offerTicket{streamRef:req.streamRef, workspace:req.Workspace, cancel:cancel}
@@ -120,13 +125,13 @@ func (s *console) offer(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	if !s.guard(w,r) { s.mu.Unlock(); return }
 	if !s.mayStream(req.Workspace, req.Revision) {
-		s.mu.Unlock(); writeError(w,409,"AI ownership changed"); return
+		s.mu.Unlock(); writeError(w,409,"Workspace ownership changed"); return
 	}
 	if until, ok := s.stopped[req.streamRef]; ok && time.Now().Before(until) {
 		s.mu.Unlock()
 		writeError(w,409,"Stream request was stopped"); return
 	}
-	if s.otherTab(req.Tab) {
+	if s.otherTab(req.Tab, req.Workspace) {
 		s.mu.Unlock()
 		writeError(w,409,"Another tab is controlling the phone; close it first")
 		return
@@ -145,7 +150,7 @@ func (s *console) offer(w http.ResponseWriter, r *http.Request) {
 	pc, err := s.newVideoPeer(codec)
 	if err != nil { writeError(w,503,"Could not create WebRTC connection"); return }
 	live, stop := context.WithCancel(s.ctx)
-	p := &stream{streamRef:req.streamRef, workspace:req.Workspace, revision:req.Revision, pc:pc, ctx:live, cancel:stop}
+	p := &stream{streamRef:req.streamRef, settings:video, workspace:req.Workspace, revision:req.Revision, pc:pc, ctx:live, cancel:stop}
 	committed := false
 	defer func() { if !committed { p.close() } }()
 	p.track, err = webrtc.NewTrackLocalStaticRTP(codec, "screen", req.Workspace)
@@ -168,11 +173,10 @@ func (s *console) offer(w http.ResponseWriter, r *http.Request) {
 	if local == nil || !strings.Contains(local.SDP, "a=sendonly") || !strings.Contains(local.SDP, "a=candidate:") {
 		writeError(w,503,"H.264 or LAN ICE candidates unavailable"); return
 	}
-	if p.workspace == "ai" {
-		s.ai.ops.Lock()
-		defer s.ai.ops.Unlock()
-		if ctx.Err() != nil { writeError(w,409,"AI ownership changed"); return }
-	}
+	a := s.screen(p.workspace)
+	a.webOps.Lock()
+	defer a.webOps.Unlock()
+	if ctx.Err() != nil { writeError(w,409,"Workspace ownership changed"); return }
 	p.source, err = s.bridge.video(ctx, p.workspace, video)
 	if err != nil {
 		if errors.Is(err, bridgeRejection("video_config_failed")) {
@@ -198,7 +202,7 @@ func (s *console) offer(w http.ResponseWriter, r *http.Request) {
 	s.pending = nil
 	p.expires = time.Now().Add(streamLease)
 	s.stream = p
-	if s.ai.reservedTab == req.Tab { s.ai.reservedTab = "" }
+	if a.reservedTab == req.Tab { a.reservedTab = "" }
 	committed = true
 	s.mu.Unlock()
 	go p.sendVideo(s.bridge, video.FPS)
@@ -247,13 +251,14 @@ func (s *console) acceptInput(p *stream) {
 			go dc.Close()
 			return
 		}
-		queue := make(chan []byte, 16)
+		type queued struct { msg webrtc.DataChannelMessage; at time.Time }
+		queue := make(chan queued, 16)
 		dc.OnClose(func() { go p.close() })
 		dc.OnMessage(func(msg webrtc.DataChannelMessage) {
-			if !msg.IsString || len(msg.Data) > 8192 { go p.close(); return }
+			if len(msg.Data) > 8192 || (!msg.IsString && len(msg.Data) > 13) { go p.close(); return }
 			select {
 			case <-p.ctx.Done():
-			case queue <- msg.Data:
+			case queue <- queued{msg, time.Now()}:
 			default:
 				// Dropping an UP would leave a pressed pointer. Close to cancel it.
 				go p.close()
@@ -263,10 +268,19 @@ func (s *console) acceptInput(p *stream) {
 			for {
 				select {
 				case <-p.ctx.Done(): return
-				case raw := <-queue:
+				case item := <-queue:
 					var event inputEvent
-					if json.Unmarshal(raw, &event) != nil { p.close(); return }
-					reply := s.applyInput(p, event)
+					var seq uint32
+					if item.msg.IsString {
+						if json.Unmarshal(item.msg.Data, &event) != nil { p.close(); return }
+					} else {
+						if !p.connected.Load() || p.source == nil { p.close(); return }
+						var ok bool
+						event, seq, ok = decodeMotion(item.msg.Data, p.source.ID)
+						if !ok { p.close(); return }
+					}
+					reply := s.applyInput(p, event, item.at)
+					if seq != 0 { reply = strconv.FormatUint(uint64(seq), 10) + ":" + reply }
 					if p.ctx.Err() != nil { return }
 					if dc.BufferedAmount() > 65536 || dc.SendText(reply) != nil { p.close(); return }
 				}
@@ -277,7 +291,7 @@ func (s *console) acceptInput(p *stream) {
 
 // One reply per event gives the client a small sliding window without a full
 // request/response round trip per move. No input data is echoed or logged.
-func (s *console) applyInput(p *stream, event inputEvent) string {
+func (s *console) applyInput(p *stream, event inputEvent, queuedAt time.Time) string {
 	lock := s.inputLock(p.workspace)
 	lock.Lock()
 	defer lock.Unlock()
@@ -285,11 +299,12 @@ func (s *console) applyInput(p *stream, event inputEvent) string {
 	valid := s.stream == p && s.owns(p.streamRef) && s.token != "" && time.Now().Before(s.tokenExpiry)
 	s.mu.Unlock()
 	if !valid || !p.connected.Load() { return "Stream ended; reconnect to continue" }
-	args, problem := event.arguments(p)
+	p.metrics.waiting.add(time.Since(queuedAt))
+	args, problem := event.arguments(p, false)
 	if problem != "" { return problem }
 	ctx, cancel := context.WithTimeout(p.ctx, 3*time.Second)
 	defer cancel()
-	_, err := p.inputCall(ctx, s.bridge, args)
+	_, err := p.inputCall(ctx, s.bridge, args, event)
 	auditWeb(p.workspace, event, err)
 	if err == nil { return "ok" }
 	var rejected bridgeRejection
@@ -315,23 +330,26 @@ func (p *stream) adjustRate(b bridge, ssrc uint32, ceiling int, feedback <-chan 
 			if !p.connected.Load() || p.ctx.Err() != nil {
 				continue
 			}
-			target := controller.target(time.Now(), report)
+			now := time.Now()
+			pressure := p.settings.Latency != "stable" && p.metrics.congested(now)
+			target := controller.feedback(now, report, pressure)
 			if target == controller.current {
 				continue
 			}
 			ctx, cancel := context.WithTimeout(p.ctx, 1500*time.Millisecond)
 			reply, err := b.call(ctx, "video-bitrate", p.workspace, p.source.ID, strconv.Itoa(target))
 			cancel()
-			controller.changed = time.Now()
-			controller.losses, controller.healthy = 0, 0
 			if err != nil {
+				var rejected bridgeRejection
+				if errors.As(err, &rejected) { return }
+				controller.recordChange(time.Now(), target, false)
 				continue
 			}
 			var result struct{ Applied bool }
 			if json.Unmarshal(reply, &result) != nil || !result.Applied {
 				return // This encoder cannot change bitrate during a live stream.
 			}
-			controller.current = target
+			controller.recordChange(time.Now(), target, true)
 		}
 	}
 }
@@ -359,7 +377,7 @@ func (p *stream) readFeedback(b bridge, sender *webrtc.RTPSender, ceiling int, a
 					}
 				}
 			case *rtcp.PictureLossIndication, *rtcp.FullIntraRequest:
-				if time.Since(last) > 500*time.Millisecond { last = time.Now(); p.syncFrame(b) }
+				if time.Since(last) > 500*time.Millisecond { last = time.Now(); go p.syncFrame(b) }
 			}
 		}
 	}
@@ -384,7 +402,9 @@ type videoPacketizer struct {
 
 func newVideoPacketizer(fps int) *videoPacketizer {
 	return &videoPacketizer{
-		rtp:        rtp.NewPacketizerWithOptions(1200, &codecs.H264Payloader{}, rtp.NewRandomSequencer(), videoClockRate),
+		// The STAP-A path may retain slices of parameter sets between calls.
+		// Separate NAL packets own their payload, so the source buffer can be reused.
+		rtp:        rtp.NewPacketizerWithOptions(1200, &codecs.H264Payloader{DisableStapA: true}, rtp.NewRandomSequencer(), videoClockRate),
 		frameTicks: uint32(videoClockRate / fps),
 		remainder:  500_000, // Round the cumulative microsecond conversion to the nearest tick.
 	}
@@ -428,8 +448,12 @@ func (p *stream) sendVideo(b bridge, fps int) {
 		if len(data) == 0 { continue }
 		started = true
 		// TrackLocalStaticRTP supplies the negotiated SSRC and payload type.
-		for _, packet := range packetizer.packetize(pts, data) {
+		start := time.Now()
+		packets := packetizer.packetize(pts, data)
+		sending := time.Now()
+		for _, packet := range packets {
 			if err := p.track.WriteRTP(packet); err != nil { return }
 		}
+		p.metrics.sent(sending.Sub(start), time.Since(sending), fps, p.source.queueUs)
 	}
 }

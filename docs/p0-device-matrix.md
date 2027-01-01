@@ -2,6 +2,8 @@
 
 P0a 先验证一个 `human` 虚拟屏在物理面板短时断电后的运行情况。测试用普通 App 或测试 App，避免使用支付、密码或带有敏感信息的界面。
 
+> 本文保留 P0a 和 P0b 的历史实测环境与命令。使用新版本补测时，请按[当前构建说明](./p1-browser-control.md#构建与安装)选择模块包，在[开发进度](./progress.md)中注明实际测试版本。
+
 ## 构建和安装
 
 Windows 准备 JDK 17、Android SDK Platform 36、Build-Tools 36.0.0。真机调试还需 Android SDK Platform-Tools。PowerShell 可从仓库根目录执行以下打包命令。如果自动路径无效，可指定 `-AndroidSdk` 和 `-JavaHome`。
@@ -10,7 +12,7 @@ Windows 准备 JDK 17、Android SDK Platform 36、Build-Tools 36.0.0。真机调
 .\scripts\build-module.ps1
 ~~~
 
-脚本在 `dist/p0b-*/` 下生成 `abolt-p0b.zip`，每次使用新目录。通过 KernelSU Next 3.4.0 管理器安装 ZIP 后重启。模块等 Android 启动完成和显示服务就绪后拉起桥接，不会自动关闭物理面板。APK、Gradle、常驻 ADB 和网络监听均不在此阶段的运行依赖内。ADB 仅用于以下手工验收。
+P0b 当时的脚本在 `dist/p0b-*/` 下生成 `abolt-p0b.zip`，每次使用新目录。通过 KernelSU Next 3.4.0 管理器安装 ZIP 后重启。模块等 Android 启动完成和显示服务就绪后拉起桥接，不会自动关闭物理面板。APK、Gradle、常驻 ADB 和网络监听均不在此阶段的运行依赖内。ADB 仅用于以下手工验收。
 
 ## 亮屏基线
 

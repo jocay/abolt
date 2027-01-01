@@ -41,13 +41,21 @@ restore() {
   if [ "$panel_ok" -ne 1 ]; then
     log "Panel reset command failed. Use the manual recovery path."
   fi
-  if "$BB" timeout 4 /system/bin/sh "$BIN/abolt" touch-guard off </dev/null >/dev/null 2>&1; then
-    log "Physical touch-guard disabled"
-  else
-    log "Physical touch-guard disable failed or bridge unavailable"
-  fi
-  "$BB" timeout 4 /system/bin/sh "$BIN/abolt" wake-release </dev/null >/dev/null 2>&1 || true
-  [ "$panel_ok" -eq 1 ]
+  # The bridge may still be restarting when the watchdog sees EOF.
+  touch_ok=0
+  wake_ok=0
+  for attempt in 1 2 3; do
+    if [ "$touch_ok" -eq 0 ] && "$BB" timeout 4 /system/bin/sh "$BIN/abolt" touch-guard off </dev/null >/dev/null 2>&1; then
+      touch_ok=1
+    fi
+    if [ "$wake_ok" -eq 0 ] && "$BB" timeout 4 /system/bin/sh "$BIN/abolt" wake-release </dev/null >/dev/null 2>&1; then
+      wake_ok=1
+    fi
+    if [ "$touch_ok" -eq 1 ] && [ "$wake_ok" -eq 1 ]; then break; fi
+    [ "$attempt" = 3 ] || sleep 1
+  done
+  log "Recovery results: panel=$panel_ok touch=$touch_ok wake=$wake_ok"
+  [ "$panel_ok" -eq 1 ] && [ "$touch_ok" -eq 1 ] && [ "$wake_ok" -eq 1 ]
 }
 
 # Require that the exact recovery command works before requesting panel power off.

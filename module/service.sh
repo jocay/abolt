@@ -45,10 +45,12 @@ done
 
 export CLASSPATH="$MODDIR/bin/core-bridge.jar"
 # Only arm the first bridge. An automatic crash restart must leave the phone usable.
-black=0
-if [ "${1:-}" = --black-screen ] || { [ ! -L "$CONFIG/startup-black" ] &&
-     [ "$(cat "$CONFIG/startup-black" 2>/dev/null)" = 1 ]; }; then
-  black=1
+black=
+if [ "${1:-}" = --black-screen ]; then
+  black=--black-screen
+elif [ ! -L "$CONFIG/startup-black" ] && [ -f "$CONFIG/startup-black" ] &&
+     [ "$(cat "$CONFIG/startup-black" 2>/dev/null)" = 1 ]; then
+  black=--configured-black-screen
 fi
 bridge_supervisor=
 web_supervisor=
@@ -84,9 +86,9 @@ supervise() {
     revision=$(cat "$CONFIG/web-revision" 2>/dev/null)
     if [ "$kind" = bridge ]; then
       set -- serve "$CONFIG/bridge.key"
-      if [ "$black" = 1 ]; then
-        set -- "$@" --black-screen "$MODDIR/bin/panel-lease.sh"
-        black=0
+      if [ -n "$black" ]; then
+        set -- "$@" "$black" "$MODDIR/bin/panel-lease.sh"
+        black=
       fi
       /system/bin/app_process /system/bin --nice-name=abolt-bridge \
         dev.abolt.bridge.Main "$@" &

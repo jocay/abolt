@@ -1,14 +1,16 @@
 // A dedicated receiver worker per stream. Consume the compressed frames here
 // so the browser's native video decoder doesn't decode the same frames again.
 self.onrtctransform = ({ transformer }) => {
-  const { canvas } = transformer.options;
+  const { canvas, fps, latency } = transformer.options;
+  const queueLimit = latency === "ultra" ? 2 : latency === "low" && fps === 30 ? 2 : 3;
+  const pendingLimit = latency === "stable" ? 6 : queueLimit + (fps === 60 ? 2 : 1);
   const context = canvas.getContext("2d", { alpha: false, desynchronized: true });
   if (!context || !self.VideoDecoder || !self.EncodedVideoChunk) {
     self.postMessage({ error: "当前浏览器没有可用的 WebCodecs 解码环境" });
     return;
   }
 
-  let failed = false, waiting = true, requestAt = -Infinity, watchdog;
+  let failed = false, waiting = true, requestAt = -Infinity, watchdog, recovery;
   let lastRTP, ticks = 0, lastDrawNotice = -Infinity;
   const pending = new Map();
   const counters = { decoded: 0, drawn: 0, drops: 0, decodeMs: 0 };
@@ -17,6 +19,7 @@ self.onrtctransform = ({ transformer }) => {
     if (failed) return;
     failed = true;
     clearTimeout(watchdog);
+    clearTimeout(recovery);
     watchdog = null;
     try { decoder?.close(); } catch { /* Already closed or uninitialized. */ }
     self.postMessage({ error: "WebCodecs 解码或绘制失败" });
@@ -37,6 +40,11 @@ self.onrtctransform = ({ transformer }) => {
         counters.decoded++;
         context.drawImage(frame, 0, 0);
         counters.drawn++;
+        if (recovery) {
+          clearTimeout(recovery);
+          recovery = null;
+          lastDrawNotice = -Infinity; // Notify the page even during the normal one-second throttle.
+        }
         const now = performance.now();
         if (now - lastDrawNotice >= 1000) {
           lastDrawNotice = now;
@@ -60,7 +68,7 @@ self.onrtctransform = ({ transformer }) => {
   function decode(frame) {
     if (failed) return;
     const now = performance.now();
-    if (decoder.decodeQueueSize >= 3 || pending.size >= 6) {
+    if (decoder.decodeQueueSize >= queueLimit || pending.size >= pendingLimit) {
       // A delta frame cannot follow a skipped reference. Restart at an IDR.
       counters.drops += pending.size;
       pending.clear();
@@ -68,6 +76,12 @@ self.onrtctransform = ({ transformer }) => {
       watchdog = null;
       decoder.reset();
       waiting = true;
+      // A reset discards the old decode timeout. A static page may then
+      // provide no more frames. Bound the entire recovery, including retries.
+      if (!recovery) {
+        self.postMessage({ recovering: true });
+        recovery = setTimeout(fail, 4500);
+      }
     }
     const key = frame.type === "key";
     if (waiting && !key) {

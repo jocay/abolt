@@ -20,11 +20,12 @@ import java.util.ArrayDeque;
  */
 final class VideoPipeline implements AutoCloseable {
     private static final String MIME = MediaFormat.MIMETYPE_VIDEO_AVC;
-    record Settings(int size, int fps, int bitrate) {
-        static final Settings DEFAULT = new Settings(720, 30, 2_000_000);
+    record Settings(int size, int fps, int bitrate, String latency) {
+        static final Settings DEFAULT = new Settings(720, 30, 2_000_000, "stable");
 
         Settings {
             if ((size != 540 && size != 720 && size != 1080) || (fps != 30 && fps != 60)
+                    || !java.util.List.of("stable", "low", "ultra").contains(latency)
                     || bitrate < 500_000 || bitrate > 12_000_000 || bitrate % 500_000 != 0) {
                 throw new IllegalArgumentException("Invalid video settings");
             }
@@ -74,6 +75,8 @@ final class VideoPipeline implements AutoCloseable {
 
     private SampleCollector activeCollector;
     private LiveReader liveReader;
+    private long lastSync, frameInterval, lastWriteUs, maxWriteUs;
+    private boolean realtimeHint;
 
     VideoPipeline(String workspaceId, int width, int height, Settings settings) throws IOException {
         this.workspaceId = workspaceId;
@@ -96,7 +99,22 @@ final class VideoPipeline implements AutoCloseable {
         MediaCodec created = MediaCodec.createEncoderByType(MIME);
         Surface surface = null;
         try {
-            created.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+            if (!"stable".equals(settings.latency())) {
+                // Encoder latency is a hint in frames. Some vendor codecs reject it.
+                format.setInteger(MediaFormat.KEY_LATENCY, 0);
+                format.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0);
+                realtimeHint = true;
+            }
+            try {
+                created.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+            } catch (RuntimeException rejected) {
+                if (!realtimeHint) throw rejected;
+                created.reset();
+                format.removeKey(MediaFormat.KEY_LATENCY);
+                format.removeKey(MediaFormat.KEY_MAX_B_FRAMES);
+                realtimeHint = false;
+                created.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+            }
             surface = created.createInputSurface();
             created.start();
         } catch (Exception e) {
@@ -150,7 +168,9 @@ final class VideoPipeline implements AutoCloseable {
 
     void requestSyncFrame() {
         synchronized (stateLock) {
-            if (closed) return;
+            long now = SystemClock.elapsedRealtime();
+            if (closed || (lastSync != 0 && now - lastSync < 200)) return;
+            lastSync = now;
             syncFrameRequests++;
         }
         try {
@@ -199,7 +219,16 @@ final class VideoPipeline implements AutoCloseable {
         }
     }
 
-    record AccessUnit(long timeUs, byte[] data) { }
+    record AccessUnit(long timeUs, byte[] data, byte[] config, long queuedNs) {
+        int size() { return data.length + (config == null ? 0 : config.length); }
+    }
+
+    void wroteFrame(long elapsedNs) {
+        synchronized (stateLock) {
+            lastWriteUs = elapsedNs / 1000;
+            maxWriteUs = Math.max(maxWriteUs, lastWriteUs);
+        }
+    }
 
     LiveReader openLiveReader() throws IOException {
         synchronized (stateLock) {
@@ -208,24 +237,27 @@ final class VideoPipeline implements AutoCloseable {
             liveReader = new LiveReader();
             if (codecConfig != null && latestKeyFrame != null) {
                 // The cached IDR is usable independently. Skip interframes until the next live IDR.
-                liveReader.enqueue(new AccessUnit(latestKeyTimeUs, withConfig(codecConfig, latestKeyFrame)));
+                liveReader.enqueue(new AccessUnit(latestKeyTimeUs, latestKeyFrame, codecConfig, System.nanoTime()));
             }
         }
         requestSyncFrame();
         synchronized (stateLock) { return liveReader; }
     }
 
-    private static byte[] withConfig(byte[] config, byte[] frame) {
-        byte[] result = new byte[config.length + frame.length];
-        System.arraycopy(config, 0, result, 0, config.length);
-        System.arraycopy(frame, 0, result, config.length, frame.length);
-        return result;
-    }
-
     final class LiveReader implements AutoCloseable {
-        // Keep ~130 ms of headroom across 30/60 FPS. All queue state, including
-        // the counters read by stats(), is protected by the pipeline's stateLock.
-        private final int limit = settings.fps() == 60 ? 8 : 4;
+        // Keep the old capacity by default. The shorter profiles also bound
+        // the age of a backlog when frame cadence varies.
+        private final int limit = switch (settings.latency()) {
+            case "ultra" -> settings.fps() == 60 ? 3 : 2;
+            case "low" -> settings.fps() == 60 ? 5 : 3;
+            default -> settings.fps() == 60 ? 8 : 4;
+        };
+        private final long maxAgeNs = switch (settings.latency()) {
+            case "ultra" -> 45_000_000L;
+            case "low" -> 80_000_000L;
+            default -> Long.MAX_VALUE;
+        };
+        private long expired, discarded, lastQueueUs, maxQueueUs;
         private final ArrayDeque<AccessUnit> queue = new ArrayDeque<>(limit);
         private int peak;
         private long overflows;
@@ -242,7 +274,10 @@ final class VideoPipeline implements AutoCloseable {
                 if (closed || liveReader != this || lastError != null) {
                     throw new IOException(lastError == null ? "Video reader closed" : lastError);
                 }
-                return queue.remove();
+                AccessUnit next = queue.remove();
+                lastQueueUs = (System.nanoTime() - next.queuedNs()) / 1000;
+                maxQueueUs = Math.max(lastQueueUs, maxQueueUs);
+                return next;
             }
         }
 
@@ -253,19 +288,30 @@ final class VideoPipeline implements AutoCloseable {
 
         // Returns true exactly when losing interframes requires a fresh IDR.
         private boolean push(long timeUs, byte[] data, boolean key, byte[] config) {
+            long now = System.nanoTime();
             boolean overflow = queue.size() >= limit;
-            if (overflow) {
-                overflows++;
-                queue.clear();
-                needsKey = true;
+            boolean old = !queue.isEmpty() && now - queue.peek().queuedNs() >= maxAgeNs;
+            if (overflow || old) {
+                if (overflow) overflows++;
+                else expired++;
+                // Retain the newest decodable suffix if it fits the budget.
+                // Otherwise discard the whole chain and wait for a fresh IDR.
+                do {
+                    queue.remove();
+                    discarded++;
+                } while (!queue.isEmpty() && (key || queue.peek().config() == null
+                        || now - queue.peek().queuedNs() >= maxAgeNs));
+                needsKey = queue.isEmpty();
             }
             if (key && config != null) {
                 needsKey = false;
-                enqueue(new AccessUnit(timeUs, withConfig(config, data)));
+                enqueue(new AccessUnit(timeUs, data, config, now));
             } else if (!needsKey) {
-                enqueue(new AccessUnit(timeUs, data));
+                enqueue(new AccessUnit(timeUs, data, null, now));
+            } else {
+                discarded++;
             }
-            return overflow && needsKey;
+            return needsKey;
         }
 
         @Override public void close() {
@@ -330,6 +376,11 @@ final class VideoPipeline implements AutoCloseable {
                     .put("bitrate_updates", bitrateUpdates)
                     .put("bitrate_rejected", bitrateRejected)
                     .put("fps", settings.fps())
+                    .put("latency", settings.latency())
+                    .put("encoder_hint", realtimeHint)
+                    .put("frame_interval_ms", frameInterval)
+                    .put("socket_write_us", lastWriteUs)
+                    .put("socket_write_peak_us", maxWriteUs)
                     .put("elapsed_ms", SystemClock.elapsedRealtime() - startedElapsed)
                     .put("frames_encoded", framesEncoded)
                     .put("keyframes_encoded", keyframesEncoded)
@@ -343,7 +394,11 @@ final class VideoPipeline implements AutoCloseable {
                 obj.put("queue_depth", liveReader.queue.size())
                         .put("queue_capacity", liveReader.limit)
                         .put("queue_peak", liveReader.peak)
-                        .put("queue_overflows", liveReader.overflows);
+                        .put("queue_overflows", liveReader.overflows)
+                        .put("queue_expirations", liveReader.expired)
+                        .put("queue_drops", liveReader.discarded)
+                        .put("queue_wait_us", liveReader.lastQueueUs)
+                        .put("queue_wait_peak_us", liveReader.maxQueueUs);
             }
             if (lastError != null) obj.put("last_error", lastError);
             return obj;
@@ -401,6 +456,7 @@ final class VideoPipeline implements AutoCloseable {
                 latestKeyNumber = framesEncoded;
             }
             if (firstFrameElapsed < 0) firstFrameElapsed = now;
+            if (lastFrameElapsed >= 0) frameInterval = now - lastFrameElapsed;
             lastFrameElapsed = now;
             if (activeCollector != null) {
                 activeCollector.accept(data, isKey, codecConfig);

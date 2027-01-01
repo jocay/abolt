@@ -1,10 +1,10 @@
 # P2 · MCP 控机与人工接管
 
-当前版本 `0.3.2-p2.2`，模块 ID 仍为 `abolt`，`versionCode=6`。P2 核心流程已在小米 11 验证，P2.1 和 [P2.2](./p2.2-performance.md) 待真机验收。任务由外部 MCP 客户端发起，手机不会自行运行模型。
+当前版本 `0.3.3-p2.3`，模块 ID 为 `abolt`，`versionCode=7`。任务由外部 MCP 客户端发起。新版支持两块屏分别交接，Windows 本地接入和调试见[双屏指南](./p2.3-dual-screen.md)。
 
 ## 刷入和浏览器配对
 
-1. 使用 KernelSU Next 安装 `abolt-p2.2.zip`，重启并在手机上首次解锁。系统要求 Android 16 / SDK 36、arm64、主用户 0。
+1. 使用 KernelSU Next 安装 `abolt-p2.3.zip`，重启后确认主用户已解锁，如有认证要求请在手机上完成。系统要求 Android 16 / SDK 36、arm64、主用户 0。
 2. 在手机 Root 终端执行下列命令查看监听地址。模块升级保留原有配置。首次安装默认监听 `127.0.0.1`。
 
 ```sh
@@ -47,7 +47,7 @@ AB=/data/adb/modules/abolt/bin/abolt
 | `"$AB" lock-policy strict` | 默认策略，显示锁屏界面时暂停远控 |
 | `"$AB" lock-policy swipe` | 仅当 Android 无需认证、没有安全锁屏或 SIM 锁时，允许显示滑动锁屏期间的虚拟屏请求 |
 
-本机 Root 命令更新策略，桥接运行时立即读取，重启后保留。配置不会解锁、唤醒或关闭系统锁屏，也不会改变系统对副屏的遮挡。`device_locked=true`、重启后尚未首次解锁或切离主用户时，两种策略均会阻止虚拟屏操作。上次实测小米 11 锁屏后 `device_locked=true`，这种情况仍需要本机解锁。物理面板断电与系统锁屏的行为不同，短时黑屏操作见[限时黑屏说明](./p1-browser-control.md#物理黑屏与恢复)。
+本机 Root 命令更新策略，桥接运行时立即读取，重启后保留。配置不会解锁、唤醒或关闭系统锁屏，也不会改变系统对副屏的遮挡。`device_locked=true`、重启后尚未首次解锁或切离主用户时，两种策略均会阻止虚拟屏操作。早期有锁屏凭据的小米 11 曾测得 `device_locked=true`，需要本机解锁。2027-01-01 已移除凭据的设备出现了[普通休眠后虚拟屏停帧](./progress.md#已知问题)，此时 `device_locked=false`。物理面板断电与系统锁屏的行为不同，短时黑屏操作见[限时黑屏说明](./p1-browser-control.md#物理黑屏与恢复)。
 
 ## 连接 MCP 客户端
 
@@ -69,7 +69,7 @@ AB=/data/adb/modules/abolt/bin/abolt
 | URL | `mcp-status` 输出的地址，例如 `https://192.168.2.11:8443/mcp` |
 | 认证 | Bearer，令牌框填写 64 位十六进制字符串。自定义请求头时使用 `Authorization: Bearer <令牌>` |
 | HTTPS | 在客户端信任这台手机的公钥证书，核对 SHA-256。手机 IP 或证书变更后重新核对 |
-| 权限 | 固定为 `ai` 工作区。没有 Shell、文件读写工具或系统管理工具 |
+| 权限 | 可旁观两块虚拟屏，只能操作由 AI 托管的屏。没有 Shell、文件读写工具或系统管理工具 |
 
 如需在 Windows 导出公钥证书，可通过已授权的 ADB 连接执行下列命令，按实际设备替换序列号。请为证书选择新的文件名。
 
@@ -82,16 +82,20 @@ adb -s 192.168.2.11:5555 shell "su -c '/data/adb/modules/abolt/bin/abolt mcp-cer
 
 服务端只在 `/data/adb/abolt/mcp.sha256` 保存令牌摘要，重启和升级后仍可用。浏览器 Cookie 无法访问 MCP，MCP 凭据也不能接管网页。手写 HTTP 客户端时，POST 使用 `Content-Type: application/json` 和 `Accept: application/json, text/event-stream`。客户端如发送 Origin，必须与控制台同源。
 
-## 六个工具
+## 八个工具
+
+所有工具均接受 `workspace`，缺省为 `ai`，也可选 `human`。下表示例以默认 AI 屏为例。
 
 | 工具 | 参数示例 | 结果 |
 | --- | --- | --- |
 | `get_workspace` | `{}` | AI 屏控制模式、采集模式、尺寸、方向、锁屏状态和可用时的前台 Activity |
 | `list_apps` | `{}` | 可启动应用的 `label` 和 `component` |
 | `launch_app` | `{"component":"列表中的完整组件名"}` | 在 AI 屏启动应用。同包任务已在其他屏时拒绝 |
-| `observe` | `{"mode":"both"}` | `controls` 默认返回控件树，`image` 返回无损 PNG，`both` 返回两者。始终附快照编号和屏幕信息 |
+| `observe` | `{"mode":"both"}` | `controls` 默认返回控件树，`image` 返回无损 PNG，`both` 返回两者。仅可操作时附一次性快照编号，旁观只返回画面或控件 |
 | `act_on_control` | `{"snapshot_id":"最新编号","control_id":3,"action":"set_text","text":"你好，世界"}` | 直接替换非密码编辑框全文，最多 1000 个 UTF-16 单元。其他动作可选 `click`、`scroll_forward`、`scroll_backward`，不传 text |
 | `inject_gesture` | `{"snapshot_id":"最新编号","action":"swipe","points":[360,850,360,250,350],"wait_ms":1500}` | 在当前逻辑画面上滑动、点击或按键，返回动作确认和稳定等待结果 |
+| `get_diagnostics` | `{"workspace":"human"}` | 仅读取指定屏的桥接、视频、传输和输入状态以及服务进程指标 |
+| `request_help` | `{"workspace":"ai","reason":"请手动完成登录"}` | 暂停该屏 AI 写入，在网页提示人工协助 |
 
 点击传 `"action":"tap","points":[x,y]`，坐标使用原图像素，原点在左上角，不重复旋转。滑动第五项为 1–700 毫秒。按键示例为 `"action":"key","key":"back"`，还支持 enter、delete、tab、left、right、up、down。手势可指定 `wait_ms` 为 0–3000，默认 1500。等待期间按帧序号、几何代际和前台 Activity 判断是否连续安静至少 220 毫秒。`settle` 为 `timeout` 或 `unknown` 时，已提交的动作可能已经生效，应先重新观察。
 
@@ -99,12 +103,12 @@ adb -s 192.168.2.11:5555 shell "su -c '/data/adb/modules/abolt/bin/abolt mcp-cer
 
 ## 接管与交还
 
-- **AI 托管（managed）**　网页只读旁观，不启动 AI 屏视频编码器，不消耗 MCP 的快照。关闭网页后，外部 MCP 客户端仍可继续操作。人工屏独立使用。
-- **切换中（switching）**　暂停准入，取消未结束手势，拒绝旧连接、旧快照和跨越切换的请求。已交给 Android 的操作无法撤回。
-- **人工接管（manual）**　网页点击「接管 AI 屏」后启用 WebRTC。MCP 只能查询工作区状态，前台应用名称隐藏。断网、切屏、关闭网页、撤销配对和服务重启均保留接管标记 `ai.hold`。若关闭了网页，重新打开并在需要时配对，切到 AI 屏即可继续。手机或桥接重启会重新创建虚拟屏，原应用页面不保证保留。
-- **退出接管**　网页点击「退出接管」，停止视频、恢复静帧后才允许 MCP 继续操作。客户端应重新 `observe`，从人工操作后的页面继续。无需重启应用。切换结果不明时先查看 `mcp-status`。
+- **AI 托管（managed）**　网页只读旁观，不启动这块屏的视频编码器，不消耗 MCP 快照。AI 可以在没有网页连接时继续操作。请求人工协助后，`can_act` 变为 false。
+- **切换中（switching）**　暂停该屏准入，取消未结束手势，拒绝旧连接和旧快照。已提交给 Android 的动作无法撤回。
+- **人工操作（manual）**　网页启用 WebRTC 和键鼠。AI 可以读取状态、控件和画面，不能启动应用或注入操作。交接一块屏不改变另一块屏的归属。人工屏默认为 manual，AI 屏默认为 managed。
+- **交给 AI 操作**　网页停止当前屏的实时视频，恢复静帧后才允许 MCP 操作。客户端应重新观察。断线和服务重启保留分工，桥接进程重启后应用页面不保证保留。
 
-仅最新快照可用于操作，60 秒过期，执行一次后需重新观察。启动应用、控件或手势操作、切换控制权、旋转、改变尺寸、前台 Activity 变化和令牌轮换都会使旧操作失效。控件执行前还会校验节点和窗口。**同一 Activity 内的动态内容可能自行变化**，坐标操作前应获取新画面。两个工作区共享主用户的应用数据。
+仅每屏最新快照可用于操作，60 秒过期，执行一次后需重新观察。启动应用、控件或手势操作、切换控制权、旋转、改变尺寸、前台 Activity 变化和令牌轮换都会使旧操作失效。控件执行前还会校验节点和窗口。**同一 Activity 内的动态内容可能自行变化**，坐标操作前应获取新画面。两个工作区共享主用户的应用数据。
 
 ## 真机验收
 
@@ -121,8 +125,8 @@ adb -s 192.168.2.11:5555 shell "su -c '/data/adb/modules/abolt/bin/abolt mcp-cer
 | 旁观时保持一个未使用快照 | 网页仅展示静帧，MCP 的有效快照仍可用 |
 | AI 滑动时接管，再连续调用 MCP | 未完成手势取消，后续操作被拒绝，网页可正常操作 |
 | 在人工接管中测试画质、旋转、键鼠、中文、断线重连 | 保持 P1.2 功能，断线期间不自动交权 |
-| 人工改变页面，退出接管 | 恢复静帧，旧输入失效，AI 观察到人工修改后的页面 |
+| 人工改变页面，交给 AI 操作 | 恢复静帧，旧输入失效，AI 观察到人工修改后的页面 |
 | 本地锁屏或重启后未首次解锁 | 禁止读取画面和操作，需本机解锁 |
 | 令牌撤销和浏览器撤销分别测试 | 两个权限互不代替，审计日志不含输入明文、截图和令牌 |
 
-排查时记录设备、浏览器和 MCP 客户端版本、请求工具名与错误、首帧和交接耗时。审计记录在 `/data/adb/modules/abolt/runtime/agent.log`，桥接日志在同目录的 `bridge.log`。遇到 `human_intervention` 等待人工交还，遇到 `stale_snapshot` 重新观察，遇到 `workspace_busy` 等上一项完成后重新确认状态。避免自动重放写操作。
+排查时记录设备、浏览器和 MCP 客户端版本、请求工具名与错误、首帧和交接耗时。审计记录在 `/data/adb/modules/abolt/runtime/agent.log`，桥接日志在同目录的 `bridge.log`。遇到 `human_intervention` 等待对应屏人工交还，遇到 `stale_snapshot` 重新观察，遇到 `workspace_busy` 等上一项完成后重新确认状态。避免自动重放写操作。

@@ -43,72 +43,62 @@ final class TouchGuard {
      * Re-enable any physical touchscreen left disabled (e.g., after an abrupt process crash).
      */
     void restoreAllPhysicalTouchscreens() {
-        synchronized (lock) {
-            int[] ids = inputManager.getInputDeviceIds();
-            if (ids != null) {
-                for (int id : ids) {
-                    InputDevice dev = inputManager.getInputDevice(id);
-                    if (isPhysicalTouchscreen(dev) && !dev.isEnabled()) {
-                        try {
-                            enableMethod.invoke(inputManager, id);
-                            System.err.printf("abolt touch-guard restored leftover disabled device %d (%s)%n",
-                                    id, dev.getName());
-                        } catch (Exception e) {
-                            System.err.printf("abolt touch-guard failed to restore device %d: %s%n",
-                                    id, e.getMessage());
-                        }
-                    }
-                }
-            }
-            guardedDeviceIds.clear();
-            active = false;
-        }
+        if (!disableGuard()) System.err.println("abolt could not confirm physical touchscreen recovery");
     }
 
     JSONObject enableGuard() throws Exception {
         synchronized (lock) {
-            int[] ids = inputManager.getInputDeviceIds();
-            if (ids != null) {
+            try {
+                int[] ids = inputManager.getInputDeviceIds();
+                if (ids == null) throw new IllegalStateException("No input devices available");
                 for (int id : ids) {
                     InputDevice dev = inputManager.getInputDevice(id);
                     if (!isPhysicalTouchscreen(dev)) continue;
-                    disableMethod.invoke(inputManager, id);
                     guardedDeviceIds.add(id);
+                    disableMethod.invoke(inputManager, id);
                 }
+                active = true;
+                awaitTouchState(guardedDeviceIds, false, 200);
+                if (!protectedPanel()) throw new IllegalStateException("Physical touch guard not confirmed");
+                return status();
+            } catch (Exception e) {
+                disableGuard();
+                throw e;
             }
-            active = true;
-            awaitTouchState(guardedDeviceIds, false, 200);
-            return status();
         }
     }
 
-    JSONObject disableGuard() {
+    // Keep unconfirmed device IDs for a retry. A successful Binder call alone
+    // does not mean Android has finished enabling the touchscreen.
+    boolean disableGuard() {
         synchronized (lock) {
-            Set<Integer> toEnable = new LinkedHashSet<>(guardedDeviceIds);
-            int[] ids = inputManager.getInputDeviceIds();
-            if (ids != null) {
-                for (int id : ids) {
-                    InputDevice dev = inputManager.getInputDevice(id);
-                    if (isPhysicalTouchscreen(dev) && !dev.isEnabled()) {
-                        toEnable.add(id);
+            try {
+                int[] ids = inputManager.getInputDeviceIds();
+                if (ids != null) {
+                    for (int id : ids) {
+                        InputDevice dev = inputManager.getInputDevice(id);
+                        if (isPhysicalTouchscreen(dev) && !dev.isEnabled()) guardedDeviceIds.add(id);
                     }
                 }
-            }
-            for (int id : toEnable) {
-                try {
-                    enableMethod.invoke(inputManager, id);
-                } catch (Exception e) {
-                    System.err.printf("abolt touch-guard failed to enable device %d: %s%n",
-                            id, e.getMessage());
+                for (int id : guardedDeviceIds) {
+                    if (!isPhysicalTouchscreen(inputManager.getInputDevice(id))) continue;
+                    try {
+                        enableMethod.invoke(inputManager, id);
+                    } catch (Exception e) {
+                        System.err.printf("abolt touch-guard failed to enable device %d: %s%n", id, e.getMessage());
+                    }
                 }
-            }
-            guardedDeviceIds.clear();
-            active = false;
-            awaitTouchState(toEnable, true, 200);
-            try {
-                return status();
-            } catch (Exception e) {
-                return new JSONObject();
+                awaitTouchState(guardedDeviceIds, true, 200);
+                guardedDeviceIds.removeIf(id -> {
+                    InputDevice dev = inputManager.getInputDevice(id);
+                    return !isPhysicalTouchscreen(dev) || dev.isEnabled();
+                });
+                return ids != null && guardedDeviceIds.isEmpty();
+            } catch (RuntimeException e) {
+                System.err.println("abolt touch-guard could not verify recovery: " + e.getMessage());
+                return false;
+            } finally {
+                active = !guardedDeviceIds.isEmpty();
             }
         }
     }

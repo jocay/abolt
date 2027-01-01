@@ -22,13 +22,19 @@ import (
 
 // The browser session, its video lease and manual ownership have independent
 // lifetimes. A dropped connection must not silently hand a form back to AI.
-// All fields except ops are protected by console.mu. Never wait for ops under mu.
-type aiWorkspace struct {
-	ops               sync.Mutex
+// State fields are protected by console.mu. Never wait for ops or webOps under mu.
+type workspaces struct {
+	credential *os.File
+	digest     []byte
+	ai, human  workspaceState
+}
+
+type workspaceState struct {
+	ops, webOps       sync.Mutex
+	help              string
 	manual, switching bool
 	revision          uint64
-	credential, hold  *os.File
-	digest            []byte
+	hold              *os.File
 	cancel            context.CancelFunc
 	snapshot          string
 	previewing        bool
@@ -41,9 +47,10 @@ type ownership struct {
 	Mode     string `json:"mode"`
 	Revision uint64 `json:"revision"`
 	Enabled  bool   `json:"mcp_enabled"`
+	Help     string `json:"help,omitempty"`
 }
 
-func openWorkspace(dir string) (*aiWorkspace, error) {
+func openWorkspace(dir string) (*workspaces, error) {
 	open := func(name string) (*os.File, error) {
 		return os.OpenFile(filepath.Join(dir, name), os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW, 0600)
 	}
@@ -56,13 +63,28 @@ func openWorkspace(dir string) (*aiWorkspace, error) {
 		key.Close()
 		return nil, err
 	}
-	a := &aiWorkspace{credential: key, hold: hold, revision: 1}
+	delegation, err := open("human.managed")
+	if err != nil {
+		key.Close()
+		hold.Close()
+		return nil, err
+	}
+	a := &workspaces{credential: key,
+		ai:    workspaceState{hold: hold, revision: 1},
+		human: workspaceState{hold: delegation, manual: true, revision: 1}}
+	// Only a complete explicit delegation hands the human display to MCP.
+	record, err := io.ReadAll(io.LimitReader(delegation, 2))
+	if err != nil {
+		a.close()
+		return nil, err
+	}
+	a.human.manual = len(record) != 1 || record[0] != 1
 	info, err := hold.Stat()
 	if err != nil {
 		a.close()
 		return nil, err
 	}
-	a.manual = info.Size() != 0
+	a.ai.manual = info.Size() != 0
 	digest, err := io.ReadAll(io.LimitReader(key, sha256.Size+1))
 	if err != nil {
 		a.close()
@@ -75,9 +97,10 @@ func openWorkspace(dir string) (*aiWorkspace, error) {
 	return a, nil
 }
 
-func (a *aiWorkspace) close() {
+func (a *workspaces) close() {
+	a.human.hold.Close()
 	a.credential.Close()
-	a.hold.Close()
+	a.ai.hold.Close()
 }
 
 func storeState(f *os.File, data []byte) error {
@@ -92,7 +115,27 @@ func storeState(f *os.File, data []byte) error {
 	return f.Sync()
 }
 
-func (a *aiWorkspace) state() ownership {
+func (s *console) screen(ws string) *workspaceState {
+	switch ws {
+	case "ai":
+		return &s.screens.ai
+	case "human":
+		return &s.screens.human
+	default:
+		return nil
+	}
+}
+
+// ai.hold keeps its P2 meaning. A missing human.managed means manual.
+func (a *workspaceState) persist(ws string, manual bool) error {
+	if (ws == "ai") == manual {
+		return storeState(a.hold, []byte{1})
+	}
+	return storeState(a.hold, nil)
+}
+
+func (s *console) owner(ws string) ownership {
+	a := s.screen(ws)
 	mode := "managed"
 	if a.manual {
 		mode = "manual"
@@ -100,17 +143,17 @@ func (a *aiWorkspace) state() ownership {
 	if a.switching {
 		mode = "switching"
 	}
-	return ownership{mode, a.revision, a.digest != nil}
+	return ownership{mode, a.revision, s.screens.digest != nil, a.help}
 }
 
-func (a *aiWorkspace) invalidate() {
+func (a *workspaceState) invalidate() {
 	a.snapshot = ""
 	if a.cancel != nil {
 		a.cancel()
 	}
 }
 
-func (a *aiWorkspace) authorized(h http.Header) bool {
+func (a *workspaces) authorized(h http.Header) bool {
 	if len(h.Values("Authorization")) != 1 || len(a.digest) != sha256.Size {
 		return false
 	}
@@ -126,7 +169,7 @@ func (a *aiWorkspace) authorized(h http.Header) bool {
 func (s *console) manageMCP(w io.Writer, command string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	a := s.ai
+	a := s.screens
 	var token string
 	if command != "mcp-status" {
 		var digest []byte
@@ -140,7 +183,8 @@ func (s *console) manageMCP(w io.Writer, command string) {
 			hash := sha256.Sum256([]byte(token))
 			digest = hash[:]
 		}
-		a.invalidate()
+		a.ai.invalidate()
+		a.human.invalidate()
 		a.digest = nil
 		if err := storeState(a.credential, digest); err != nil {
 			fmt.Fprintln(w, "error: MCP disabled in memory, could not persist change. Retry before restarting.")
@@ -150,34 +194,33 @@ func (s *console) manageMCP(w io.Writer, command string) {
 		a.digest = digest
 		log.Printf("audit actor=root action=%s result=ok", command)
 	}
-	fmt.Fprintf(w, "URL: https://%s/mcp\nTLS SHA-256: %s\nMCP enabled: %t\nWorkspace: ai (%s)\n",
-		s.address, s.fingerprint, a.digest != nil, a.state().Mode)
+	fmt.Fprintf(w, "URL: https://%s/mcp\nTLS SHA-256: %s\nMCP enabled: %t\nWorkspace: ai (%s), human (%s)\n",
+		s.address, s.fingerprint, a.digest != nil, s.owner("ai").Mode, s.owner("human").Mode)
 	if token != "" {
 		fmt.Fprintf(w, "Bearer token (shown once): %s\n", token)
 	}
 }
 
 func (s *console) inputLock(ws string) *sync.Mutex {
-	if ws == "ai" {
-		return &s.ai.ops
-	}
-	return &s.controlMu
+	return &s.screen(ws).webOps
 }
 
 func auditWeb(ws string, event inputEvent, err error) {
-	if ws != "ai" || (event.Action == "pointer" && event.Value == "move") {
+	if event.Action == "pointer" && event.Value == "move" {
 		return
 	}
 	// Only validated action names, never coordinates, keys or user text.
-	log.Printf("audit actor=web workspace=ai action=%s ok=%t", event.Action, err == nil)
+	log.Printf("audit actor=web workspace=%s action=%s ok=%t", ws, event.Action, err == nil)
 }
 
 func (s *console) mayStream(ws string, revision uint64) bool {
-	return ws == "human" || (ws == "ai" && s.ai.manual && !s.ai.switching && s.ai.revision == revision)
+	a := s.screen(ws)
+	return a != nil && a.manual && !a.switching && a.revision == revision
 }
 
-func (s *console) otherTab(tab string) bool {
-	return (s.ai.reservedTab != "" && s.ai.reservedTab != tab && time.Now().Before(s.ai.reservedUntil)) ||
+func (s *console) otherTab(tab, ws string) bool {
+	a := s.screen(ws)
+	return (a.reservedTab != "" && a.reservedTab != tab && time.Now().Before(a.reservedUntil)) ||
 		(s.pending != nil && s.pending.Tab != tab) ||
 		(s.stream != nil && s.owns(s.stream.streamRef) && s.stream.Tab != tab)
 }
@@ -195,21 +238,26 @@ func (s *console) changeOwner(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, "Invalid ownership request")
 		return
 	}
-	a := s.ai
+	ws := r.PathValue("workspace")
+	a := s.screen(ws)
+	if a == nil {
+		writeError(w, 400, "Invalid workspace")
+		return
+	}
 	manual := req.Mode == "manual"
 	s.mu.Lock()
 	if !s.guard(w, r) {
 		s.mu.Unlock()
 		return
 	}
-	if s.otherTab(req.Tab) {
+	if s.otherTab(req.Tab, ws) {
 		s.mu.Unlock()
 		writeError(w, 409, "Another tab is controlling the phone; close it first")
 		return
 	}
 	if a.switching || a.revision != req.Revision || a.manual == manual {
 		s.mu.Unlock()
-		writeError(w, 409, "AI ownership changed")
+		writeError(w, 409, "Workspace ownership changed")
 		return
 	}
 	// Fence new writes BEFORE draining in-flight operations. Never rely on
@@ -221,27 +269,29 @@ func (s *console) changeOwner(w http.ResponseWriter, r *http.Request) {
 	a.reservedUntil = time.Now().Add(streamLease)
 	a.revision++
 	a.invalidate()
-	if s.pending != nil && s.pending.workspace == "ai" {
+	if s.pending != nil && s.pending.workspace == ws {
 		s.cancelOfferLocked()
 	}
-	if s.stream != nil && s.stream.workspace == "ai" {
+	if s.stream != nil && s.stream.workspace == ws {
 		s.stopStreamLocked()
 	}
 	s.mu.Unlock()
 
 	a.ops.Lock()
 	defer a.ops.Unlock()
+	a.webOps.Lock()
+	defer a.webOps.Unlock()
 	// Once accepted, finish even if the browser disappears mid-transition.
 	ctx, cancel := context.WithTimeout(s.ctx, 15*time.Second)
 	defer cancel()
 	var err error
 	if manual {
-		err = storeState(a.hold, []byte{1})
+		err = a.persist(ws, true)
 	}
 	if err == nil {
-		// The serialized bridge processes this after any already issued RPC.
+		// The bridge serializes reset behind prior calls to this workspace.
 		// It cancels pointer state and restores the still surface before return.
-		_, err = s.bridge.call(ctx, "ai-reset")
+		_, err = s.bridge.call(ctx, "ai-reset", ws)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -249,13 +299,16 @@ func (s *console) changeOwner(w http.ResponseWriter, r *http.Request) {
 		err = errors.New("pairing changed during release")
 	}
 	if !manual && err == nil {
-		err = storeState(a.hold, nil)
+		err = a.persist(ws, false)
 	}
 	a.switching = false
 	// A request admitted during the transition may still be parsing its
 	// body when the barrier finishes. It must not acquire the new owner.
 	a.revision++
 	a.manual = manual || err != nil
+	if !a.manual {
+		a.help = ""
+	}
 	if !a.manual || !s.authorized(r) {
 		a.reservedTab = ""
 	} else {
@@ -263,21 +316,26 @@ func (s *console) changeOwner(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		// Retain the hold on ambiguous outcomes. An explicit retry is required.
-		if saveErr := storeState(a.hold, []byte{1}); saveErr != nil {
-			log.Print("audit actor=web workspace=ai action=hold result=storage_error")
+		if saveErr := a.persist(ws, true); saveErr != nil {
+			log.Printf("audit actor=web workspace=%s action=hold result=storage_error", ws)
 		}
-		log.Printf("audit actor=web workspace=ai action=%s result=held", req.Mode)
+		log.Printf("audit actor=web workspace=%s action=%s result=held", ws, req.Mode)
 		writeError(w, 503, "AI control paused; check ownership before retrying")
 		return
 	}
-	log.Printf("audit actor=web workspace=ai action=%s result=ok", req.Mode)
-	writeJSON(w, 200, a.state())
+	log.Printf("audit actor=web workspace=%s action=%s result=ok", ws, req.Mode)
+	writeJSON(w, 200, s.owner(ws))
 }
 
 // Low-frequency preview is separate from observe: viewing a page must never
 // invalidate a snapshot held by MCP, start a video encoder, or issue a lease.
 func (s *console) preview(w http.ResponseWriter, r *http.Request) {
-	a := s.ai
+	ws := r.PathValue("workspace")
+	a := s.screen(ws)
+	if a == nil {
+		writeError(w, 400, "Invalid workspace")
+		return
+	}
 	s.mu.Lock()
 	if !s.guard(w, r) {
 		s.mu.Unlock()
@@ -285,10 +343,10 @@ func (s *console) preview(w http.ResponseWriter, r *http.Request) {
 	}
 	if a.manual || a.switching {
 		s.mu.Unlock()
-		writeError(w, 409, "AI ownership changed")
+		writeError(w, 409, "Workspace ownership changed")
 		return
 	}
-	if a.previewing || time.Now().Before(a.nextPreview) {
+	if a.cancel != nil || a.previewing || time.Now().Before(a.nextPreview) {
 		s.mu.Unlock()
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -297,13 +355,13 @@ func (s *console) preview(w http.ResponseWriter, r *http.Request) {
 	a.nextPreview = time.Now().Add(1500 * time.Millisecond)
 	revision := a.revision
 	s.mu.Unlock()
-	png, err := s.bridge.call(r.Context(), "ai-preview")
+	png, err := s.bridge.call(r.Context(), "ai-preview", ws)
 	s.mu.Lock()
 	a.previewing = false
 	valid := s.authorized(r) && a.revision == revision
 	s.mu.Unlock()
 	if !valid {
-		writeError(w, 409, "AI ownership changed")
+		writeError(w, 409, "Workspace ownership changed")
 		return
 	}
 	if err != nil {
@@ -333,13 +391,15 @@ func (s *console) webStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Lock()
 	allowed = s.guard(w, r)
-	status["ai_control"], _ = json.Marshal(s.ai.state())
+	status["ai_control"], _ = json.Marshal(s.owner("ai"))
+	status["human_control"], _ = json.Marshal(s.owner("human"))
 	if p := s.stream; allowed && p != nil && s.owns(p.streamRef) {
+		status["transport"], _ = json.Marshal(p.diagnostics())
 		status["input_transport"], _ = json.Marshal(struct {
-			Geometry string `json:"geometry_id"`
+			Geometry    string `json:"geometry_id"`
 			Connections uint64 `json:"connections"`
-			Confirmed uint64 `json:"confirmed"`
-			Fallbacks uint64 `json:"fallbacks"`
+			Confirmed   uint64 `json:"confirmed"`
+			Fallbacks   uint64 `json:"fallbacks"`
 		}{p.source.ID, p.input.connections.Load(), p.input.confirmed.Load(), p.input.fallbacks.Load()})
 	}
 	s.mu.Unlock()
