@@ -9,7 +9,7 @@
   <script type="module" src="/app.js"></script>
 </head>
 <body>
-  <header class="masthead"><a href="/" class="brand">abolt<span>.</span></a><span class="tag">Android 远控 / P4.4</span></header>
+  <header class="masthead"><a href="/" class="brand">abolt<span>.</span></a><span class="tag">Android 远控 / P4.5</span></header>
   <main>
     <section id="pair" class="card pair" hidden>
       <p class="eyebrow">浏览器登录</p>
@@ -299,71 +299,131 @@
           <div class="screen-caption"><span id="device">读取手机状态</span><span id="resolution">—</span></div>
         </section>
 
-        <aside id="observer" class="card tools" hidden>
-          <section>
-            <h2>当前应用</h2>
-            <p id="preview-activity"></p>
-            <p id="preview-time"></p>
-          </section>
-          <section>
-            <h2>MCP 控机</h2>
-            <p id="mcp-status"></p>
-            <p>实时旁观 AI 操作时，画面只读，不会打断 AI。点击上方「接管」即可切换为手动操作。</p>
-            <p>若实时画面受阻，会自动退回低频截图预览。</p>
-          </section>
-        </aside>
-        <aside class="card tools" id="input-tools">
-          <section id="companion" hidden>
-            <div class="row"><h2 id="companion-title"></h2><button type="button" id="companion-open">查看</button></div>
-            <img id="companion-frame" alt="另一块屏的只读快照" draggable="false">
-            <p id="companion-note"></p>
-          </section>
-          <section>
-            <h2>应用</h2>
-            <p id="activity">读取工作区状态</p>
-            <label for="app">已安装的可启动应用</label>
-            <div class="row"><select id="app" disabled><option value="">等待应用列表</option></select><button id="refresh" type="button" aria-label="刷新应用列表">刷新</button></div>
-            <button id="launch" class="primary" type="button" disabled>启动到当前屏</button>
-          </section>
-          <section id="scripts-section" aria-label="快捷脚本">
-            <div class="row scripts-head">
-              <h2>快捷脚本</h2>
-              <button id="scripts-refresh" type="button" aria-label="刷新脚本列表">刷新</button>
+        <aside id="side-panel" class="card tools">
+          <div class="tools-tabs" role="tablist" aria-label="右侧工具视图">
+            <button type="button" role="tab" id="tab-control" data-tool-tab="control" aria-selected="true" aria-controls="panel-control">操控</button>
+            <button type="button" role="tab" id="tab-tasks" data-tool-tab="tasks" aria-selected="false" aria-controls="panel-tasks">后台 <small id="tasks-badge">0</small></button>
+            <button type="button" role="tab" id="tab-scripts" data-tool-tab="scripts" aria-selected="false" aria-controls="panel-scripts">脚本 <small id="scripts-badge">0</small></button>
+          </div>
+
+          <div id="panel-control" class="tool-panel" role="tabpanel" aria-labelledby="tab-control">
+            <div id="observer" hidden>
+              <section>
+                <h2>当前应用</h2>
+                <p id="preview-activity"></p>
+                <p id="preview-time"></p>
+              </section>
+              <section>
+                <h2>MCP 控机</h2>
+                <p id="mcp-status"></p>
+                <p>实时旁观 AI 操作时，画面只读，不会打断 AI。点击上方「接管」即可切换为手动操作。</p>
+                <p>若实时画面受阻，会自动退回低频截图预览。</p>
+              </section>
             </div>
-            <p id="scripts-note">暂无已保存脚本。可让外部 AI 用 manage_script 保存常用流程后在此一键执行。</p>
-            <div id="scripts-body" hidden>
-              <label for="script-select">已保存脚本</label>
-              <select id="script-select"></select>
+            <div id="input-tools">
+              <section id="companion" hidden>
+                <div class="row"><h2 id="companion-title"></h2><button type="button" id="companion-open">查看</button></div>
+                <img id="companion-frame" alt="另一块屏的只读快照" draggable="false">
+                <p id="companion-note"></p>
+              </section>
+              <section>
+                <h2>应用</h2>
+                <p id="activity">读取工作区状态</p>
+                <label for="app">已安装的可启动应用</label>
+                <div class="row"><select id="app" disabled><option value="">等待应用列表</option></select><button id="refresh" type="button" aria-label="刷新应用列表">刷新</button></div>
+                <button id="launch" class="primary" type="button" disabled>启动到当前屏</button>
+              </section>
+              <section>
+                <h2>按键与方向</h2>
+                <p>左键点击、长按或拖动，滚轮滚动，右键或 Esc 返回。切换方向后，请等新画面出现。</p>
+                <div class="row wrap">
+                  <button data-key="back" disabled>返回</button><button data-key="enter" disabled>回车</button>
+                  <button data-key="delete" disabled>删除</button><button data-key="tab" disabled>Tab</button>
+                </div>
+                <div class="row wrap"><button data-orient="portrait" disabled>竖屏</button><button data-orient="landscape" disabled>横屏</button></div>
+              </section>
+              <section>
+                <h2>键盘输入</h2>
+                <label for="typing">点击画面后可直接打字，支持方向键、Tab 和连续按键。</label>
+                <input id="typing" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="实时输入 · 支持中文和粘贴" disabled>
+                <p>中文和粘贴内容会插入手机输入框的光标位置，或替换选中文字。</p>
+                <label for="text">整段替换</label>
+                <textarea id="text" rows="3" maxlength="1000" placeholder="中文、英文或表情"></textarea>
+                <button id="send" type="button" disabled>替换输入框文字</button>
+                <p>插入和整段替换仅支持可读取的非密码编辑框，结果限 1000 个 UTF-16 单元。</p>
+              </section>
+            </div>
+          </div>
+
+          <div id="panel-tasks" class="tool-panel" role="tabpanel" aria-labelledby="tab-tasks" hidden>
+            <div class="row panel-head">
+              <h2>后台应用</h2>
+              <div class="row panel-head-actions">
+                <button id="tasks-refresh" type="button">刷新</button>
+                <button id="tasks-clear" type="button" disabled>清空本屏</button>
+              </div>
+            </div>
+            <p id="tasks-scope-note" class="panel-hint"></p>
+            <p id="tasks-notice" class="panel-notice" role="status" hidden></p>
+            <p id="tasks-empty">当前没有运行中的后台应用。</p>
+            <div id="tasks-list" class="task-list" hidden></div>
+          </div>
+
+          <div id="panel-scripts" class="tool-panel" role="tabpanel" aria-labelledby="tab-scripts" hidden>
+            <div class="row panel-head">
+              <h2>动作流脚本</h2>
+              <div class="row panel-head-actions">
+                <button id="scripts-refresh" type="button">刷新</button>
+                <button id="script-new" type="button">新建 JSON</button>
+              </div>
+            </div>
+            <p id="script-result" class="panel-notice" role="status" hidden></p>
+
+            <div id="script-editor" class="script-editor" hidden>
+              <div class="row panel-head">
+                <h3 id="script-editor-title">新建脚本</h3>
+                <button id="script-template" type="button">填入示例</button>
+              </div>
+              <textarea id="script-json" rows="11" spellcheck="false" aria-label="脚本 JSON 配置" placeholder="请输入脚本 JSON 定义"></textarea>
+              <p id="script-editor-error" class="panel-notice" data-tone="error" role="alert" hidden></p>
+              <div class="row wrap script-actions">
+                <button id="script-save" class="primary" type="button">保存脚本</button>
+                <button id="script-format" type="button">格式化</button>
+                <button id="script-editor-cancel" type="button">取消</button>
+              </div>
+            </div>
+
+            <p id="scripts-note">暂无已保存脚本。可点击「新建 JSON」创建，或让外部 AI 用 manage_script 保存常用流程。</p>
+            <div id="scripts-list" class="script-list" hidden></div>
+
+            <div id="script-detail" class="script-detail" hidden>
+              <div class="row panel-head">
+                <h3 id="script-detail-title"></h3>
+                <span id="script-detail-meta" class="panel-meta"></span>
+              </div>
               <p id="script-desc" hidden></p>
               <div id="script-params" class="script-params" hidden></div>
               <div class="row wrap script-actions">
                 <button id="script-run" class="primary" type="button" disabled>一键执行</button>
-                <button id="script-steps-toggle" type="button" disabled aria-expanded="false" aria-controls="script-steps-view">查看步骤</button>
+                <button id="script-stop" class="danger-btn" type="button" hidden>停止执行</button>
+                <button id="script-edit" type="button" disabled>编辑 JSON</button>
                 <button id="script-delete" type="button" disabled>删除</button>
               </div>
-              <pre id="script-steps-view" class="script-steps" hidden></pre>
             </div>
-            <p id="script-result" class="script-result" role="status" hidden></p>
-          </section>
-          <section>
-            <h2>按键与方向</h2>
-            <p>左键点击、长按或拖动，滚轮滚动，右键或 Esc 返回。切换方向后，请等新画面出现。</p>
-            <div class="row wrap">
-              <button data-key="back" disabled>返回</button><button data-key="enter" disabled>回车</button>
-              <button data-key="delete" disabled>删除</button><button data-key="tab" disabled>Tab</button>
-            </div>
-            <div class="row wrap"><button data-orient="portrait" disabled>竖屏</button><button data-orient="landscape" disabled>横屏</button></div>
-          </section>
-          <section>
-            <h2>键盘输入</h2>
-            <label for="typing">点击画面后可直接打字，支持方向键、Tab 和连续按键。</label>
-            <input id="typing" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="实时输入 · 支持中文和粘贴" disabled>
-            <p>中文和粘贴内容会插入手机输入框的光标位置，或替换选中文字。</p>
-            <label for="text">整段替换</label>
-            <textarea id="text" rows="3" maxlength="1000" placeholder="中文、英文或表情"></textarea>
-            <button id="send" type="button" disabled>替换输入框文字</button>
-            <p>插入和整段替换仅支持可读取的非密码编辑框，结果限 1000 个 UTF-16 单元。</p>
-          </section>
+
+            <section id="script-runs-section" class="script-runs" aria-label="执行状态与日志">
+              <div class="row panel-head">
+                <h3>执行状态与日志</h3>
+                <button id="script-runs-refresh" type="button">刷新日志</button>
+              </div>
+              <p id="script-runs-empty">暂无执行记录。手动点击「一键执行」或 AI 调用 run_script 后将在此显示实时步骤与日志。</p>
+              <div id="script-runs-body" hidden>
+                <select id="script-run-select" aria-label="选择执行记录"></select>
+                <div id="script-run-summary" class="script-run-summary"></div>
+                <pre id="script-run-log" class="script-steps" tabindex="0"></pre>
+              </div>
+            </section>
+          </div>
         </aside>
       </div>
     </section>

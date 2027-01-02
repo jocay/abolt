@@ -268,6 +268,7 @@ public final class Main {
                 String[] args = new String[count];
                 for (int i = 0; i < count; i++) args[i] = input.readUTF();
                 if (agent && !List.of("status", "apps", "launch-app", "gesture", "pointer",
+                        "tasks", "task-focus", "task-close", "task-clear",
                         "scroll", "key", "text", "insert", "orient", "video-sync", "video-bitrate",
                         "ai-observe", "ai-action", "ai-launch", "ai-open-url", "ai-preview", "ai-reset",
                         "adb-packages", "adb-force-stop", "adb-downloads", "adb-install-apk",
@@ -517,6 +518,7 @@ public final class Main {
             thread.setDaemon(true);
             return thread;
         });
+        private final ActivityManager activityManager;
         private final DisplayManager displays;
         private final PackageManager packages;
         private final KeyguardManager keyguard;
@@ -541,6 +543,7 @@ public final class Main {
 
         Bridge(Context context) throws Exception {
             this.context = context;
+            this.activityManager = context.getSystemService(ActivityManager.class);
             this.displays = context.getSystemService(DisplayManager.class);
             this.packages = context.getPackageManager();
             this.keyguard = context.getSystemService(KeyguardManager.class);
@@ -680,6 +683,191 @@ public final class Main {
 
         private List<?> runningTasks() throws Exception {
             return (List<?>) getTasks.invoke(tasks, 128, false, false, Display.INVALID_DISPLAY);
+        }
+
+        private String workspaceNameForDisplay(int displayId) {
+            for (Workspace ws : workspaces.values()) {
+                if (ws.displayId() == displayId) return ws.id();
+            }
+            return displayId == Display.DEFAULT_DISPLAY ? "primary" : "other";
+        }
+
+        private String appLabel(String pkg) {
+            try {
+                CharSequence label = packages.getApplicationInfo(pkg, PackageManager.ApplicationInfoFlags.of(0))
+                        .loadLabel(packages);
+                if (label != null && label.length() > 0) {
+                    return label.subSequence(0, Math.min(label.length(), 128)).toString();
+                }
+            } catch (PackageManager.NameNotFoundException | RuntimeException ignored) {
+                // The package or its label resource may have disappeared.
+            }
+            return pkg;
+        }
+
+        private static String taskPackage(ActivityManager.RunningTaskInfo info) {
+            ComponentName base = info.baseActivity;
+            ComponentName top = info.topActivity;
+            return base != null ? base.getPackageName() : (top != null ? top.getPackageName() : null);
+        }
+
+        private JSONObject listTasks() throws Exception {
+            record TaskEntry(ActivityManager.RunningTaskInfo info, int displayId, String workspace,
+                             String pkg, boolean visible) {
+                int priority() {
+                    return switch (workspace) {
+                        case "human", "ai" -> 0;
+                        case "primary" -> 1;
+                        default -> 2;
+                    };
+                }
+            }
+            List<TaskEntry> entries = new ArrayList<>();
+            for (Object task : runningTasks()) {
+                ActivityManager.RunningTaskInfo info = (ActivityManager.RunningTaskInfo) task;
+                String pkg = taskPackage(info);
+                if (pkg == null || pkg.isEmpty()) continue;
+                int displayId = taskDisplay(task);
+                boolean visible = false;
+                try {
+                    visible = (boolean) task.getClass().getField("isVisible").get(task);
+                } catch (ReflectiveOperationException | RuntimeException ignored) {
+                    // Keep the task even if this Android build omits visibility.
+                }
+                entries.add(new TaskEntry(info, displayId, workspaceNameForDisplay(displayId), pkg, visible));
+            }
+            entries.sort(Comparator.comparingInt(TaskEntry::priority)
+                    .thenComparing(TaskEntry::visible, Comparator.reverseOrder()));
+            JSONArray result = new JSONArray();
+            for (TaskEntry entry : entries.subList(0, Math.min(entries.size(), 80))) {
+                ComponentName base = entry.info().baseActivity;
+                ComponentName top = entry.info().topActivity;
+                result.put(new JSONObject().put("task_id", entry.info().taskId)
+                        .put("display_id", entry.displayId()).put("workspace", entry.workspace())
+                        .put("package_name", entry.pkg())
+                        .put("base_activity", base == null ? JSONObject.NULL : base.flattenToShortString())
+                        .put("top_activity", top == null ? JSONObject.NULL : top.flattenToShortString())
+                        .put("label", appLabel(entry.pkg())).put("visible", entry.visible())
+                        .put("protected", isProtectedPackage(entry.pkg())));
+            }
+            return new JSONObject().put("tasks", result);
+        }
+
+        private static int parseTaskId(String value) {
+            try {
+                int taskId = Integer.parseInt(value);
+                if (taskId > 0) return taskId;
+            } catch (NumberFormatException ignored) { }
+            throw new IllegalArgumentException("Invalid task id");
+        }
+
+        private static ActivityManager.RunningTaskInfo findTask(List<?> running, int taskId) {
+            for (Object task : running) {
+                ActivityManager.RunningTaskInfo info = (ActivityManager.RunningTaskInfo) task;
+                if (info.taskId == taskId) return info;
+            }
+            return null;
+        }
+
+        private ActivityManager.RunningTaskInfo requireTask(int taskId) throws Exception {
+            ActivityManager.RunningTaskInfo found = findTask(runningTasks(), taskId);
+            if (found == null) throw new IllegalStateException("Task not found");
+            return found;
+        }
+
+        private void rejectOtherWorkspace(Workspace ws, int displayId) {
+            for (Workspace other : workspaces.values()) {
+                if (other != ws && other.displayId() == displayId) {
+                    throw new IllegalStateException("Task is running on the other workspace");
+                }
+            }
+        }
+
+        private JSONObject taskFocus(Workspace ws, String id, LocalSocket socket) throws Exception {
+            requireActionable(ws, true);
+            int taskId = parseTaskId(id);
+            ActivityManager.RunningTaskInfo found = requireTask(taskId);
+            int target = ws.liveDisplay();
+            int currentDisplay = taskDisplay(found);
+            if (currentDisplay != target) rejectOtherWorkspace(ws, currentDisplay);
+
+            ws.invalidateSnapshot();
+            requireConnected(socket);
+            if (currentDisplay == target) {
+                activityManager.moveTaskToFront(taskId, 0);
+            } else {
+                ActivityManager.RunningTaskInfo moved = null;
+                try {
+                    activityManager.moveTaskToFront(taskId, 0,
+                            android.app.ActivityOptions.makeBasic().setLaunchDisplayId(target).toBundle());
+                    moved = findTask(runningTasks(), taskId);
+                } catch (RuntimeException e) {
+                    if (found.baseActivity == null) throw e;
+                }
+                if (found.baseActivity != null && (moved == null || taskDisplay(moved) != target)) {
+                    requireConnected(socket);
+                    runStartActivity(new ProcessBuilder("/system/bin/cmd", "activity", "start-activity",
+                            "--user", "0", "--display", Integer.toString(target), "--activity-reorder-to-front",
+                            "-n", found.baseActivity.flattenToShortString()), socket);
+                }
+            }
+
+            long deadline = SystemClock.elapsedRealtime() + 1000;
+            String top;
+            do {
+                requireConnected(socket);
+                List<?> running = runningTasks();
+                top = ws.topActivity(running);
+                ActivityManager.RunningTaskInfo current = findTask(running, taskId);
+                if (current != null && taskDisplay(current) == target && current.topActivity != null
+                        && current.topActivity.flattenToShortString().equals(top)) break;
+                long remaining = deadline - SystemClock.elapsedRealtime();
+                if (remaining <= 0) break;
+                SystemClock.sleep(Math.min(100, remaining));
+            } while (SystemClock.elapsedRealtime() < deadline);
+            return new JSONObject().put("workspace_id", ws.id()).put("task_id", taskId)
+                    .put("focused", true).put("top_activity", top == null ? JSONObject.NULL : top);
+        }
+
+        private JSONObject taskClose(Workspace ws, String id, String mode, LocalSocket socket) throws Exception {
+            requireActionable(ws, false);
+            int taskId = parseTaskId(id);
+            if (!"close".equals(mode) && !"force".equals(mode)) {
+                throw new IllegalArgumentException("Invalid task close mode");
+            }
+            ActivityManager.RunningTaskInfo found = requireTask(taskId);
+            rejectOtherWorkspace(ws, taskDisplay(found));
+            String pkg = taskPackage(found);
+            if ("force".equals(mode)) requireForceStopPackage(pkg);
+
+            ws.invalidateSnapshot();
+            requireConnected(socket);
+            removeTask.invoke(tasks, taskId);
+            if ("force".equals(mode)) {
+                runCmd(new ProcessBuilder("/system/bin/cmd", "activity", "force-stop", "--user", "0", pkg),
+                        socket, "Force-stop");
+            }
+            return new JSONObject().put("workspace_id", ws.id()).put("task_id", taskId)
+                    .put("package_name", pkg == null ? JSONObject.NULL : pkg).put("mode", mode).put("closed", true);
+        }
+
+        private JSONObject taskClear(Workspace ws, LocalSocket socket) throws Exception {
+            requireActionable(ws, false);
+            int target = ws.liveDisplay();
+            if (target <= Display.DEFAULT_DISPLAY) throw new IllegalStateException("Task clear requires a virtual display");
+            rejectOtherWorkspace(ws, target);
+            int removed = 0;
+            try {
+                for (Object task : runningTasks()) {
+                    if (taskDisplay(task) != target) continue;
+                    ActivityManager.RunningTaskInfo info = (ActivityManager.RunningTaskInfo) task;
+                    requireConnected(socket);
+                    if (Boolean.TRUE.equals(removeTask.invoke(tasks, info.taskId))) removed++;
+                }
+            } finally {
+                ws.invalidateSnapshot();
+            }
+            return new JSONObject().put("workspace_id", ws.id()).put("display_id", target).put("removed", removed);
         }
 
         private void clearVisibleTasks(Workspace ws) throws Exception {
@@ -975,6 +1163,19 @@ public final class Main {
                     requireUnlockedOwner();
                     if (args.length != 1) throw new IllegalArgumentException("Usage: apps");
                     return json(new JSONObject().put("apps", apps()));
+                case "tasks":
+                    requireLocalSession();
+                    if (args.length != 1) throw new IllegalArgumentException("Usage: tasks");
+                    return json(listTasks());
+                case "task-focus":
+                    if (args.length != 3) throw new IllegalArgumentException("Usage: task-focus WS TASK_ID");
+                    return json(taskFocus(workspace(args[1]), args[2], socket));
+                case "task-close":
+                    if (args.length != 4) throw new IllegalArgumentException("Usage: task-close WS TASK_ID close|force");
+                    return json(taskClose(workspace(args[1]), args[2], args[3], socket));
+                case "task-clear":
+                    if (args.length != 2) throw new IllegalArgumentException("Usage: task-clear WS");
+                    return json(taskClear(workspace(args[1]), socket));
                 case "launch-app": {
                     if (args.length != (agent ? 4 : 3)) throw new IllegalArgumentException("Usage: launch-app WS COMPONENT");
                     Workspace ws = workspace(args[1]);
@@ -1210,18 +1411,26 @@ public final class Main {
                     .put("truncated", matches.size() > 200);
         }
 
-        private JSONObject adbForceStop(Workspace ws, String pkg, LocalSocket socket) throws Exception {
-            requireActionable(ws, false);
-            if (List.of("android", "com.android.systemui", "com.android.phone", "com.android.settings",
+        private static boolean isProtectedPackage(String pkg) {
+            return List.of("android", "com.android.systemui", "com.android.phone", "com.android.settings",
                     "com.android.shell", "com.android.launcher", "com.android.launcher3", "com.miui.home",
                     "com.android.networkstack", "com.android.wifi", "me.weishu.kernelsu", "com.rifsxd.ksunext",
                     "com.topjohnwu.magisk").contains(pkg) || pkg.startsWith("com.android.providers.")
-                    || pkg.startsWith("com.android.internal.") || pkg.startsWith("com.android.server.")) {
+                    || pkg.startsWith("com.android.internal.") || pkg.startsWith("com.android.server.");
+        }
+
+        private static void requireForceStopPackage(String pkg) {
+            if (pkg == null || isProtectedPackage(pkg)) {
                 throw new IllegalArgumentException("Protected system package cannot be force-stopped");
             }
             if (pkg.length() > 256 || !pkg.matches("^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+$")) {
                 throw new IllegalArgumentException("Invalid package name");
             }
+        }
+
+        private JSONObject adbForceStop(Workspace ws, String pkg, LocalSocket socket) throws Exception {
+            requireActionable(ws, false);
+            requireForceStopPackage(pkg);
             requireConnected(socket);
             try {
                 runCmd(new ProcessBuilder("/system/bin/cmd", "activity", "force-stop", "--user", "0", pkg),
@@ -1659,7 +1868,7 @@ public final class Main {
         private JSONObject baseSystemStatus() throws Exception {
             Display primary = displays.getDisplay(Display.DEFAULT_DISPLAY);
             return new JSONObject()
-                    .put("bridge_version", "p4.4")
+                    .put("bridge_version", "p4.5")
                     .put("health", healthStatus())
                     .put("startup_black", startupPanel.state())
                     .put("unattended", unattended.status())

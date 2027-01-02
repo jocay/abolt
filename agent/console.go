@@ -40,6 +40,7 @@ type console struct {
 	bridge bridge
 	screens *workspaces
 	scripts *scriptStore
+	runs *scriptRunTracker
 	webScripts map[*workspaceState]bool // Only browser-owned calls may be cancelled on logout.
 	web webLogin
 	publicCert []byte
@@ -155,8 +156,15 @@ func (s *console) routes() http.Handler {
 	mux.HandleFunc("GET /api/{workspace}/preview", s.preview)
 	mux.HandleFunc("POST /api/{workspace}/owner", s.changeOwner)
 	mux.HandleFunc("GET /api/apps", s.readBridge("apps"))
+	mux.HandleFunc("GET /api/tasks", s.listTasksHTTP)
+	mux.HandleFunc("POST /api/tasks/focus", s.focusTaskHTTP)
+	mux.HandleFunc("POST /api/tasks/close", s.closeTaskHTTP)
+	mux.HandleFunc("POST /api/tasks/clear", s.clearTasksHTTP)
 	mux.HandleFunc("GET /api/scripts", s.listScriptsHTTP)
+	mux.HandleFunc("POST /api/scripts/save", s.saveScriptHTTP)
 	mux.HandleFunc("POST /api/scripts/run", s.runScriptHTTP)
+	mux.HandleFunc("GET /api/scripts/runs", s.listScriptRunsHTTP)
+	mux.HandleFunc("POST /api/scripts/stop", s.stopScriptHTTP)
 	mux.HandleFunc("POST /api/scripts/delete", s.deleteScriptHTTP)
 	mux.HandleFunc("POST /api/offer", s.offer)
 	mux.HandleFunc("POST /api/lease", s.lease)
@@ -274,6 +282,108 @@ func reportBridgeError(w http.ResponseWriter, err error) {
 }
 
 func workspaceID(v string) bool { return v == "human" || v == "ai" }
+
+func (s *console) checkReadOrigin(w http.ResponseWriter, r *http.Request) bool {
+	origins := r.Header.Values("Origin")
+	if len(origins) > 0 && (len(origins) != 1 || !s.trustedOrigin(origins[0])) {
+		writeError(w, 403, "Invalid origin")
+		return false
+	}
+	return true
+}
+
+func (s *console) listTasksHTTP(w http.ResponseWriter, r *http.Request) {
+	if s.checkReadOrigin(w, r) {
+		s.readBridge("tasks")(w, r)
+	}
+}
+
+func (s *console) focusTaskHTTP(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Workspace string `json:"workspace"`
+		TaskID    int    `json:"task_id"`
+	}
+	if !readJSON(w, r, 512, &req) {
+		return
+	}
+	s.taskActionHTTP(w, r, req.Workspace, req.TaskID > 0, "Take over this screen to switch tasks",
+		"task-focus", req.Workspace, strconv.Itoa(req.TaskID))
+}
+
+func (s *console) closeTaskHTTP(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Workspace string `json:"workspace"`
+		TaskID    int    `json:"task_id"`
+		Mode      string `json:"mode"`
+	}
+	if !readJSON(w, r, 512, &req) {
+		return
+	}
+	valid := req.TaskID > 0 && (req.Mode == "close" || req.Mode == "force")
+	s.taskActionHTTP(w, r, req.Workspace, valid, "Take over this screen to close tasks",
+		"task-close", req.Workspace, strconv.Itoa(req.TaskID), req.Mode)
+}
+
+func (s *console) clearTasksHTTP(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Workspace string `json:"workspace"`
+	}
+	if !readJSON(w, r, 256, &req) {
+		return
+	}
+	s.taskActionHTTP(w, r, req.Workspace, true, "Take over this screen to clear tasks",
+		"task-clear", req.Workspace)
+}
+
+func (s *console) taskActionHTTP(w http.ResponseWriter, r *http.Request, ws string, valid bool, takeover string, args ...string) {
+	s.mu.Lock()
+	if !s.guard(w, r) {
+		s.mu.Unlock()
+		return
+	}
+	if !workspaceID(ws) || !valid {
+		s.mu.Unlock()
+		writeError(w, 400, "Invalid task request")
+		return
+	}
+	a := s.screen(ws)
+	if !a.manual || a.switching {
+		s.mu.Unlock()
+		writeError(w, 409, takeover)
+		return
+	}
+	revision := a.revision
+	s.mu.Unlock()
+
+	// Handback drains webOps. Never send a queued action across an ownership change.
+	a.webOps.Lock()
+	defer a.webOps.Unlock()
+	allowed := func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if !s.guard(w, r) {
+			return false
+		}
+		if !a.manual || a.switching || a.revision != revision {
+			writeError(w, 409, takeover)
+			return false
+		}
+		return true
+	}
+	if !allowed() {
+		return
+	}
+	data, err := s.bridge.call(r.Context(), args...)
+	if !allowed() {
+		return
+	}
+	if err != nil {
+		reportBridgeError(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Write(data)
+}
 
 type streamRef struct { Tab string `json:"tab"`; ID string `json:"stream_id"` }
 

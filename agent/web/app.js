@@ -7,6 +7,7 @@ const screen = $("screen");
 const typing = $("typing");
 const controls = document.querySelectorAll("[data-key], [data-orient]");
 const workspaceButtons = document.querySelectorAll("[data-ws]");
+const toolTabs = document.querySelectorAll("[data-tool-tab]");
 const screenLayout = document.querySelector("#console .layout");
 const streamConnection = document.querySelector("#console .connection");
 const bitrateTable = {
@@ -44,7 +45,10 @@ const state = {
   retry: null, attempts: 0, blocked: false, lease: null, deadline: null,
   firstDeadline: null, waitingForApp: false,
   statusTimer: null, statusRequest: null, appsRequest: null, appsLoaded: false, gesture: null,
-  scripts: [], scriptsLoaded: false, scriptsRequest: null, scriptRunning: false,
+  toolTab: "control", tasks: [], tasksLoaded: false, tasksRequest: null, taskBusy: false,
+  scripts: [], selectedScriptName: "", scriptsLoaded: false, scriptsRequest: null,
+  scriptRuns: [], selectedRunId: "", scriptRunsRequest: null, scriptRunsTimer: null,
+  scriptEditorOpen: false, scriptSaving: false, scriptStopping: false, scriptSubmitting: false, scriptDeleting: false,
   input: null, rotating: false, composing: false, commitTimer: null,
   video: presets.default, startedAt: 0, firstFrameMs: null, stats: null,
   mode: savedModes.human, decoder: null, lowDelay: false,
@@ -334,7 +338,15 @@ function friendly(error) {
     "Invalid video settings": "画质参数超出可用范围，请重新选择。",
     "Video configuration failed": "手机无法启动当前画质，请降低分辨率或帧率。",
     "Workspace ownership changed": "这块屏的控制权已变化，请查看当前状态。",
+    "Task not found": "该后台任务已结束或不存在，请刷新列表。",
+    "Task is running on the other workspace": "该应用正在另一块虚拟屏运行，不能跨屏抢占。",
+    "Protected system package cannot be force-stopped": "系统核心进程受保护，禁止强停。",
+    "Take over this screen to switch tasks": "请先接管当前屏后再操作后台任务。",
+    "Take over this screen to close tasks": "请先接管当前屏后再操作后台任务。",
+    "Take over this screen to clear tasks": "请先接管当前屏后再操作后台任务。",
     "Take over this screen to run a script": "请先接管当前屏后再运行脚本。",
+    "Take over this screen to stop an AI script": "该脚本由 AI 发起，点击上方「接管」即可立即中止。",
+    "No running web script found": "当前没有正在运行的手动脚本。",
     "Workspace is busy": "当前屏正在执行其他操作，请稍后再试。",
     "script not found": "脚本不存在或已被删除，请刷新列表。",
     "AI control paused; check ownership before retrying": "切换未完成，AI 操作已暂停。请确认手机状态后重试。",
@@ -679,13 +691,8 @@ function render() {
   $("send").disabled = !canPoint();
   $("launch").disabled = !canControl() || !$("app").value;
   $("refresh").disabled = !state.paired || !!state.appsRequest;
-  const hasScript = !!selectedScript();
-  $("scripts-refresh").disabled = !state.paired || !!state.scriptsRequest || state.scriptRunning;
-  $("script-select").disabled = !hasScript || state.scriptRunning;
-  $("script-run").disabled = !hasScript || !canControl() || state.scriptRunning;
-  $("script-run").textContent = state.scriptRunning ? "执行中…" : "一键执行";
-  $("script-steps-toggle").disabled = !hasScript;
-  $("script-delete").disabled = !hasScript || state.scriptRunning;
+  renderToolTabs();
+  renderToolControls();
   screen.setAttribute("aria-disabled", String(!canPoint()));
   const ws = state.status?.workspaces?.[state.workspace];
   const unavailable = !state.statusFresh ? statusUnavailableInfo() : null;
@@ -805,13 +812,20 @@ function requirePairing() {
   state.appsLoaded = false;
   state.statusRequest?.abort();
   state.appsRequest?.abort();
-  scriptSession++;
-  state.scriptsRequest?.abort();
-  state.scriptsRequest = null;
+  stopToolRequests();
+  state.tasks = [];
+  state.tasksLoaded = false;
   state.scripts = [];
+  state.selectedScriptName = "";
   state.scriptsLoaded = false;
-  state.scriptRunning = false;
+  state.scriptRuns = [];
+  state.selectedRunId = "";
+  closeScriptEditor();
+  panelNotice("tasks-notice");
+  panelNotice("script-result");
+  renderTasksList();
   renderScriptsList();
+  renderScriptRuns();
   clearTimeout(state.statusTimer);
   void disconnect();
   $("conn").textContent = "等待登录";
@@ -1223,6 +1237,7 @@ async function refreshStatus() {
         state.blocked = false;
       }
       if (hadError && !state.blocked) showMessage();
+      if (!state.tasksLoaded) void refreshTasks();
       if (!state.scriptsLoaded) void refreshScripts();
       const restricted = deviceRestrictionInfo();
       if (restricted) {
@@ -1310,85 +1325,287 @@ async function refreshApps() {
   }
 }
 
-// Ignore late run/delete responses after the browser has signed in again.
-let scriptSession = 0;
+// A screen visit owns its reads and actions. Never replay a cancelled write.
+let toolActions = new AbortController();
 
-function showScriptResult(message = "", tone = "") {
-  const result = $("script-result");
-  result.textContent = message;
-  result.dataset.tone = tone;
-  result.hidden = !message;
+function toolsActive() {
+  return state.paired && !state.suspended && state.view === "screen";
 }
 
-function scriptError(error) {
-  if (error.status === 401) requirePairing();
-  else showScriptResult(friendly(error), "error");
+function cancelToolRead(key) {
+  state[key]?.abort();
+  state[key] = null;
 }
 
-async function refreshScripts() {
-  if (!state.paired || state.scriptsRequest) return;
-  const request = new AbortController();
-  state.scriptsRequest = request;
-  render();
-  try {
-    const result = await api("/api/scripts", undefined, { signal: request.signal });
-    if (request.signal.aborted || !state.paired) return;
-    state.scripts = Array.isArray(result?.scripts) ? result.scripts : [];
-    state.scriptsLoaded = true;
-    renderScriptsList();
-    return true;
-  } catch (error) {
-    if (!request.signal.aborted) scriptError(error);
-  } finally {
-    if (state.scriptsRequest === request) state.scriptsRequest = null;
-    render();
+function stopToolRequests() {
+  clearTimeout(state.scriptRunsTimer);
+  state.scriptRunsTimer = null;
+  for (const key of ["tasksRequest", "scriptsRequest", "scriptRunsRequest"]) cancelToolRead(key);
+  toolActions.abort();
+  toolActions = new AbortController();
+  state.taskBusy = state.scriptSaving = state.scriptStopping = state.scriptSubmitting = state.scriptDeleting = false;
+}
+
+function refreshToolData() {
+  void refreshTasks();
+  void refreshScripts();
+  void refreshScriptRuns();
+}
+
+function panelNotice(id, message = "", tone = "") {
+  const notice = $(id);
+  notice.textContent = message;
+  notice.dataset.tone = tone;
+  notice.hidden = !message;
+}
+
+function toolError(error, id) {
+  if (error.status === 401) {
+    requirePairing();
+    showMessage(friendly(error));
+    return;
   }
+  const validation = id === "script-editor-error" && error.status === 400;
+  panelNotice(id, validation ? error.message : friendly(error), "error");
+}
+
+async function readToolList(key, path, apply, notice = "script-result") {
+  if (!toolsActive() || state[key]) return;
+  const request = new AbortController();
+  state[key] = request;
+  renderToolControls();
+  try {
+    const result = await api(path, undefined, { signal: request.signal });
+    if (!request.signal.aborted) apply(result);
+  } catch (error) {
+    if (!request.signal.aborted) toolError(error, notice);
+  } finally {
+    if (state[key] === request) {
+      state[key] = null;
+      renderToolTabs();
+      renderToolControls();
+    }
+  }
+}
+
+async function postTool(path, body, busy, notice = "script-result") {
+  if (!toolsActive() || state[busy]) return;
+  const { signal } = toolActions;
+  state[busy] = true;
+  panelNotice(notice);
+  renderToolControls();
+  try {
+    const result = await api(path, body, { signal });
+    if (!signal.aborted) return result;
+  } catch (error) {
+    if (!signal.aborted) toolError(error, notice);
+  } finally {
+    if (!signal.aborted) {
+      state[busy] = false;
+      renderToolControls();
+    }
+  }
+}
+
+function toolElement(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text != null) node.textContent = text;
+  return node;
+}
+
+function toolBadge(text, tone) {
+  const badge = toolElement("small", "tool-badge", text);
+  if (tone) badge.dataset.tone = tone;
+  return badge;
+}
+
+function renderToolTabs() {
+  $("tab-control").textContent = observing() ? "旁观" : "操控";
+  for (const tab of toolTabs) {
+    const selected = state.toolTab === tab.dataset.toolTab;
+    tab.setAttribute("aria-selected", String(selected));
+    tab.tabIndex = selected ? 0 : -1;
+    $(tab.getAttribute("aria-controls")).hidden = !selected;
+  }
+  $("tasks-badge").textContent = String(state.tasks.length);
+  const running = anyRunning();
+  $("scripts-badge").textContent = running ? "运行中" : String(state.scripts.length);
+  if (running) $("tab-scripts").dataset.running = "true";
+  else delete $("tab-scripts").dataset.running;
+}
+
+function selectToolTab(name) {
+  if (!["control", "tasks", "scripts"].includes(name)) return;
+  state.toolTab = name;
+  try { localStorage.setItem("abolt.toolTab", name); } catch { /* Optional preference. */ }
+  renderToolTabs();
+  renderToolControls();
+  if (name === "tasks") void refreshTasks();
+  if (name === "scripts") {
+    void refreshScripts();
+    void refreshScriptRuns();
+  } else {
+    scheduleScriptRunsPoll();
+  }
+}
+
+function renderToolControls() {
+  const writable = canControl() && !state.taskBusy;
+  $("tasks-scope-note").textContent = observing()
+    ? `当前为 ${screenName(state.workspace)}只读旁观，可查看运行中应用；接管或切回${screenName(otherScreen())}后可执行切换与结束操作。`
+    : "点击「切换」可将应用拉到当前屏前台；另一块虚拟屏正在使用的应用不可抢占。";
+  $("tasks-refresh").disabled = !toolsActive() || !!state.tasksRequest || state.taskBusy;
+  $("tasks-clear").disabled = !writable || !state.tasks.some(t => t.workspace === state.workspace);
+  for (const button of $("tasks-list").querySelectorAll("button:not([data-locked])")) {
+    button.disabled = !writable;
+  }
+
+  const script = selectedScript();
+  const active = activeWebRun();
+  const editing = state.scriptSaving || state.scriptDeleting;
+  $("scripts-refresh").disabled = !toolsActive() || !!state.scriptsRequest || editing;
+  $("script-runs-refresh").disabled = !toolsActive() || !!state.scriptRunsRequest;
+  $("script-editor").hidden = !state.scriptEditorOpen;
+  $("script-new").disabled = editing;
+  for (const field of $("script-editor").querySelectorAll("button, textarea")) field.disabled = editing;
+  $("script-detail").hidden = !script && !active;
+  $("script-run").disabled = !script || !canControl() || !!active || state.scriptSubmitting || editing;
+  $("script-stop").hidden = !active;
+  $("script-stop").disabled = state.scriptStopping;
+  $("script-edit").disabled = !script || editing;
+  $("script-delete").disabled = !script || editing || state.scriptSubmitting || active?.script === script.name;
+}
+
+function refreshTasks() {
+  return readToolList("tasksRequest", "/api/tasks", result => {
+    state.tasks = result.tasks || [];
+    state.tasksLoaded = true;
+    renderTasksList();
+  }, "tasks-notice");
+}
+
+function onOtherVirtualScreen(task) {
+  return (task.workspace === "human" || task.workspace === "ai") && task.workspace !== state.workspace;
+}
+
+function renderTasksList() {
+  const list = $("tasks-list");
+  $("tasks-empty").hidden = !!state.tasks.length;
+  list.hidden = !state.tasks.length;
+  list.replaceChildren(...state.tasks.map(task => {
+    const otherVirtual = onOtherVirtualScreen(task);
+    const current = task.workspace === state.workspace;
+    const where = current ? "当前屏" : otherVirtual ? screenName(task.workspace) :
+      task.workspace === "primary" ? "主屏" : "其他屏";
+    const card = toolElement("div", "task-card");
+    const head = toolElement("div", "row wrap task-head");
+    head.append(toolElement("strong", "", task.label || task.package_name),
+      toolBadge(where, current ? "ok" : otherVirtual ? "warn" : ""));
+    if (task.visible) head.append(toolBadge("前台"));
+    const pkg = toolElement("div", "panel-meta", task.package_name);
+    pkg.title = task.top_activity || task.package_name;
+    const actions = toolElement("div", "row wrap task-actions");
+    function action(mode, text, locked) {
+      const button = toolElement("button", mode === "force" ? "danger-btn" : "", text);
+      button.type = "button";
+      if (locked) button.dataset.locked = "true";
+      button.disabled = locked || !canControl() || state.taskBusy;
+      button.addEventListener("click", () => void taskAction(mode, task));
+      actions.append(button);
+    }
+    action("focus", otherVirtual ? "另一屏使用中" : "切换", otherVirtual);
+    action("close", "关闭", otherVirtual);
+    action("force", task.protected ? "受保护" : "强停", otherVirtual || task.protected);
+    card.append(head, pkg, actions);
+    return card;
+  }));
+}
+
+async function taskAction(action, task) {
+  if (!canControl() || state.taskBusy || (task && onOtherVirtualScreen(task))) return;
+  const workspace = state.workspace;
+  const body = { workspace };
+  const label = task?.label || task?.package_name;
+  if (action === "clear") {
+    if (!state.tasks.some(t => t.workspace === workspace) ||
+        !window.confirm(`确定清空${screenName(workspace)}上的所有任务吗？`)) return;
+  } else {
+    if (action === "force" && (task.protected || !window.confirm(`确定强停「${label}」吗？未保存的内容可能丢失。`))) return;
+    body.task_id = task.task_id;
+    if (action !== "focus") body.mode = action;
+  }
+  const path = action === "force" ? "close" : action;
+  const result = await postTool(`/api/tasks/${path}`, body, "taskBusy", "tasks-notice");
+  if (!toolsActive()) return;
+  if (result) {
+    const messages = {
+      focus: `已将「${label}」切换到${screenName(workspace)}。`,
+      close: `已关闭「${label}」。`,
+      force: `已强停「${label}」。`,
+      clear: `已清理${screenName(workspace)}上的 ${result.removed} 个任务。`,
+    };
+    panelNotice("tasks-notice", messages[action], "ok");
+  }
+  cancelToolRead("tasksRequest");
+  void refreshTasks();
+  void refreshStatus();
+}
+
+function refreshScripts() {
+  return readToolList("scriptsRequest", "/api/scripts", result => {
+    const previous = selectedScript();
+    state.scripts = result.scripts || [];
+    state.scriptsLoaded = true;
+    renderScriptsList(previous);
+  });
 }
 
 function selectedScript() {
-  const name = $("script-select").value;
-  return state.scripts.find(script => script.name === name);
+  return state.scripts.find(script => script.name === state.selectedScriptName);
 }
 
-function renderScriptsList() {
-  const select = $("script-select");
-  const selected = selectedScript();
-  select.replaceChildren(...state.scripts.map(s => new Option(`${s.title || s.name} · ${s.steps?.length || 0} 步`, s.name)));
-  if (selected) select.value = selected.name;
-  $("scripts-body").hidden = !state.scripts.length;
+function renderScriptsList(previous) {
+  const list = $("scripts-list");
+  if (!selectedScript()) state.selectedScriptName = state.scripts[0]?.name || "";
+  list.hidden = !state.scripts.length;
   $("scripts-note").hidden = !!state.scripts.length;
-  renderSelectedScript();
+  list.replaceChildren(...state.scripts.map(script => {
+    const button = toolElement("button", "script-item");
+    button.type = "button";
+    button.dataset.name = script.name;
+    button.append(toolElement("strong", "", script.title || script.name),
+      toolBadge(`${script.steps?.length || 0} 步`),
+      toolElement("span", "panel-meta", script.description || script.name));
+    button.addEventListener("click", () => {
+      if (state.selectedScriptName === script.name) return;
+      state.selectedScriptName = script.name;
+      panelNotice("script-result");
+      renderSelectedScript();
+      renderToolControls();
+    });
+    return button;
+  }));
+  renderSelectedScript(previous);
 }
 
-function formatScriptStep(step, index) {
-  const parts = [`${index + 1}. ${step.op}`];
-  const target = step.component || step.url || step.uri || step.key || step.package_name || step.file_name;
-  if (target) parts.push(target);
-  if (step.query) parts.push(JSON.stringify(step.query));
-  if (step.text) parts.push(JSON.stringify(step.text));
-  if (step.op === "tap") parts.push(`(${step.x ?? 0}, ${step.y ?? 0})`);
-  if (step.op === "swipe") {
-    parts.push(`(${step.x1 ?? 0}, ${step.y1 ?? 0}) → (${step.x2 ?? 0}, ${step.y2 ?? 0}) ${step.duration_ms}ms`);
-  }
-  if (step.op === "sleep") parts.push(`${step.ms}ms`);
-  if (step.index) parts.push(`index=${step.index}`);
-  if (step.by_touch != null) parts.push(step.by_touch ? "触摸" : "无障碍");
-  if (step.timeout_sec) parts.push(`超时 ${step.timeout_sec}s`);
-  if (step.wait_ms != null) parts.push(`等待 ${step.wait_ms}ms`);
-  if (step.optional) parts.push("(可选)");
-  return parts.join(" ");
+function scriptTime(value) {
+  return value ? new Date(value).toLocaleString("zh-CN", { hour12: false }) : "";
 }
 
-function setScriptStepsExpanded(expanded) {
-  $("script-steps-view").hidden = !expanded;
-  $("script-steps-toggle").setAttribute("aria-expanded", String(expanded));
-  $("script-steps-toggle").textContent = expanded ? "收起步骤" : "查看步骤";
-}
-
-function renderSelectedScript() {
+function renderSelectedScript(previous) {
   const script = selectedScript();
+  for (const button of $("scripts-list").children) {
+    const selected = button.dataset.name === state.selectedScriptName;
+    button.classList.toggle("active", selected);
+    button.setAttribute("aria-pressed", String(selected));
+  }
+  $("script-detail-title").textContent = script?.title || script?.name || "";
+  $("script-detail-meta").textContent = [script?.name, scriptTime(script?.updated_at)].filter(Boolean).join(" · ");
   $("script-desc").textContent = script?.description || "";
   $("script-desc").hidden = !script?.description;
+  // Refreshing the list on tab changes should preserve an unchanged form.
+  if (previous && previous.name === script?.name && JSON.stringify(previous.params) === JSON.stringify(script.params)) return;
   const params = $("script-params");
   params.replaceChildren();
   params.hidden = !script?.params?.length;
@@ -1405,64 +1622,213 @@ function renderSelectedScript() {
     label.append(input);
     params.append(label);
   }
-  $("script-steps-view").textContent = (script?.steps || []).map(formatScriptStep).join("\n");
-  setScriptStepsExpanded(false);
-  if (!state.scriptRunning) showScriptResult();
+}
+
+const scriptTemplate = {
+  name: "open_site_demo",
+  title: "打开网页示例",
+  description: "打开指定网址并等待页面关键字出现",
+  params: [
+    { name: "url", description: "目标网址", default: "https://115.com", required: true },
+    { name: "keyword", description: "等待出现的关键字", default: "115", required: false },
+  ],
+  steps: [
+    { op: "open_url", url: "{{url}}" },
+    { op: "wait_for_text", query: "{{keyword}}", timeout_sec: 8, optional: true },
+  ],
+};
+
+function fillScriptJSON(value) {
+  $("script-json").value = JSON.stringify(value, null, 2);
+  panelNotice("script-editor-error");
+}
+
+function openScriptEditor(script) {
+  state.scriptEditorOpen = true;
+  $("script-editor-title").textContent = script ? `编辑脚本 · ${script.name}` : "新建脚本";
+  panelNotice("script-result");
+  panelNotice("script-editor-error");
+  if (script) {
+    const clean = { ...script };
+    delete clean.updated_at;
+    fillScriptJSON(clean);
+  } else if (!$("script-json").value.trim()) {
+    fillScriptJSON(scriptTemplate);
+  }
+  renderToolControls();
+  $("script-json").focus();
+}
+
+function closeScriptEditor() {
+  state.scriptEditorOpen = false;
+  $("script-editor").hidden = true;
+  $("script-json").value = "";
+  panelNotice("script-editor-error");
+}
+
+function formatScriptJSON() {
+  try {
+    fillScriptJSON(JSON.parse($("script-json").value));
+  } catch (error) {
+    panelNotice("script-editor-error", error.message, "error");
+  }
+}
+
+async function saveScript() {
+  let parsed;
+  try {
+    parsed = JSON.parse($("script-json").value);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("脚本 JSON 必须是一个对象。");
+  } catch (error) {
+    panelNotice("script-editor-error", error.message, "error");
+    return;
+  }
+  const res = await postTool("/api/scripts/save", { script: parsed }, "scriptSaving", "script-editor-error");
+  if (!res) return;
+  closeScriptEditor();
+  cancelToolRead("scriptsRequest");
+  state.selectedScriptName = res.script.name;
+  state.scripts = [res.script, ...state.scripts.filter(script => script.name !== res.script.name)];
+  renderScriptsList();
+  renderToolTabs();
+  panelNotice("script-result", `已保存脚本「${res.script.title || res.script.name}」`, "ok");
+  void refreshScripts();
+}
+
+async function deleteSelectedScript() {
+  const script = selectedScript();
+  if (!script || $("script-delete").disabled || !window.confirm(`确定删除脚本「${script.title || script.name}」吗？`)) return;
+  const res = await postTool("/api/scripts/delete", { name: script.name }, "scriptDeleting");
+  if (!res) return;
+  cancelToolRead("scriptsRequest");
+  state.scripts = state.scripts.filter(item => item.name !== script.name);
+  renderScriptsList();
+  renderToolTabs();
+  panelNotice("script-result", `已删除脚本「${script.title || script.name}」。`, "ok");
+  void refreshScripts();
+}
+
+function activeWebRun() {
+  return state.scriptRuns.find(r => r.status === "running" && r.actor === "web" && r.workspace_id === state.workspace);
+}
+
+function anyRunning() {
+  return state.scriptRuns.some(r => r.status === "running");
 }
 
 async function runSelectedScript() {
   const script = selectedScript();
-  if (!script || !canControl() || state.scriptRunning) return;
+  if (!script || !canControl() || activeWebRun() || $("script-run").disabled) return;
   const params = {};
   for (const input of $("script-params").querySelectorAll("input[data-param-name]")) {
     const name = input.dataset.paramName;
     if (input.required && input.value === "") {
-      showScriptResult(`请填写必填参数：${name}`, "error");
+      panelNotice("script-result", `请填写必填参数：${name}`, "error");
       input.focus();
       return;
     }
     params[name] = input.value;
   }
-  const session = scriptSession;
-  state.scriptRunning = true;
   clearGesture();
   resetTyping();
-  render();
-  showScriptResult(`正在当前屏执行脚本「${script.title || script.name}」…`);
-  try {
-    const res = await api("/api/scripts/run", { workspace: state.workspace, name: script.name, params }, { timeout: 68000 });
-    if (session !== scriptSession) return;
-    const progress = `${res.steps_completed}/${res.steps_total} 步`;
-    if (res.ok === true) {
-      const skipped = res.results?.filter(step => step.skipped).length || 0;
-      const note = skipped ? `，跳过 ${skipped} 个可选步骤` : "";
-      showScriptResult(`执行完成（${progress}${note}，耗时 ${(res.elapsed_ms / 1000).toFixed(1)}s）`, "ok");
-    } else {
-      showScriptResult(`第 ${res.failed_step} 步失败：${res.error || "执行未完成"}（已完成 ${progress}）`, "error");
-    }
-  } catch (error) {
-    if (session === scriptSession) scriptError(error);
-  } finally {
-    if (session === scriptSession) {
-      state.scriptRunning = false;
-      render();
-      void refreshStatus();
-    }
-  }
+  const res = await postTool("/api/scripts/run", {
+    workspace: state.workspace, name: script.name, params, async: true,
+  }, "scriptSubmitting");
+  if (!res) return;
+  // A GET started before the 202 must not discard the newly accepted run.
+  cancelToolRead("scriptRunsRequest");
+  state.selectedRunId = res.run_id;
+  state.scriptRuns = [res.run, ...state.scriptRuns.filter(r => r.run_id !== res.run_id)];
+  renderScriptRuns();
+  renderToolTabs();
+  renderToolControls();
+  scheduleScriptRunsPoll();
 }
 
-async function deleteSelectedScript() {
-  const script = selectedScript();
-  if (!script || state.scriptRunning || !window.confirm(`确定删除脚本「${script.title || script.name}」吗？`)) return;
-  const session = scriptSession;
-  try {
-    await api("/api/scripts/delete", { name: script.name });
-    if (session !== scriptSession) return;
-    state.scriptsRequest?.abort();
-    state.scriptsRequest = null;
-    if (await refreshScripts()) showScriptResult(`已删除脚本「${script.title || script.name}」。`, "ok");
-  } catch (error) {
-    if (session === scriptSession) scriptError(error);
+async function stopScript() {
+  const active = activeWebRun();
+  if (!active || state.scriptStopping) return;
+  const res = await postTool("/api/scripts/stop", {
+    run_id: active.run_id, workspace: state.workspace,
+  }, "scriptStopping");
+  if (!toolsActive()) return;
+  if (res) panelNotice("script-result", `已请求停止脚本「${active.title || active.script}」。`, "ok");
+  cancelToolRead("scriptRunsRequest");
+  void refreshScriptRuns();
+}
+
+function scheduleScriptRunsPoll() {
+  clearTimeout(state.scriptRunsTimer);
+  state.scriptRunsTimer = null;
+  if (!toolsActive() || !anyRunning() || state.scriptRunsRequest) return;
+  state.scriptRunsTimer = setTimeout(() => void refreshScriptRuns(), state.toolTab === "scripts" ? 600 : 2500);
+}
+
+async function refreshScriptRuns() {
+  if (!toolsActive() || state.scriptRunsRequest) return;
+  clearTimeout(state.scriptRunsTimer);
+  state.scriptRunsTimer = null;
+  const wasRunning = anyRunning();
+  await readToolList("scriptRunsRequest", "/api/scripts/runs", result => {
+    state.scriptRuns = result.runs || [];
+    if (!state.scriptRuns.some(r => r.run_id === state.selectedRunId)) {
+      state.selectedRunId = state.scriptRuns[0]?.run_id || "";
+    }
+    renderScriptRuns();
+    if (wasRunning && !anyRunning()) {
+      void refreshStatus();
+      if (state.toolTab === "tasks") void refreshTasks();
+    }
+  });
+  scheduleScriptRunsPoll();
+}
+
+const runStatuses = { running: "运行中", succeeded: "成功", failed: "失败", stopped: "已停止" };
+
+function renderScriptRuns() {
+  const select = $("script-run-select");
+  const rec = state.scriptRuns.find(r => r.run_id === state.selectedRunId);
+  $("script-runs-empty").hidden = !!rec;
+  $("script-runs-body").hidden = !rec;
+  // Leave an open native picker intact during progress updates.
+  for (const [index, run] of state.scriptRuns.entries()) {
+    const text = `${scriptTime(run.started_at)} · ${run.title || run.script} · ${runStatuses[run.status]}`;
+    let option = select.options[index];
+    if (!option) {
+      option = document.createElement("option");
+      select.append(option);
+    }
+    if (option.value !== run.run_id) option.value = run.run_id;
+    if (option.textContent !== text) option.textContent = text;
+  }
+  select.options.length = state.scriptRuns.length;
+  if (select.value !== state.selectedRunId) select.value = state.selectedRunId;
+  const summary = $("script-run-summary");
+  const log = $("script-run-log");
+  if (!rec) {
+    summary.replaceChildren();
+    log.textContent = "";
+    return;
+  }
+  const tone = { running: "warn", succeeded: "ok", failed: "error" }[rec.status];
+  summary.replaceChildren(toolBadge(runStatuses[rec.status], tone),
+    toolElement("span", "", `${rec.actor === "web" ? "人工" : "AI"} · ${screenName(rec.workspace_id)}`),
+    toolElement("span", "", `${rec.steps_completed}/${rec.steps_total} 步 · ${rec.elapsed_ms}ms`));
+  if (rec.top_activity) summary.append(toolElement("span", "panel-meta", rec.top_activity));
+  const lines = (rec.logs || []).map(item => {
+    const mark = item.ok ? "✓" : item.skipped ? "↷ 跳过" : "✕ 失败";
+    return `#${item.step} [${mark}] ${item.op} (${item.elapsed_ms}ms)` + (item.reason ? ` ${item.reason}` : "");
+  });
+  if (rec.status === "running" && rec.current_step > 0) {
+    lines.push(`#${rec.current_step} [▶ 执行中] ${rec.current_op}…`);
+  }
+  if (rec.error) lines.push(`错误: ${rec.error}`);
+  const text = lines.join("\n");
+  if (log.textContent !== text) {
+    const follow = log.dataset.runId !== rec.run_id || log.scrollHeight - log.scrollTop - log.clientHeight < 8;
+    log.dataset.runId = rec.run_id;
+    log.textContent = text;
+    if (follow) log.scrollTop = log.scrollHeight;
   }
 }
 
@@ -2060,6 +2426,7 @@ $("admin-tab").addEventListener("click", () => {
   if (!state.paired || state.changingOwner || state.view === "admin") return;
   exitFullscreen();
   state.view = "admin";
+  stopToolRequests();
   state.statusRequest?.abort();
   state.statusRequest = null;
   state.appsRequest?.abort();
@@ -2165,8 +2532,14 @@ $("companion-open").addEventListener("click", () => {
 });
 for (const button of workspaceButtons) button.addEventListener("click", () => {
   if (state.view === "screen" && state.workspace === button.dataset.ws) return;
+  const fromAdmin = state.view === "admin";
   leaveAdmin();
   state.workspace = button.dataset.ws;
+  panelNotice("tasks-notice");
+  renderTasksList();
+  if (fromAdmin) refreshToolData();
+  else if (state.toolTab === "tasks") void refreshTasks();
+  else if (state.toolTab === "scripts") void refreshScriptRuns();
   state.watchFallback = false;
   state.mode = savedModes[state.workspace];
   $("profile-name").value = "";
@@ -2189,6 +2562,7 @@ $("quick-orient").addEventListener("click", () => {
 });
 $("quick-keyboard").addEventListener("click", () => {
   if (!canPoint() || state.fullscreen) return;
+  if (state.toolTab !== "control") selectToolTab("control");
   typing.scrollIntoView({ behavior: "smooth", block: "center" });
   typing.focus({ preventScroll: true });
 });
@@ -2196,11 +2570,38 @@ $("launch").addEventListener("click", () => void control("launch", { value: $("a
 $("send").addEventListener("click", () => void control("text", { value: $("text").value }));
 $("app").addEventListener("change", render);
 $("refresh").addEventListener("click", () => void refreshApps());
+for (const [index, tab] of toolTabs.entries()) {
+  tab.addEventListener("click", () => selectToolTab(tab.dataset.toolTab));
+  tab.addEventListener("keydown", event => {
+    const count = toolTabs.length;
+    const next = { ArrowLeft: (index + count - 1) % count, ArrowRight: (index + 1) % count,
+      Home: 0, End: count - 1 }[event.key];
+    if (next == null) return;
+    event.preventDefault();
+    toolTabs[next].focus();
+    selectToolTab(toolTabs[next].dataset.toolTab);
+  });
+}
+$("tasks-refresh").addEventListener("click", () => {
+  panelNotice("tasks-notice");
+  void refreshTasks();
+});
+$("tasks-clear").addEventListener("click", () => void taskAction("clear"));
 $("scripts-refresh").addEventListener("click", () => void refreshScripts());
-$("script-select").addEventListener("change", renderSelectedScript);
-$("script-steps-toggle").addEventListener("click", () => setScriptStepsExpanded($("script-steps-view").hidden));
+$("script-new").addEventListener("click", () => openScriptEditor());
+$("script-template").addEventListener("click", () => fillScriptJSON(scriptTemplate));
+$("script-format").addEventListener("click", formatScriptJSON);
+$("script-save").addEventListener("click", saveScript);
+$("script-editor-cancel").addEventListener("click", closeScriptEditor);
+$("script-edit").addEventListener("click", () => openScriptEditor(selectedScript()));
 $("script-run").addEventListener("click", runSelectedScript);
+$("script-stop").addEventListener("click", stopScript);
 $("script-delete").addEventListener("click", deleteSelectedScript);
+$("script-runs-refresh").addEventListener("click", () => void refreshScriptRuns());
+$("script-run-select").addEventListener("change", () => {
+  state.selectedRunId = $("script-run-select").value;
+  renderScriptRuns();
+});
 $("owner-button").addEventListener("click", changeOwner);
 $("wake-device").addEventListener("click", async () => {
   if (!state.paired || state.waking) return;
@@ -2235,10 +2636,10 @@ async function startPaired() {
   state.watchFallback = false;
   state.attempts = 0;
   render();
+  refreshToolData();
   await refreshStatus();
   if (!state.paired || state.suspended) return;
   if (state.statusFresh && !deviceRestriction() && !state.appsLoaded) void refreshApps();
-  if (!state.scriptsLoaded) void refreshScripts();
   void connect();
 }
 
@@ -2263,6 +2664,7 @@ $("token-form").addEventListener("submit", async (event) => {
 
 function suspend() {
   state.suspended = true;
+  stopToolRequests();
   state.statusFresh = false;
   state.statusError = null;
   state.statusRequest?.abort();
@@ -2279,6 +2681,7 @@ function resume() {
     return;
   }
   if (state.paired) {
+    refreshToolData();
     void refreshStatus().then(() => { if (!useStaticPreview() && !state.peer && !state.ref && !state.retry) void connect(); });
   }
 }
@@ -2326,7 +2729,11 @@ async function boot() {
   try {
     if (!window.isSecureContext || !window.crypto?.getRandomValues) throw new APIError("请使用手机输出的 HTTPS 地址访问，并核对、信任其证书。");
     state.tab = randomID();
-    try { if (localStorage.getItem("abolt.workspace") === "ai") state.workspace = "ai"; } catch { /* Optional preference. */ }
+    try {
+      if (localStorage.getItem("abolt.workspace") === "ai") state.workspace = "ai";
+      const tab = localStorage.getItem("abolt.toolTab");
+      if (["control", "tasks", "scripts"].includes(tab)) state.toolTab = tab;
+    } catch { /* Optional preference. */ }
     state.mode = savedModes[state.workspace];
     selectVideo(savedVideo[state.workspace]);
     const session = await api("/api/session");

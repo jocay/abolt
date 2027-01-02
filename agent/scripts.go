@@ -32,6 +32,7 @@ const (
 var (
 	errScriptsUnavailable = errors.New("script store unavailable")
 	errScriptNotFound     = errors.New("script not found")
+	errScriptPersist      = errors.New("could not persist scripts")
 	scriptNamePattern     = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,48}$`)
 	paramNamePattern      = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_]{0,31}$`)
 	placeholderPattern    = regexp.MustCompile(`\{\{([a-zA-Z][a-zA-Z0-9_]{0,31})\}\}`)
@@ -166,7 +167,7 @@ func (store *scriptStore) commit(defs map[string]scriptDef) error {
 		return errors.New("script store exceeds 256 KiB")
 	}
 	if err := storeState(store.file, data); err != nil {
-		return errors.New("could not persist scripts")
+		return errScriptPersist
 	}
 	store.defs = defs
 	return nil
@@ -477,14 +478,225 @@ type scriptStepResult struct {
 	Detail    map[string]any `json:"detail"`
 }
 
+type scriptRunRecord struct {
+	RunID          string             `json:"run_id"`
+	Actor          string             `json:"actor"`
+	Script         string             `json:"script"`
+	Title          string             `json:"title,omitempty"`
+	WorkspaceID    string             `json:"workspace_id"`
+	Status         string             `json:"status"`
+	CurrentStep    int                `json:"current_step,omitempty"`
+	CurrentOp      string             `json:"current_op,omitempty"`
+	StepsTotal     int                `json:"steps_total"`
+	StepsCompleted int                `json:"steps_completed"`
+	FailedStep     int                `json:"failed_step,omitempty"`
+	Error          string             `json:"error,omitempty"`
+	StartedAt      string             `json:"started_at"`
+	FinishedAt     string             `json:"finished_at,omitempty"`
+	ElapsedMS      int64              `json:"elapsed_ms"`
+	TopActivity    *string            `json:"top_activity"`
+	Logs           []scriptStepResult `json:"logs"`
+}
+
+type trackedScriptRun struct {
+	scriptRunRecord
+	startedAt time.Time
+}
+
+type scriptRunControl struct {
+	id, workspace, actor string
+	stopRequested        bool
+}
+
+type scriptRunTracker struct {
+	mu      sync.Mutex
+	records []*trackedScriptRun
+	// A long run can outlive its history slot while the other screen runs short scripts.
+	active    []scriptRunControl
+	activeWeb map[string]context.CancelFunc
+}
+
+func (s *console) scriptRuns() *scriptRunTracker {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.runs == nil {
+		s.runs = &scriptRunTracker{}
+	}
+	return s.runs
+}
+
+func (t *scriptRunTracker) start(actor, ws string, def scriptDef, cancel context.CancelFunc) scriptRunRecord {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	id, _ := randomHex(8)
+	now := time.Now().UTC()
+	rec := scriptRunRecord{
+		RunID: id, Actor: actor, Script: def.Name, Title: def.Title, WorkspaceID: ws,
+		Status: "running", StepsTotal: len(def.Steps), StartedAt: now.Format(time.RFC3339),
+		Logs: []scriptStepResult{},
+	}
+	t.active = slices.Insert(t.active, 0, scriptRunControl{id: id, workspace: ws, actor: actor})
+	if actor == "web" && cancel != nil {
+		if t.activeWeb == nil {
+			t.activeWeb = make(map[string]context.CancelFunc)
+		}
+		t.activeWeb[id] = cancel
+	}
+	const limit = 12
+	if len(t.records) == limit {
+		t.records = t.records[:limit-1]
+	}
+	t.records = slices.Insert(t.records, 0, &trackedScriptRun{rec, now})
+	return rec
+}
+
+func (t *scriptRunTracker) runningLocked(id string) *trackedScriptRun {
+	for _, rec := range t.records {
+		if rec.RunID == id && rec.Status == "running" {
+			return rec
+		}
+	}
+	return nil
+}
+
+func (t *scriptRunTracker) stepStart(runID string, step int, op string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if rec := t.runningLocked(runID); rec != nil {
+		rec.CurrentStep, rec.CurrentOp = step, op
+		rec.ElapsedMS = time.Since(rec.startedAt).Milliseconds()
+	}
+}
+
+func (t *scriptRunTracker) stepDone(runID string, item scriptStepResult) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if rec := t.runningLocked(runID); rec != nil {
+		rec.Logs = append(rec.Logs, item)
+		if item.OK {
+			rec.StepsCompleted++
+		}
+		rec.ElapsedMS = time.Since(rec.startedAt).Milliseconds()
+	}
+}
+
+func (t *scriptRunTracker) finish(runID string, status string, res scriptRunResult, errMsg string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for i, active := range t.active {
+		if active.id == runID {
+			if active.stopRequested {
+				status = "stopped"
+			}
+			t.active = slices.Delete(t.active, i, i+1)
+			break
+		}
+	}
+	delete(t.activeWeb, runID)
+	rec := t.runningLocked(runID)
+	if rec == nil {
+		return
+	}
+	now := time.Now().UTC()
+	rec.CurrentStep, rec.CurrentOp = 0, ""
+	rec.Status, rec.FinishedAt = status, now.Format(time.RFC3339)
+	rec.ElapsedMS = now.Sub(rec.startedAt).Milliseconds()
+	rec.TopActivity, rec.FailedStep, rec.Error = res.TopActivity, res.FailedStep, errMsg
+	if rec.Error == "" {
+		rec.Error = res.Error
+	}
+	// Cancellation may return an empty result after some steps were already logged.
+	if len(res.Results) > len(rec.Logs) {
+		rec.Logs = append(rec.Logs, res.Results[len(rec.Logs):]...)
+	}
+	rec.StepsCompleted = max(rec.StepsCompleted, res.StepsCompleted)
+}
+
+func (t *scriptRunTracker) complete(runID string, run scriptRunResult, err error) {
+	status, message := "failed", run.Error
+	if err != nil {
+		message = err.Error()
+		if errors.Is(err, context.Canceled) || errors.Is(err, errHeld) {
+			status = "stopped"
+		}
+	} else if run.OK {
+		status = "succeeded"
+	}
+	t.finish(runID, status, run, message)
+}
+
+func (t *scriptRunTracker) stopWeb(runID, ws string) (string, string, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for i, active := range t.active {
+		if (runID != "" && active.id != runID) || (runID == "" && active.workspace != ws) {
+			continue
+		}
+		cancel := t.activeWeb[active.id]
+		if cancel == nil {
+			return active.id, active.actor, false
+		}
+		if !active.stopRequested {
+			t.active[i].stopRequested = true
+			cancel()
+		}
+		return active.id, active.actor, true
+	}
+	return "", "", false
+}
+
+// Bridge details may contain nested JSON objects and arrays.
+func cloneScriptDetail(value any) any {
+	switch v := value.(type) {
+	case map[string]any:
+		out := maps.Clone(v)
+		for key, item := range v {
+			out[key] = cloneScriptDetail(item)
+		}
+		return out
+	case []any:
+		out := slices.Clone(v)
+		for i, item := range v {
+			out[i] = cloneScriptDetail(item)
+		}
+		return out
+	default:
+		return value
+	}
+}
+
+func (t *scriptRunTracker) list() []scriptRunRecord {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	out := make([]scriptRunRecord, len(t.records))
+	for i, run := range t.records {
+		rec := run.scriptRunRecord
+		if rec.Status == "running" {
+			rec.ElapsedMS = time.Since(run.startedAt).Milliseconds()
+		}
+		if rec.TopActivity != nil {
+			top := *rec.TopActivity
+			rec.TopActivity = &top
+		}
+		rec.Logs = slices.Clone(rec.Logs)
+		for j, item := range rec.Logs {
+			rec.Logs[j].Detail = cloneScriptDetail(item.Detail).(map[string]any)
+		}
+		out[i] = rec
+	}
+	return out
+}
+
 type scriptBridge interface {
 	call(context.Context, ...string) ([]byte, error)
 	observe(context.Context, string, string, bool, string, string, string) ([]byte, string, []byte, string, error)
 }
 
 type scriptRunner struct {
-	bridge     scriptBridge
-	waitStable func(context.Context, string, time.Duration, *uint64) (string, *string, bool)
+	bridge      scriptBridge
+	waitStable  func(context.Context, string, time.Duration, *uint64) (string, *string, bool)
+	onStepStart func(step int, op string)
+	onStepDone  func(item scriptStepResult)
 }
 
 type manualScriptBridge struct{ bridge }
@@ -509,17 +721,36 @@ func (b manualScriptBridge) observe(ctx context.Context, ws, mode string, readOn
 	return b.bridge.observe(ctx, ws, mode, true, filter, query, imageFormat)
 }
 
-func (s *console) executeScript(ctx context.Context, ws string, def scriptDef, params map[string]string, checkGuard func() error) (scriptRunResult, error) {
-	runner := scriptRunner{bridge: s.bridge, waitStable: s.waitStable}
-	return runner.executeScript(ctx, ws, def, params, checkGuard)
+func (s *console) executeScript(ctx context.Context, rec scriptRunRecord, steps []scriptStep, checkGuard func() error, b scriptBridge) (scriptRunResult, error) {
+	runs := s.scriptRuns()
+	runner := scriptRunner{
+		bridge: b, waitStable: s.waitStable,
+		onStepStart: func(step int, op string) { runs.stepStart(rec.RunID, step, op) },
+		onStepDone:  func(item scriptStepResult) { runs.stepDone(rec.RunID, item) },
+	}
+	return runner.executeSteps(ctx, rec.WorkspaceID, rec.Script, steps, checkGuard)
 }
 
-func (s *console) executeManualScript(ctx context.Context, ws string, def scriptDef, params map[string]string, checkGuard func() error) (scriptRunResult, error) {
-	runner := scriptRunner{bridge: manualScriptBridge{s.bridge}, waitStable: s.waitStable}
-	return runner.executeScript(ctx, ws, def, params, checkGuard)
+func (s *console) executeManualScript(ctx context.Context, rec scriptRunRecord, steps []scriptStep, checkGuard func() error) (scriptRunResult, error) {
+	return s.executeScript(ctx, rec, steps, checkGuard, manualScriptBridge{s.bridge})
 }
 
 func (r scriptRunner) executeScript(ctx context.Context, ws string, def scriptDef, params map[string]string, checkGuard func() error) (scriptRunResult, error) {
+	if err := ctx.Err(); err != nil {
+		return scriptRunResult{}, err
+	}
+	if err := checkGuard(); err != nil {
+		return scriptRunResult{}, err
+	}
+	steps, err := prepareSteps(def, params)
+	if err != nil {
+		return scriptRunResult{}, err
+	}
+	return r.executeSteps(ctx, ws, def.Name, steps, checkGuard)
+}
+
+// Web and MCP preflight before publishing a run. Execute that exact set of steps.
+func (r scriptRunner) executeSteps(ctx context.Context, ws, name string, steps []scriptStep, checkGuard func() error) (scriptRunResult, error) {
 	start := time.Now()
 	guard := func() error {
 		if err := ctx.Err(); err != nil {
@@ -527,17 +758,13 @@ func (r scriptRunner) executeScript(ctx context.Context, ws string, def scriptDe
 		}
 		return checkGuard()
 	}
-	if err := guard(); err != nil {
-		return scriptRunResult{}, err
-	}
-	steps, err := prepareSteps(def, params)
-	if err != nil {
-		return scriptRunResult{}, err
-	}
-	run := scriptRunResult{Script: def.Name, WorkspaceID: ws, OK: true, StepsTotal: len(steps), ObserveAgain: true}
+	run := scriptRunResult{Script: name, WorkspaceID: ws, OK: true, StepsTotal: len(steps), ObserveAgain: true}
 	for i, step := range steps {
 		if err := guard(); err != nil {
 			return scriptRunResult{}, err
+		}
+		if r.onStepStart != nil {
+			r.onStepStart(i+1, step.Op)
 		}
 		begin := time.Now()
 		detail, stepErr := r.runStep(ctx, ws, step)
@@ -559,6 +786,9 @@ func (r scriptRunner) executeScript(ctx context.Context, ws string, def scriptDe
 			}
 		}
 		run.Results = append(run.Results, item)
+		if r.onStepDone != nil {
+			r.onStepDone(item)
+		}
 		if !run.OK {
 			break
 		}
@@ -790,8 +1020,7 @@ func (s *console) scriptGuard(w http.ResponseWriter, r *http.Request) bool {
 }
 
 func (s *console) listScriptsHTTP(w http.ResponseWriter, r *http.Request) {
-	if origins := r.Header.Values("Origin"); len(origins) > 0 && (len(origins) != 1 || !s.trustedOrigin(origins[0])) {
-		writeError(w, 403, "Invalid origin")
+	if !s.checkReadOrigin(w, r) {
 		return
 	}
 	s.mu.Lock()
@@ -806,6 +1035,78 @@ func (s *console) listScriptsHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 	if allowed {
 		writeJSON(w, 200, map[string]any{"scripts": defs})
+	}
+}
+
+func (s *console) saveScriptHTTP(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Script *scriptDef `json:"script"`
+	}
+	if !readJSON(w, r, 64<<10, &req) {
+		return
+	}
+	s.mu.Lock()
+	allowed := s.scriptGuard(w, r)
+	s.mu.Unlock()
+	if !allowed {
+		return
+	}
+	if req.Script == nil {
+		writeError(w, 400, "Script is required")
+		return
+	}
+	saved, err := s.scripts.save(*req.Script)
+	if err != nil {
+		status := 400
+		if errors.Is(err, errScriptPersist) {
+			status = 503
+		}
+		writeError(w, status, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"saved": true, "script": saved})
+}
+
+func (s *console) listScriptRunsHTTP(w http.ResponseWriter, r *http.Request) {
+	if !s.checkReadOrigin(w, r) {
+		return
+	}
+	s.mu.Lock()
+	allowed := s.guard(w, r)
+	s.mu.Unlock()
+	if allowed {
+		writeJSON(w, 200, map[string]any{"runs": s.scriptRuns().list()})
+	}
+}
+
+func (s *console) stopScriptHTTP(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		RunID     string `json:"run_id"`
+		Workspace string `json:"workspace"`
+	}
+	if !readJSON(w, r, 512, &req) {
+		return
+	}
+	runs := s.scriptRuns()
+	s.mu.Lock()
+	if !s.guard(w, r) {
+		s.mu.Unlock()
+		return
+	}
+	if req.RunID == "" && !workspaceID(req.Workspace) {
+		s.mu.Unlock()
+		writeError(w, 400, "Provide a run_id or workspace")
+		return
+	}
+	id, actor, stopped := runs.stopWeb(req.RunID, req.Workspace)
+	s.mu.Unlock()
+	switch {
+	case actor == "mcp":
+		writeError(w, 409, "Take over this screen to stop an AI script")
+	case stopped:
+		writeJSON(w, 200, map[string]any{"stopped": true, "run_id": id})
+	default:
+		writeError(w, 404, "No running web script found")
 	}
 }
 
@@ -843,6 +1144,7 @@ func (s *console) runScriptHTTP(w http.ResponseWriter, r *http.Request) {
 		Name       string            `json:"name"`
 		Params     map[string]string `json:"params,omitempty"`
 		TimeoutSec *int              `json:"timeout_sec,omitempty"`
+		Async      bool              `json:"async,omitempty"`
 	}
 	if !readJSON(w, r, 16<<10, &req) {
 		return
@@ -869,43 +1171,85 @@ func (s *console) runScriptHTTP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 409, "Workspace is busy")
 		return
 	}
-	defer a.ops.Unlock()
+	revision := a.revision
+	s.mu.Unlock()
+
+	// Fetch and validate the complete script before accepting a background run.
+	def, ok := s.scripts.get(req.Name)
+	if !ok {
+		a.ops.Unlock()
+		writeError(w, 404, errScriptNotFound.Error())
+		return
+	}
+	steps, err := prepareSteps(def, req.Params)
+	if err != nil {
+		a.ops.Unlock()
+		writeError(w, 400, err.Error())
+		return
+	}
+
+	runs := s.scriptRuns()
+	s.mu.Lock()
+	if !s.guard(w, r) {
+		s.mu.Unlock()
+		a.ops.Unlock()
+		return
+	}
+	if a.revision != revision || !a.manual || a.switching {
+		s.mu.Unlock()
+		a.ops.Unlock()
+		writeError(w, 409, "Take over this screen to run a script")
+		return
+	}
+	sessionToken := s.token
 	deadline := time.Now().Add(timeout)
 	if s.tokenExpiry.Before(deadline) {
 		deadline = s.tokenExpiry
 	}
-	ctx, cancel := context.WithDeadline(r.Context(), deadline)
+	parent := s.ctx
+	if !req.Async {
+		parent = r.Context()
+	} else if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithDeadline(parent, deadline)
 	a.cancel = cancel
 	if s.webScripts == nil {
 		s.webScripts = make(map[*workspaceState]bool)
 	}
 	s.webScripts[a] = true
 	a.snapshot = ""
-	revision := a.revision
+	rec := runs.start("web", req.Workspace, def, cancel)
 	s.mu.Unlock()
-	defer func() {
-		cancel()
-		s.mu.Lock()
-		delete(s.webScripts, a)
-		a.cancel = nil
-		s.mu.Unlock()
-	}()
 
-	def, ok := s.scripts.get(req.Name)
-	if !ok {
-		writeError(w, 404, errScriptNotFound.Error())
-		return
-	}
+	// The background path must not retain the request or its context after HTTP 202.
 	guard := func() error {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		if !s.authorized(r) || a.revision != revision || !a.manual || a.switching {
+		if s.token != sessionToken || !time.Now().Before(s.tokenExpiry) || a.revision != revision || !a.manual || a.switching {
 			return errHeld
 		}
 		return ctx.Err()
 	}
-	run, err := s.executeManualScript(ctx, req.Workspace, def, req.Params, guard)
-	log.Printf("audit actor=web workspace=%s action=run_script ok=%t", req.Workspace, err == nil && run.OK)
+	execute := func() (run scriptRunResult, err error) {
+		defer func() {
+			cancel()
+			s.mu.Lock()
+			delete(s.webScripts, a)
+			a.cancel = nil
+			a.ops.Unlock()
+			runs.complete(rec.RunID, run, err)
+			s.mu.Unlock()
+			log.Printf("audit actor=web workspace=%s action=run_script ok=%t", req.Workspace, err == nil && run.OK)
+		}()
+		return s.executeManualScript(ctx, rec, steps, guard)
+	}
+	if req.Async {
+		go execute()
+		writeJSON(w, http.StatusAccepted, map[string]any{"accepted": true, "run_id": rec.RunID, "run": rec})
+		return
+	}
+	run, err := execute()
 	s.mu.Lock()
 	allowed := s.guard(w, r)
 	s.mu.Unlock()

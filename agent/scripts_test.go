@@ -380,32 +380,44 @@ func TestScriptPreflightAndSanitizedFailure(t *testing.T) {
 	}
 }
 
+const scriptTestOrigin = "https://127.0.0.1:8443"
+
+func scriptTestRequest(t *testing.T, handler http.Handler, path, body string, paired bool, want int, origins ...string) string {
+	t.Helper()
+	method := "POST"
+	if body == "" {
+		method = "GET"
+	}
+	// Like net/http, cancel the request context as soon as the handler returns.
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	req := httptest.NewRequestWithContext(ctx, method, scriptTestOrigin+path, strings.NewReader(body))
+	for _, from := range origins {
+		if from != "" {
+			req.Header.Add("Origin", from)
+		}
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if paired {
+		req.AddCookie(&http.Cookie{Name: cookieName, Value: "paired"})
+	}
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != want {
+		t.Fatalf("%s: got %d want %d: %s", path, w.Code, want, w.Body.String())
+	}
+	return w.Body.String()
+}
+
 func TestScriptsHTTP(t *testing.T) {
 	store := testScriptStore(t, t.TempDir())
 	s := &console{address: "127.0.0.1:8443", screens: &workspaces{human: workspaceState{manual: true}},
 		token: "paired", tokenExpiry: time.Now().Add(time.Hour)}
 	handler := s.routes()
-	const origin = "https://127.0.0.1:8443"
+	const origin = scriptTestOrigin
 	request := func(path, body string, paired bool, from string, want int) string {
 		t.Helper()
-		method := "POST"
-		if path == "" {
-			method = "GET"
-		}
-		req := httptest.NewRequest(method, origin+"/api/scripts"+path, strings.NewReader(body))
-		if from != "" {
-			req.Header.Set("Origin", from)
-		}
-		req.Header.Set("Content-Type", "application/json")
-		if paired {
-			req.AddCookie(&http.Cookie{Name: cookieName, Value: s.token})
-		}
-		w := httptest.NewRecorder()
-		handler.ServeHTTP(w, req)
-		if w.Code != want {
-			t.Fatalf("%s: got %d want %d: %s", path, w.Code, want, w.Body.String())
-		}
-		return w.Body.String()
+		return scriptTestRequest(t, handler, "/api/scripts"+path, body, paired, want, from)
 	}
 	const del = `{"name":"demo"}`
 	const run = `{"name":"demo","workspace":"human"}`
@@ -447,6 +459,9 @@ func TestScriptsHTTP(t *testing.T) {
 	if body := request("/run", run, true, origin, 200); !strings.Contains(body, `"steps_completed":1`) {
 		t.Fatal(body)
 	}
+	if runs := scriptTestRuns(t, handler); len(runs) != 1 || runs[0].Actor != "web" || runs[0].Status != "succeeded" || len(runs[0].Logs) != 1 {
+		t.Fatal("missing synchronous history", runs)
+	}
 	if body := request("/delete", del, true, origin, 200); !strings.Contains(body, `"deleted":true`) {
 		t.Fatal(body)
 	}
@@ -455,6 +470,251 @@ func TestScriptsHTTP(t *testing.T) {
 	if body := request("", "", true, "", 200); strings.TrimSpace(body) != `{"scripts":[]}` {
 		t.Fatal(body)
 	}
+}
+
+func TestTasksHTTP(t *testing.T) {
+	s := &console{address: "127.0.0.1:8443", token: "paired", tokenExpiry: time.Now().Add(time.Hour),
+		screens: &workspaces{human: workspaceState{manual: true, switching: true}}}
+	handler := s.routes()
+	scriptTestRequest(t, handler, "/api/tasks", "", false, 401)
+	scriptTestRequest(t, handler, "/api/tasks", "", true, 403, "https://other.invalid")
+	scriptTestRequest(t, handler, "/api/tasks", "", true, 403, scriptTestOrigin, scriptTestOrigin)
+	for _, tc := range []struct {
+		action, body, message string
+		invalid               []string
+	}{
+		{"focus", `{"workspace":"ai","task_id":1}`, "switch tasks", []string{
+			`{"workspace":"other","task_id":1}`, `{"workspace":"ai","task_id":0}`, `{"workspace":"ai","task_id":-1}`,
+		}},
+		{"close", `{"workspace":"ai","task_id":2,"mode":"force"}`, "close tasks", []string{
+			`{"workspace":"other","task_id":1,"mode":"close"}`, `{"workspace":"ai","task_id":0,"mode":"close"}`,
+			`{"workspace":"ai","task_id":1}`, `{"workspace":"ai","task_id":1,"mode":"other"}`,
+		}},
+		{"clear", `{"workspace":"ai"}`, "clear tasks", []string{`{"workspace":"other"}`, `{"workspace":"ai","task_id":1}`}},
+	} {
+		path := "/api/tasks/" + tc.action
+		scriptTestRequest(t, handler, path, tc.body, false, 401, scriptTestOrigin)
+		scriptTestRequest(t, handler, path, tc.body, true, 403, "https://other.invalid")
+		for _, body := range tc.invalid {
+			scriptTestRequest(t, handler, path, body, true, 400, scriptTestOrigin)
+		}
+		for _, body := range []string{tc.body, strings.Replace(tc.body, `"ai"`, `"human"`, 1)} {
+			msg := scriptTestRequest(t, handler, path, body, true, 409, scriptTestOrigin)
+			if !strings.Contains(msg, "Take over this screen to "+tc.message) {
+				t.Fatal(msg)
+			}
+		}
+	}
+	scriptTestRequest(t, handler, "/api/tasks/close", `{"workspace":"ai","task_id":1,"mode":"close"}`, true, 409, scriptTestOrigin)
+}
+
+func TestScriptRunTracker(t *testing.T) {
+	runs := (&console{}).scriptRuns()
+	def := scriptDef{Name: "demo", Steps: []scriptStep{{Op: "sleep", MS: 1}, {Op: "key", Key: "home"}}}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	old := runs.start("web", "human", def, cancel)
+	for i := 0; i < 12; i++ {
+		def.Name = strconv.Itoa(i)
+		rec := runs.start("mcp", "ai", def, nil)
+		top := "app/.Top"
+		first := scriptStepResult{Step: 1, Op: "sleep", OK: true, Detail: map[string]any{"nested": []any{map[string]any{"v": 1}}}}
+		runs.stepDone(rec.RunID, first)
+		runs.stepStart(rec.RunID, 2, "key")
+		runs.finish(rec.RunID, "failed", scriptRunResult{TopActivity: &top, StepsCompleted: 1, FailedStep: 2, Error: "failure",
+			Results: []scriptStepResult{first, {Step: 2, Op: "key", Reason: "failure"}}}, "")
+	}
+	history := runs.list()
+	if len(history) != 12 || history[0].Script != "11" || history[11].Script != "0" || history[0].FailedStep != 2 ||
+		history[0].Status != "failed" || history[0].Error != "failure" || len(history[0].Logs) != 2 || history[0].CurrentOp != "" {
+		t.Fatal("incorrect history", history)
+	}
+	*history[0].TopActivity = "changed"
+	history[0].Logs[0].Detail["nested"].([]any)[0].(map[string]any)["v"] = 2
+	history[0].Logs[1].Reason = "changed"
+	if got := runs.list()[0]; *got.TopActivity != "app/.Top" || got.Logs[0].Detail["nested"].([]any)[0].(map[string]any)["v"] != 1 ||
+		got.Logs[1].Reason != "failure" {
+		t.Fatal("history was not a deep copy", got)
+	}
+	if id, _, ok := runs.stopWeb("", "human"); !ok || id != old.RunID || ctx.Err() == nil {
+		t.Fatal("evicting history disabled cancellation")
+	}
+	runs.finish(old.RunID, "stopped", scriptRunResult{}, "")
+	if _, _, ok := runs.stopWeb(old.RunID, ""); ok {
+		t.Fatal("active cancellation survived finish")
+	}
+	ai := runs.start("mcp", "ai", def, nil)
+	for i := 0; i < 12; i++ {
+		short := runs.start("web", "human", def, nil)
+		runs.finish(short.RunID, "succeeded", scriptRunResult{OK: true}, "")
+	}
+	if id, actor, stopped := runs.stopWeb(ai.RunID, ""); id != ai.RunID || actor != "mcp" || stopped {
+		t.Fatal("evicting history lost MCP ownership")
+	}
+	runs.finish(ai.RunID, "stopped", scriptRunResult{}, "")
+}
+
+func TestSaveScriptHTTP(t *testing.T) {
+	dir := t.TempDir()
+	s := &console{address: "127.0.0.1:8443", screens: &workspaces{}, token: "paired", tokenExpiry: time.Now().Add(time.Hour)}
+	handler := s.routes()
+	const path = "/api/scripts/save"
+	const body = `{"script":{"name":"demo","title":"Demo","steps":[{"op":"sleep","ms":10}]}}`
+	scriptTestRequest(t, handler, path, body, false, 401, scriptTestOrigin)
+	scriptTestRequest(t, handler, path, body, true, 403, "https://other.invalid")
+	scriptTestRequest(t, handler, path, body, true, 403)
+	scriptTestRequest(t, handler, path, body, true, 503, scriptTestOrigin)
+	s.scripts = testScriptStore(t, dir)
+	for _, bad := range []string{`{}`, `{"script":null}`, `{"script":{"name":"demo","steps":[{"op":"bad"}]}}`, body + strings.Repeat(" ", 64<<10)} {
+		scriptTestRequest(t, handler, path, bad, true, 400, scriptTestOrigin)
+	}
+	var saved struct {
+		Saved  bool      `json:"saved"`
+		Script scriptDef `json:"script"`
+	}
+	response := scriptTestRequest(t, handler, path, body, true, 200, scriptTestOrigin)
+	if json.Unmarshal([]byte(response), &saved) != nil || !saved.Saved || saved.Script.Name != "demo" || saved.Script.UpdatedAt == "" {
+		t.Fatal(response)
+	}
+	s.scripts.close()
+	scriptTestRequest(t, handler, path, body, true, 503, scriptTestOrigin)
+	s.scripts = testScriptStore(t, dir)
+	var list struct {
+		Scripts []scriptDef `json:"scripts"`
+	}
+	response = scriptTestRequest(t, handler, "/api/scripts", "", true, 200)
+	if json.Unmarshal([]byte(response), &list) != nil || len(list.Scripts) != 1 || list.Scripts[0].Name != "demo" ||
+		list.Scripts[0].Title != "Demo" || len(list.Scripts[0].Steps) != 1 || list.Scripts[0].Steps[0].MS != 10 {
+		t.Fatal("saved script missing after reopening store", response)
+	}
+}
+
+func scriptTestRuns(t *testing.T, handler http.Handler) []scriptRunRecord {
+	t.Helper()
+	var list struct {
+		Runs []scriptRunRecord `json:"runs"`
+	}
+	body := scriptTestRequest(t, handler, "/api/scripts/runs", "", true, 200)
+	if json.Unmarshal([]byte(body), &list) != nil || list.Runs == nil {
+		t.Fatal("invalid run history", body)
+	}
+	return list.Runs
+}
+
+func TestAsyncScriptsHTTP(t *testing.T) {
+	store := testScriptStore(t, t.TempDir())
+	for _, def := range []scriptDef{
+		{Name: "demo", Title: "Demo", Steps: []scriptStep{{Op: "sleep", MS: 10}, {Op: "sleep", MS: 20}}},
+		{Name: "slow", Steps: []scriptStep{{Op: "sleep", MS: 30000}}},
+		{Name: "template", Params: []scriptParam{{Name: "key", Required: true}}, Steps: []scriptStep{{Op: "key", Key: "{{key}}"}}},
+	} {
+		if _, err := store.save(def); err != nil {
+			t.Fatal(err)
+		}
+	}
+	synctest.Test(t, func(t *testing.T) {
+		s := &console{address: "127.0.0.1:8443", scripts: store, screens: &workspaces{human: workspaceState{manual: true, snapshot: "old"}},
+			token: "paired", tokenExpiry: time.Now().Add(time.Hour)}
+		handler := s.routes()
+		post := func(path, body string, want int) string {
+			t.Helper()
+			return scriptTestRequest(t, handler, "/api/scripts/"+path, body, true, want, scriptTestOrigin)
+		}
+		start := func(name string) string {
+			t.Helper()
+			body := post("run", fmt.Sprintf(`{"workspace":"human","name":%q,"async":true}`, name), 202)
+			var accepted struct {
+				Accepted bool            `json:"accepted"`
+				RunID    string          `json:"run_id"`
+				Run      scriptRunRecord `json:"run"`
+			}
+			if json.Unmarshal([]byte(body), &accepted) != nil || !accepted.Accepted || accepted.RunID == "" ||
+				accepted.Run.RunID != accepted.RunID || accepted.Run.Status != "running" || accepted.Run.Logs == nil || len(accepted.Run.Logs) != 0 {
+				t.Fatal("invalid acceptance", body)
+			}
+			synctest.Wait()
+			return accepted.RunID
+		}
+		const slow = `{"workspace":"human","name":"slow","async":true}`
+		const stop = `{"workspace":"human"}`
+		scriptTestRequest(t, handler, "/api/scripts/runs", "", false, 401)
+		scriptTestRequest(t, handler, "/api/scripts/runs", "", true, 403, "https://other.invalid")
+		scriptTestRequest(t, handler, "/api/scripts/runs", "", true, 403, scriptTestOrigin, scriptTestOrigin)
+		scriptTestRequest(t, handler, "/api/scripts/run", slow, false, 401, scriptTestOrigin)
+		scriptTestRequest(t, handler, "/api/scripts/stop", stop, false, 401, scriptTestOrigin)
+		scriptTestRequest(t, handler, "/api/scripts/stop", stop, true, 403)
+		post("stop", `{}`, 400)
+		post("stop", `{"workspace":"other"}`, 400)
+		post("stop", stop, 404)
+		post("run", `{"workspace":"ai","name":"demo","async":true}`, 409)
+		post("run", `{"workspace":"human","name":"missing","async":true}`, 404)
+		post("run", `{"workspace":"human","name":"template","async":true}`, 400)
+		post("run", `{"workspace":"human","name":"template","params":{"key":"bad"},"async":true}`, 400)
+		if runs := scriptTestRuns(t, handler); len(runs) != 0 {
+			t.Fatal("preflight created a run", runs)
+		}
+
+		id := start("demo")
+		a := &s.screens.human
+		if a.cancel == nil || !s.webScripts[a] || a.snapshot != "" {
+			t.Fatal("missing workspace binding")
+		}
+		post("run", slow, 409)
+		time.Sleep(15 * time.Millisecond)
+		synctest.Wait()
+		runs := scriptTestRuns(t, handler)
+		if len(runs) != 1 || runs[0].RunID != id || runs[0].Title != "Demo" || runs[0].Actor != "web" || runs[0].WorkspaceID != "human" ||
+			runs[0].Status != "running" || runs[0].CurrentStep != 2 || runs[0].CurrentOp != "sleep" || runs[0].StepsCompleted != 1 ||
+			runs[0].StepsTotal != 2 || runs[0].ElapsedMS != 15 || len(runs[0].Logs) != 1 || !runs[0].Logs[0].OK {
+			t.Fatal("missing live progress", runs)
+		}
+		time.Sleep(15 * time.Millisecond)
+		synctest.Wait()
+		runs = scriptTestRuns(t, handler)
+		if len(runs) != 1 || runs[0].RunID != id || runs[0].Status != "succeeded" || runs[0].StepsCompleted != 2 ||
+			runs[0].CurrentStep != 0 || runs[0].CurrentOp != "" || runs[0].FinishedAt == "" || runs[0].ElapsedMS != 30 ||
+			len(runs[0].Logs) != 2 || !runs[0].Logs[1].OK || runs[0].Logs[1].Step != 2 {
+			t.Fatal("wrong final result", runs)
+		}
+
+		for _, byID := range []bool{true, false} {
+			id := start("slow")
+			post("stop", `{"run_id":"missing","workspace":"human"}`, 404)
+			target := stop
+			if byID {
+				target = fmt.Sprintf(`{"run_id":%q}`, id)
+			}
+			before := time.Now()
+			body := post("stop", target, 200)
+			synctest.Wait()
+			runs = scriptTestRuns(t, handler)
+			if !strings.Contains(body, `"stopped":true`) || !strings.Contains(body, id) || runs[0].RunID != id ||
+				runs[0].Status != "stopped" || time.Since(before) != 0 || a.cancel != nil || s.webScripts[a] || !a.ops.TryLock() {
+				t.Fatal("stop did not immediately release the workspace", body, runs)
+			}
+			a.ops.Unlock()
+			post("stop", target, 404)
+		}
+
+		service, shutdown := context.WithCancel(t.Context())
+		s.ctx = service
+		id = start("slow")
+		shutdown()
+		synctest.Wait()
+		if got := scriptTestRuns(t, handler)[0]; got.RunID != id || got.Status != "stopped" || a.cancel != nil {
+			t.Fatal("service shutdown did not cancel the background script", got)
+		}
+
+		s.ctx = t.Context()
+		s.tokenExpiry = time.Now().Add(time.Second)
+		id = start("slow")
+		time.Sleep(time.Second)
+		synctest.Wait()
+		scriptTestRequest(t, handler, "/api/scripts/runs", "", true, 401)
+		if got := s.scriptRuns().list()[0]; got.RunID != id || got.Status == "running" || got.ElapsedMS != 1000 || a.cancel != nil {
+			t.Fatal("background script outlived the login deadline", got)
+		}
+	})
 }
 
 func TestScriptWebLogoutCancelsSleep(t *testing.T) {
@@ -498,7 +758,9 @@ func TestScriptMCPInterruption(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				token := strings.Repeat("a", 64)
 				hash := sha256.Sum256([]byte(token))
-				s := &console{scripts: store, screens: &workspaces{digest: hash[:], ai: workspaceState{revision: 1, snapshot: "old"}}}
+				s := &console{address: "127.0.0.1:8443", scripts: store, token: "paired", tokenExpiry: time.Now().Add(time.Hour),
+					screens: &workspaces{digest: hash[:], ai: workspaceState{revision: 1, snapshot: "old"}}}
+				handler := s.routes()
 				req := &mcp.CallToolRequest{Extra: &mcp.RequestExtra{Header: make(http.Header)}}
 				req.Extra.Header.Set("Authorization", "Bearer "+token)
 				req.Extra.Header.Set(admissionHeader("ai"), "1")
@@ -512,6 +774,21 @@ func TestScriptMCPInterruption(t *testing.T) {
 				a := &s.screens.ai
 				if a.cancel == nil || a.snapshot != "" {
 					t.Fatal("script did not acquire the workspace")
+				}
+				runs := scriptTestRuns(t, handler)
+				if len(runs) != 1 || runs[0].Actor != "mcp" || runs[0].Status != "running" ||
+					runs[0].WorkspaceID != "ai" || runs[0].CurrentStep != 1 || runs[0].CurrentOp != "sleep" {
+					t.Fatal("missing live MCP script", runs)
+				}
+				for _, target := range []string{`{"workspace":"ai"}`, fmt.Sprintf(`{"run_id":%q}`, runs[0].RunID)} {
+					body := scriptTestRequest(t, handler, "/api/scripts/stop", target, true, 409, scriptTestOrigin)
+					if !strings.Contains(body, "Take over this screen to stop an AI script") {
+						t.Fatal(body)
+					}
+				}
+				synctest.Wait()
+				if len(done) != 0 {
+					t.Fatal("stop endpoint cancelled an MCP script")
 				}
 				s.mu.Lock()
 				if reason == "takeover" {
@@ -527,6 +804,9 @@ func TestScriptMCPInterruption(t *testing.T) {
 					t.Fatal("script did not release the workspace immediately", err)
 				}
 				a.ops.Unlock()
+				if history := scriptTestRuns(t, handler); len(history) != 1 || history[0].RunID != runs[0].RunID || history[0].Status != "stopped" {
+					t.Fatal("missing MCP interruption", history)
+				}
 			})
 		})
 	}
@@ -546,7 +826,8 @@ func TestDeviceRejectionMessages(t *testing.T) {
 func TestScriptMCP(t *testing.T) {
 	token := strings.Repeat("c", 64)
 	digest := sha256.Sum256([]byte(token))
-	s := &console{address: "127.0.0.1:8443", screens: &workspaces{digest: digest[:], ai: workspaceState{revision: 1}, human: workspaceState{manual: true}}}
+	s := &console{address: "127.0.0.1:8443", token: "paired", tokenExpiry: time.Now().Add(time.Hour),
+		screens: &workspaces{digest: digest[:], ai: workspaceState{revision: 1}, human: workspaceState{manual: true}}}
 	handler := s.routes()
 	call := func(tool, arguments string, wantErr bool, fragment string) {
 		t.Helper()
@@ -574,6 +855,10 @@ func TestScriptMCP(t *testing.T) {
 	call("manage_script", `{"workspace":"human","action":"delete","name":"demo"}`, true, "human_intervention")
 	call("run_script", `{"name":"demo"}`, true, "missing required parameter")
 	call("run_script", `{"name":"demo","params":{"q":"value"},"timeout_sec":5}`, false, `"steps_completed":1`)
+	if runs := scriptTestRuns(t, handler); len(runs) != 1 || runs[0].Actor != "mcp" || runs[0].Status != "succeeded" ||
+		runs[0].Script != "demo" || runs[0].StepsCompleted != 1 || len(runs[0].Logs) != 1 || !runs[0].Logs[0].OK {
+		t.Fatal("missing completed MCP script", runs)
+	}
 	call("run_script", `{"name":"demo","timeout_sec":61}`, true, "5..60")
 	call("manage_script", `{"action":"delete","name":"demo"}`, false, `"deleted":true`)
 	call("run_script", `{"name":"demo"}`, true, "script not found")
