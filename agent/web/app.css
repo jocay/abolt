@@ -676,7 +676,7 @@ video { touch-action: none; }
   padding: 0.15rem;
   margin: 0 -0.15rem;
 }
-.task-card, .script-item {
+.task-card, .script-item, .notif-card {
   min-width: 0;
   padding: 0.68rem 0.76rem;
   border: 1px solid var(--line);
@@ -888,7 +888,7 @@ video { touch-action: none; }
 .files-card[open] { padding-bottom: 0.72rem; }
 .files-card[open] summary::marker { color: var(--accent); }
 .files-card > .transfer-actions { margin-top: 0; }
-#files-badge { margin-left: 0.3rem; }
+.files-card summary .tool-badge { margin-left: 0.3rem; }
 #files-dropzone {
   margin-top: 0.6rem;
   padding: 0.85rem 0.4rem;
@@ -919,6 +919,47 @@ video { touch-action: none; }
 .file-row .panel-meta { font-variant-numeric: tabular-nums; }
 .file-row [data-action="install"] { color: var(--accent-strong); }
 .file-row [data-action="delete"] { color: var(--danger); }
+
+/* System notifications */
+.notif-controls {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 0.42rem;
+  font-size: 0.84rem;
+}
+#notifications-query { grid-column: 1 / -1; }
+#notifications-refresh { padding-inline: 1.15rem; }
+.notif-list {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.5rem;
+  max-height: min(50vh, 28rem);
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.notif-list:not(:empty) { margin-top: 0.6rem; }
+.notif-card { padding: 0.62rem; }
+.notif-head { gap: 0.42rem; color: var(--subtle); }
+.notif-package { flex: 1; min-width: 0; font: 0.74rem/1.4 var(--mono); }
+.notif-head small { flex-shrink: 0; font-size: 0.73rem; font-variant-numeric: tabular-nums; }
+.notif-title { display: block; margin-top: 0.35rem; font-size: 0.88rem; }
+.notif-card .notif-body, .notif-card .notif-lines {
+  margin: 0.3rem 0 0;
+  white-space: pre-wrap;
+  font-size: 0.82rem;
+  line-height: 1.48;
+}
+.notif-card .notif-body { color: var(--text); }
+.notif-card .transfer-actions .tool-badge {
+  font: 600 0.85rem/1.5 var(--mono);
+  letter-spacing: 0.04em;
+  max-width: 100%;
+  white-space: normal;
+}
+.notif-card button { min-width: 0; white-space: normal; overflow-wrap: anywhere; }
 
 /* Admin Panel Dashboard */
 .admin-panel {
@@ -1063,12 +1104,12 @@ video { touch-action: none; }
 }
 .admin-actions select { margin-top: 0.26rem; }
 
-#admin-unattended-on, #admin-mcp-generate {
+#admin-unattended-on, #admin-notifications-on, #admin-mcp-generate {
   background: var(--accent-soft);
   border-color: var(--accent-border);
   color: var(--accent-strong);
 }
-#admin-unattended-on:hover:not(:disabled), #admin-mcp-generate:hover:not(:disabled) {
+#admin-unattended-on:hover:not(:disabled), #admin-notifications-on:hover:not(:disabled), #admin-mcp-generate:hover:not(:disabled) {
   background: rgba(158, 240, 138, 0.22);
 }
 
@@ -1230,6 +1271,9 @@ video { touch-action: none; }
   .quality-profiles button { flex: 1; padding-inline: 0.4rem; }
   .layout { grid-template-columns: minmax(0, 1fr); }
   .tools { padding: 0.75rem; }
+  #notifications-query { font-size: 1rem; }
+  .notif-card { padding: 0.55rem; }
+  .notif-card .transfer-actions { gap: 0.32rem; }
   .panel-head button, .task-actions button, .transfer-actions button, .record-actions button, .script-output button { min-height: 2.35rem; }
   .task-list { max-height: 60vh; }
   .viewer { overflow: clip; }

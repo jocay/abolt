@@ -37,12 +37,14 @@ import org.json.JSONObject;
 import java.io.ByteArrayOutputStream;
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
+import java.io.BufferedReader;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.File;
 import java.io.FileDescriptor;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.StringReader;
 import java.lang.reflect.Method;
 import java.net.URI;
 import java.net.URISyntaxException;
@@ -74,6 +76,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 public final class Main {
@@ -294,7 +297,7 @@ public final class Main {
                         "scroll", "key", "text", "insert", "orient", "video-sync", "video-bitrate",
                         "ai-observe", "ai-action", "ai-launch", "ai-open-url", "ai-preview", "ai-reset",
                         "adb-packages", "adb-force-stop", "adb-downloads", "adb-install-apk",
-                        "adb-clipboard", "adb-deeplink",
+                        "adb-clipboard", "adb-deeplink", "notifications", "admin-notifications",
                         "unattended-ensure", "admin-info", "admin-unattended", "admin-startup-black",
                         "admin-lock-policy", "admin-panel-restore", "admin-panel-off", "admin-logs",
                         "admin-logs-rotate", "admin-web-restart", "admin-wake").contains(args[0])) {
@@ -1311,6 +1314,8 @@ public final class Main {
                 case "adb-clipboard":
                     requireLocalSession();
                     return json(adbClipboard(args, socket));
+                case "notifications":
+                    return json(notifications(args, socket));
                 case "adb-deeplink":
                     if ((args.length != 3 && !(args.length == 4 && "manual".equals(args[3])))) {
                         throw new IllegalArgumentException("Usage: adb-deeplink WS URI");
@@ -1319,6 +1324,14 @@ public final class Main {
                 case "admin-info":
                     if (args.length != 1) throw new IllegalArgumentException("Usage: admin-info");
                     return json(adminInfo());
+                case "admin-notifications": {
+                    if (args.length != 2 || !List.of("on", "off").contains(args[1])) {
+                        throw new IllegalArgumentException("Usage: admin-notifications on|off");
+                    }
+                    boolean enabled = "on".equals(args[1]);
+                    writeConfigFile("notifications-enabled", enabled ? "1" : "0");
+                    return json(new JSONObject().put("notifications_enabled", enabled));
+                }
                 case "admin-unattended": {
                     if ((args.length == 2 || args.length == 3) && "on".equals(args[1])) {
                         int sec = args.length == 3 ? adminInt(args[2], 30, 1800)
@@ -1945,6 +1958,232 @@ public final class Main {
             }
         }
 
+        private static boolean notificationsEnabled() {
+            Path path = CONFIG_DIR.resolve("notifications-enabled");
+            try {
+                if (Files.notExists(CONFIG_DIR, LinkOption.NOFOLLOW_LINKS)) return true;
+                if (!Files.isDirectory(CONFIG_DIR, LinkOption.NOFOLLOW_LINKS)) return false;
+                if (Files.notExists(path, LinkOption.NOFOLLOW_LINKS)) return true;
+                if (!adminFile(path)) return false;
+                try (InputStream in = Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)) {
+                    return !"0".equals(new String(in.readNBytes(128), StandardCharsets.UTF_8).trim());
+                }
+            } catch (NoSuchFileException missing) {
+                return true;
+            } catch (IOException | SecurityException unsafe) {
+                return false;
+            }
+        }
+
+        private static String notificationDump(LocalSocket socket) throws Exception {
+            // Keep Android's redaction. Never inherit stderr or include dump data in an error.
+            final int maxBytes = 4 << 20;
+            long deadline = SystemClock.elapsedRealtime() + 5000;
+            Process child = new ProcessBuilder("/system/bin/dumpsys", "notification", "--noredact")
+                    .redirectError(ProcessBuilder.Redirect.to(new File("/dev/null"))).start();
+            FutureTask<byte[]> output = new FutureTask<>(() -> {
+                try (InputStream stream = child.getInputStream()) {
+                    return stream.readNBytes(maxBytes + 1);
+                }
+            });
+            try {
+                startDaemon("abolt-notifications", output);
+                child.getOutputStream().close();
+                while (!child.waitFor(50, TimeUnit.MILLISECONDS)) {
+                    requireConnected(socket);
+                    if (SystemClock.elapsedRealtime() >= deadline) {
+                        throw new IOException("Notification service timed out");
+                    }
+                    if (output.isDone() && output.get().length > maxBytes) {
+                        throw new IOException("Notification response too large");
+                    }
+                }
+                byte[] data = output.get(Math.max(0L, deadline - SystemClock.elapsedRealtime()), TimeUnit.MILLISECONDS);
+                if (data.length > maxBytes) throw new IOException("Notification response too large");
+                if (child.exitValue() != 0) throw new IOException("Notification service unavailable");
+                return new String(data, StandardCharsets.UTF_8);
+            } finally {
+                if (child.isAlive()) child.destroyForcibly();
+                output.cancel(true);
+            }
+        }
+
+        private static final Pattern NOTIFICATION_PACKAGE = Pattern.compile("\\bpkg=([A-Za-z0-9_.]+)\\b");
+        private static final Pattern NOTIFICATION_USER = Pattern.compile("\\b(?:userId=(-?\\d+)\\b|UserHandle\\{(-?\\d+)\\})");
+        private static final Pattern NOTIFICATION_KEY = Pattern.compile("\\bkey=(\\S+?)(?::?\\s|\\)$|$)");
+        private static final Pattern NOTIFICATION_WHEN = Pattern.compile("^when=(\\d{1,19})(?:/|$)");
+        private static final Pattern NOTIFICATION_EXTRA = Pattern.compile(
+                "^android\\.(title|text|subText|bigText)=[\\w.]+ (?:\\((.*)\\)|\\[length=(\\d+)\\])$");
+        private static final Pattern NOTIFICATION_LINE = Pattern.compile("^\\[\\d+\\]\\s+(.+)$");
+        private static final Pattern OTP_HINT = Pattern.compile(
+                "验证码|校验码|动态码|口令|\\b(?:code|otp|pin|verify|verification|passcode)\\b",
+                Pattern.CASE_INSENSITIVE);
+        private static final Pattern OTP_DIGITS = Pattern.compile("(?<!\\d)(\\d{4,8})(?!\\d)");
+        private static final String REDACTED = "[redacted]";
+
+        private static String notificationString(String value) {
+            if (value.length() <= 512) return value;
+            return value.substring(0, Character.isHighSurrogate(value.charAt(511)) ? 511 : 512);
+        }
+
+        private static final class ActiveNotification {
+            String pkg = "", key = "", title = "", text = "", subText = "", bigText = "";
+            final List<String> lines = new ArrayList<>(6);
+            long when;
+            boolean owner, otherUser, ongoing, inLines, hasLines, publicVersion, sensitive;
+
+            ActiveNotification(String header) {
+                Matcher packageName = NOTIFICATION_PACKAGE.matcher(header);
+                if (packageName.find()) pkg = packageName.group(1);
+                Matcher itemKey = NOTIFICATION_KEY.matcher(header);
+                if (itemKey.find()) key = itemKey.group(1);
+                readUser(header);
+                int flags = header.indexOf("flags=");
+                ongoing = flags >= 0 && header.indexOf("ONGOING_EVENT", flags) >= 0;
+            }
+
+            private void readUser(String line) {
+                Matcher user = NOTIFICATION_USER.matcher(line);
+                while (user.find()) {
+                    if ("0".equals(user.group(1)) || "0".equals(user.group(2))) owner = true;
+                    else otherUser = true;
+                }
+            }
+
+            void read(String line) {
+                if ("mSensitiveContent=true".equals(line)) sensitive = true;
+                if (line.startsWith("publicNotification=")) publicVersion = true;
+                if (publicVersion) return;
+                if (inLines) {
+                    Matcher item = NOTIFICATION_LINE.matcher(line);
+                    if (item.matches()) {
+                        if (lines.size() < 6) lines.add(item.group(1));
+                        return;
+                    }
+                    inLines = false;
+                }
+                if (line.startsWith("uid=") || line.startsWith("userId=") || line.startsWith("user=")) {
+                    readUser(line);
+                } else if (line.startsWith("key=")) {
+                    key = line.substring(4);
+                } else if (line.startsWith("flags=")) {
+                    ongoing = line.contains("ONGOING_EVENT");
+                } else if (line.startsWith("when=")) {
+                    Matcher time = NOTIFICATION_WHEN.matcher(line);
+                    if (time.find()) {
+                        try { when = Long.parseLong(time.group(1)); }
+                        catch (NumberFormatException invalid) { when = 0; }
+                    }
+                } else if (line.startsWith("android.textLines=CharSequence[]")) {
+                    inLines = true;
+                    hasLines = !line.endsWith("(0)");
+                } else if (line.startsWith("android.")) {
+                    Matcher extra = NOTIFICATION_EXTRA.matcher(line);
+                    if (!extra.matches()) return;
+                    String value = extra.group(2);
+                    if (value == null) value = "0".equals(extra.group(3)) ? "" : REDACTED;
+                    switch (extra.group(1)) {
+                        case "title" -> title = value;
+                        case "text" -> text = value;
+                        case "subText" -> subText = value;
+                        case "bigText" -> bigText = value;
+                    }
+                }
+            }
+
+            boolean matches(long now, int since, String query, String packageName) {
+                if (!owner || otherUser || pkg.isEmpty()
+                        || (!packageName.isEmpty() && !pkg.equals(packageName))) return false;
+                if (when > 0 && now - when > since * 1000L && !(ongoing && since == 3600)) return false;
+                if (hasLines && lines.isEmpty()) lines.add(REDACTED);
+                if (title.isBlank() && text.isBlank() && bigText.isBlank() && lines.isEmpty()) return false;
+                if (query.isEmpty()) return true;
+                if (pkg.toLowerCase(Locale.ROOT).contains(query)) return true;
+                for (String field : List.of(title, text, subText, bigText, String.join("\n", lines))) {
+                    if (!REDACTED.equals(field) && field.toLowerCase(Locale.ROOT).contains(query)) return true;
+                }
+                return false;
+            }
+
+            private String extractCode() {
+                String combined = title + "\n" + text + "\n" + bigText + "\n" + String.join("\n", lines);
+                if (!OTP_HINT.matcher(combined).find()) return "";
+                Matcher m = OTP_DIGITS.matcher(combined);
+                return m.find() ? m.group(1) : "";
+            }
+
+            JSONObject toJSON() throws Exception {
+                JSONArray items = new JSONArray();
+                for (String line : lines) items.put(notificationString(line));
+                JSONObject out = new JSONObject().put("key", notificationString(key)).put("package", notificationString(pkg))
+                        .put("when_ms", when).put("ongoing", ongoing).put("title", notificationString(title))
+                        .put("text", notificationString(text)).put("sub_text", notificationString(subText))
+                        .put("big_text", notificationString(bigText)).put("lines", items);
+                String code = extractCode();
+                if (!code.isEmpty()) out.put("code", code);
+                return out;
+            }
+        }
+
+        private static JSONObject parseNotifications(String dump, long now, int since, String query,
+                                                     String packageName, int limit) throws Exception {
+            List<ActiveNotification> matches = new ArrayList<>();
+            int sectionIndent = -1;
+            ActiveNotification current = null;
+            try (BufferedReader reader = new BufferedReader(new StringReader(dump))) {
+                String raw;
+                while ((raw = reader.readLine()) != null) {
+                    String line = raw.trim();
+                    if (line.isEmpty()) continue;
+                    int indent = raw.indexOf(line);
+                    if (sectionIndent < 0) {
+                        if ("Notification List:".equals(line)) sectionIndent = indent;
+                        continue;
+                    }
+                    // Other sections (including enqueued and snoozed notifications)
+                    // can contain the same record headers. Only read the active list.
+                    if (indent <= sectionIndent) break;
+                    if (line.startsWith("NotificationRecord(")) {
+                        if (current != null && current.matches(now, since, query, packageName)) matches.add(current);
+                        current = new ActiveNotification(line);
+                    } else if (current != null) {
+                        current.read(line);
+                    }
+                }
+            }
+            if (current != null && current.matches(now, since, query, packageName)) matches.add(current);
+            matches.sort(Comparator.comparingLong((ActiveNotification n) -> n.when).reversed());
+            JSONArray items = new JSONArray();
+            for (ActiveNotification item : matches.subList(0, Math.min(limit, matches.size()))) {
+                items.put(item.toJSON());
+            }
+            return new JSONObject().put("enabled", true).put("count", items.length()).put("notifications", items);
+        }
+
+        private JSONObject notifications(String[] args, LocalSocket socket) throws Exception {
+            if (!notificationsEnabled()) throw new IllegalStateException("notifications_disabled");
+            if (args.length > 5) {
+                throw new IllegalArgumentException("Usage: notifications [since_sec] [query] [package] [limit]");
+            }
+            int since = args.length > 1 && !args[1].isEmpty() ? adminInt(args[1], 1, 3600) : 300;
+            String query = args.length > 2 ? args[2] : "";
+            String pkg = args.length > 3 ? args[3] : "";
+            int limit = args.length > 4 && !args[4].isEmpty() ? adminInt(args[4], 1, 50) : 20;
+            if (query.codePointCount(0, query.length()) > 128 || query.codePoints().anyMatch(Character::isISOControl)) {
+                throw new IllegalArgumentException("Invalid notification query");
+            }
+            if (!pkg.isEmpty() && (pkg.length() > 256 || !pkg.matches("^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+$"))) {
+                throw new IllegalArgumentException("Invalid package name");
+            }
+            requireUnlockedOwner();
+            String dump = notificationDump(socket);
+            JSONObject result = parseNotifications(dump, System.currentTimeMillis(), since,
+                    query.toLowerCase(Locale.ROOT), pkg, limit);
+            requireUnlockedOwner();
+            if (!notificationsEnabled()) throw new IllegalStateException("notifications_disabled");
+            return result;
+        }
+
         private static int adminInt(String value, int min, int max) {
             if (value.matches("[1-9][0-9]{0,3}")) {
                 int number = Integer.parseInt(value);
@@ -1955,7 +2194,8 @@ public final class Main {
 
         private static void writeConfigFile(String name, String content) throws IOException {
             if (!name.matches("[a-z0-9.-]+") || name.contains("..") ||
-                    !List.of("unattended", "startup-black", "lock-policy", "web-enabled", "web-revision").contains(name)) {
+                    !List.of("unattended", "startup-black", "lock-policy", "web-enabled", "web-revision",
+                            "notifications-enabled").contains(name)) {
                 throw new IllegalArgumentException("Invalid configuration name");
             }
             Path target = CONFIG_DIR.resolve(name);
@@ -2033,6 +2273,7 @@ public final class Main {
                     .put("version_code", unsignedNumber(module.get("versionCode"), JSONObject.NULL))
                     .put("listen", readSetting(CONFIG_DIR.resolve("listen"), "127.0.0.1"))
                     .put("public_origin", readSetting(CONFIG_DIR.resolve("public-origin"), ""))
+                    .put("notifications_enabled", notificationsEnabled())
                     .put("startup_black_configured", "1".equals(readSetting(CONFIG_DIR.resolve("startup-black"), "")) ? "on" : "off")
                     .put("startup_black_state", status.get("startup_black"))
                     .put("supervisor", supervisor)
@@ -2207,7 +2448,7 @@ public final class Main {
         private JSONObject baseSystemStatus() throws Exception {
             Display primary = displays.getDisplay(Display.DEFAULT_DISPLAY);
             return new JSONObject()
-                    .put("bridge_version", "p5.1")
+                    .put("bridge_version", "p5.3")
                     .put("health", healthStatus())
                     .put("startup_black", startupPanel.state())
                     .put("unattended", unattended.status())

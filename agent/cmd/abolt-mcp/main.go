@@ -24,7 +24,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-const clientVersion = "0.5.2-p5.2"
+const clientVersion = "0.5.3-p5.3"
 
 var defaultBackoff = []time.Duration{
 	400 * time.Millisecond,

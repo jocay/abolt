@@ -13,6 +13,7 @@ func (s *console) registerAdmin(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/admin/overview", s.adminHandler("admin-info"))
 	mux.HandleFunc("POST /api/admin/unattended", s.adminHandler("admin-unattended"))
 	mux.HandleFunc("POST /api/admin/startup-black", s.adminHandler("admin-startup-black"))
+	mux.HandleFunc("POST /api/admin/notifications", s.adminHandler("admin-notifications"))
 	mux.HandleFunc("POST /api/admin/lock-policy", s.adminHandler("admin-lock-policy"))
 	mux.HandleFunc("POST /api/admin/panel-restore", s.adminHandler("admin-panel-restore"))
 	mux.HandleFunc("POST /api/admin/panel-off", s.adminHandler("admin-panel-off"))
@@ -120,7 +121,7 @@ func adminArgs(w http.ResponseWriter, r *http.Request, command string) ([]string
 			return invalid("Idle timeout must be in 30..1800 seconds")
 		}
 		return []string{command, "on", strconv.Itoa(req.Idle)}, true
-	case "admin-startup-black":
+	case "admin-startup-black", "admin-notifications":
 		var req struct {
 			Enabled *bool `json:"enabled"`
 		}

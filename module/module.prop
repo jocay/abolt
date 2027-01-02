@@ -1,6 +1,6 @@
 id=abolt
 name=abolt
-version=0.5.2-p5.2
-versionCode=17
+version=0.5.3-p5.3
+versionCode=18
 author=abolt contributors
 description=Android 16 dual workspaces with WebView touch input, filtered controls, compact screenshots and HTTP(S) URL launching

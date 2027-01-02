@@ -233,8 +233,8 @@ func serve(dir, keyFile string) error {
 		IdleTimeout: 35*time.Second, MaxHeaderBytes: 16<<10,
 	}
 	go func() { <-ctx.Done(); _ = server.Close(); _ = local.Close(); s.close() }()
-	log.Printf("0.5.2-p5.2 listening at https://%s", address)
-	if publicOrigin != "" { log.Printf("0.5.2-p5.2 trusted public origin: %s", publicOrigin) }
+	log.Printf("0.5.3-p5.3 listening at https://%s", address)
+	if publicOrigin != "" { log.Printf("0.5.3-p5.3 trusted public origin: %s", publicOrigin) }
 	err = server.ServeTLS(ln, "", "")
 	s.close()
 	if errors.Is(err, http.ErrServerClosed) { return nil }

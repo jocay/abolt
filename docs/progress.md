@@ -1,6 +1,6 @@
 # abolt 开发进度
 
-**2027-01-03 · 小米 11 已完成 P4.3 / P4.4 / P4.5（`0.4.5-p4.5`，`versionCode=15`）全部核心真机实测并保留 P4.5。** P4.3 移除一次性配对码改纯密码登录、根治 WebCodecs 操作闪烁上一帧、开放 2K/120 FPS 与自动码率及自定义画质配置保存、并新增移动端吸底快捷栏与双轨沉浸全屏；P4.4 新增方案 A 受控 ADB 白名单能力（`device_action`）与可复用动作流脚本引擎（`manage_script` / `run_script`，共 14 个 MCP 工具）；P4.5 将 WebUI 右侧 `card tools` 统一重构为三 Tab（`操控/旁观` | `后台` | `脚本`），新增后台应用任务栈切换/关闭/强停/清空本屏、实时脚本步骤日志（覆盖人工与 AI 触发）、运行中一键停止与内置 JSON 脚本编辑器，均已在小米 11 真机验收通过。参见 [P4 安装运维与恢复手册](./p4-operations-manual.md)。
+**2027-01-03 · 小米 11 已完成 P5.1 / P5.2 / P5.3（`0.5.3-p5.3`，`versionCode=18`）全部核心真机实测并保留 P5.3。** P5.1 新增零依赖纯 TCP WSS 视频流（公网穿透 + WebRTC 失败自动切 TCP，同步升级 G8 Nginx 支持 WSS 与 256 MiB 上传）、可选降权 `UID 2000` Opus 声音回传（默认静音、关即销毁）与 WebUI 剪贴板双向同步 / `/Download` 流式文件互传；P5.2 增强脚本引擎支持 `retry` / `if_text` 条件分支 / `extract_text` 输出变量、新增零依赖 5 段 Cron 定时任务调度（内置 Android IANA 时区读取）及 WebUI 一键操作录制转 JSON 脚本；P5.3 新增 `observe(grid=true)` 逻辑坐标网格叠加、`observe(diff=true)` 控件树增量省 Token 模式，以及受控系统通知与验证码读取（附「设备管理」隐私总开关与 WebUI 通知面板）。参见 [P4 安装运维与恢复手册](./p4-operations-manual.md)。
 
 [本轮验收表](#本轮验收表) · [性能记录](#性能记录) · [已知问题](#已知问题) · [真机自主调试手册](./device-debug.md) · [双屏接入指南](./p2.3-dual-screen.md)
 
@@ -23,10 +23,13 @@
 | [P4.3](./p4-operations-manual.md) | 移除配对码仅保留密码登录、WebCodecs 防闪帧（禁止回推旧 IDR + 去掉 `desynchronized` + 递增时间戳）、2K/120 FPS 与自动码率、自定义画质配置、移动端快捷栏与双轨全屏 | **核心全部通过**（小米 11 实测跑通 1440×2560 @ 120 FPS 28 Mbps WebCodecs，连续滑动 0 旧帧回推，390×844 移动端首屏免滚返回与沉浸全屏通过） | 待测 |
 | [P4.4](./p4-operations-manual.md) | 方案 A 受控 ADB 白名单（`device_action`：包查询、第三方强停、下载列表、流式静默 APK 安装、降权 `UID 2000` 剪贴板、DeepLink）与动作流脚本引擎（`manage_script`/`run_script` + WebUI 快捷脚本面板，14 个 MCP 工具） | **核心全部通过**（方案 A 6 项 RPC 含拦截黑名单与 5 次中文剪贴板读写全过，WebUI 直播画面一键跑通 5 步含参数与可选跳过脚本耗时 2.9s，44 项 Go 单测全绿） | 待测 |
 | [P4.5](./p4-operations-manual.md) | WebUI 右侧 `card tools` 统一三 Tab（`操控/旁观` \| `后台` \| `脚本`）、Bridge 后台任务栈切换/关闭/强停/清空、实时脚本步骤日志与历史（含 MCP）、运行中一键停止与内置 JSON 脚本编辑器 | **核心全部通过**（74 项 Go 测试全绿；小米 11 实测后台应用切换/关闭/清空与系统包保护、WebUI 新建/编辑 JSON、异步 3 步实时日志、长脚本一键停止及 AI 屏可见性全过） | 待测 |
+| P5.1 | 纯 TCP WSS H.264 视频流兜底（自动回退 WebRTC）、可选降权 `UID 2000` Opus 声音回传、WebUI 剪贴板双向同步与 `/Download` 流式文件互传（最大 256 MiB / 一键静默装 APK） | **核心全部通过**（局域网与 G8 公网 `https://mi.jocay.qzz.io` WSS TCP 画面直通、小米 11 `REMOTE_SUBMIX` + Opus 声音激活且关闭零残留、剪贴板与 131 KB 文件上传/下载/删除全过） | 待测 |
+| P5.2 | 脚本引擎 `retry` / `if_text` 条件分支 / `extract_text` 输出变量、零依赖 5 段 Cron 定时任务调度（含 Android 时区 `time/tzdata` 精准匹配）与 WebUI 一键操作录制为脚本 | **核心全部通过**（定时 UI↔JSON 双向联动精准显示 `2027-01-03 08:30`、真机 5 步提取 `net_label=网络和互联网` 走 `then` 分支渲染动态剪贴板、一键录制生成 JSON 草稿全过） | 待测 |
+| P5.3 | 视觉截图逻辑坐标网格 `observe(grid=true)`、控件树增量 `observe(diff=true)`、受控系统通知与验证码读取（`device_action(get_notifications)` + WebUI 通知面板 + 「设备管理」隐私总开关） | **核心全部通过**（WSL 全量 Linux Go 单测与 `javac` 全绿；小米 11 真机实测通知正文与验证码 `482910` 自动提取、隐私总开关关闭即拦截/开启即恢复、公网 `P5.3` 生效） | 待测 |
 
 **实测环境**　2027-01-02（UTC+8），小米 11 `M2011K2C` / `venus`，LineageOS `23.2-20261111-NIGHTLY-venus`，SDK 36，内核 `5.4.302-qgki-g7ede20c8692e`，主用户 0，KernelSU Next 3.4.0。电脑为 Windows，本机 Node.js 命令行版本为 24.22.1。自动化使用 Playwright Core 1.56.1、独立无头 Chrome 159.0.8154.113 与 `abolt-mcp.exe`。手机已由用户移除锁屏凭据，测试经局域网 ADB、HTTPS、WebRTC 与 MCP 完成。
 
-**收尾现场**　手机运行 `0.4.5-p4.5`（`versionCode=15`），保留用户的日常配置（监听 `192.168.2.11:8443`、`public-origin=https://mi.jocay.qzz.io`、网页固定密码、MCP 已启用、`unattended=on 180`、`startup-black=on`、`lock-policy=swipe`），测试脚本与测试任务已清理。下次调试以实时查询为准。
+**收尾现场**　手机运行 `0.5.3-p5.3`（`versionCode=18`，`bridge_version: p5.3`），保留用户的日常配置（监听 `192.168.2.11:8443`、`public-origin=https://mi.jocay.qzz.io`、G8 Nginx 已开启 WSS Upgrade 与 256m 上传、网页固定密码、MCP 已启用、`unattended=on 180`、`startup-black=on`、`lock-policy=swipe`、`notifications=on`），测试脚本与测试文件已清理。下次调试以实时查询为准。
 
 ## 候选构建
 
@@ -54,6 +57,10 @@
 | `p4.4-20270102-230103-8e76fd03` | `abolt-mcp.exe` · P4.4 Windows x64 客户端（`0.4.4-p4.4`，14 个 MCP 工具） | 9,250,816 | `984030ccc41a381d085ac7f13e1aa18b660daa811401333dfdd798755d7c2dcf` |
 | `p4.5-20270103-001201-9baaa556` | `abolt-p4.5.zip` · P4.5 最终在机验收版本（右侧三 Tab 后台应用管理 + 实时脚本日志与 JSON 编辑器） | 4,998,175 | `6886f49a3ad6a0b0fdb49c37f566dfa7a98dae091023a54a0f52f7e90aedf3af` |
 | `p4.5-20270103-001201-9baaa556` | `abolt-mcp.exe` · P4.5 Windows x64 客户端（`0.4.5-p4.5`） | 9,250,816 | `0863f86db59fc2f4ac435d5d41b08e40734f21cb961d374d1a70fab2588df59b` |
+| `p5.1-20270103-021055-c06f533e` | `abolt-p5.1.zip` · P5.1 验收版本（WSS 公网视频流 + 可选 Opus 音频 + 剪贴板与文件互传） | 5,051,640 | `13ffb924ad71574662e81e7ae4fb4578448025efd2d966cd391033aa55963cf5` |
+| `p5.2-20270103-025401-2f1fa16b` | `abolt-p5.2.zip` · P5.2 验收版本（脚本分支/重试/提取 + Cron 定时调度含时区修复 + 操作录制） | 5,217,030 | `647578b7d285823bd7417f8e6cce6be3fae153287a77a43ba13fd3267445e438` |
+| `p5.3-20270103-031408-e7613d55` | `abolt-p5.3.zip` · P5.3 最终在机验收版本（坐标网格 + 控件树 Diff + 受控系统通知与验证码） | 5,354,757 | `425f5db108b1473fb1a25b22ad8e1be3e5e98486fea9105cd241472fec69cbd7` |
+| `p5.3-20270103-031408-e7613d55` | `abolt-mcp.exe` · P5.3 Windows x64 客户端（`0.5.3-p5.3`） | 9,250,816 | `770f32b2006ee858ac2ba222f9769368cf73f34df9872cf3d0d4f8f3b9bbc33d` |
 
 P2.3 两项哈希与同目录 `SHA256SUMS.txt` 一致。ZIP 内共 8 项，含 `core-bridge.jar`（55,064 字节）、`abolt-agent`（12,452,000 字节）及 6 个与源码一致的 LF 脚本和配置文件。Windows 客户端单独存放。
 
@@ -83,6 +90,9 @@ P2.3 两项哈希与同目录 `SHA256SUMS.txt` 一致。ZIP 内共 8 项，含 `
 | 20 纯密码登录、WebCodecs 防闪帧、2K/120fps 与移动端全屏 | **通过（P4.3 新增）** | `POST /api/pair` 返回 `404`、`abolt pair` 已移除，WebUI 直出密码登录页；小米 11 实测 `1440×2560 @ 120 FPS · 自动 28 Mbps · WebCodecs`（首帧 111 ms、0 丢帧/溢出），连续滑动交互期间 `cached_key_resends` 保持 `0`；自定义画质配置刷新后完整复原；移动端 `390×844` 首屏零滚动可直接点击「返回」，全屏铺满且毛玻璃悬浮药丸可收起/展开/退出 |
 | 21 方案 A 受控 ADB 白名单与动作流脚本引擎 | **通过（P4.4 新增）** | 44 项 Go 单测（含 14 项脚本/校验/中断测试）全过；小米 11 实测 `adb-packages`、`adb-downloads`、`adb-clipboard`（`UID 2000` 降权连续 5 次中文读写 100% 一致）、`adb-force-stop`（系统包拦截 + 第三方强停）、`adb-deeplink`（危险 scheme 拦截 + 正常跳转）与 `adb-install-apk`（路径穿越拦截）全过；WebUI 直播画面下「快捷脚本」填参一键跑通 5 步动作流（2.9s，含可选跳过与写入剪贴板 `已打开 https://115.com`）并支持查看步骤与删除，公网 `https://mi.jocay.qzz.io` 同步提供 `P4.4` |
 | 22 WebUI 三 Tab 后台应用管理、实时脚本日志与 JSON 编辑器 | **通过（P4.5 新增）** | WSL 74 项 Go 单测全过；小米 11 真机实测后台 Tab 列表按屏标注、切换回「设置」前台、`115生活` 关闭移除、系统核心包显示「受保护」与「清空本屏」正常；脚本 Tab 内置 JSON 编辑器新建/示例/格式化/编辑保存生效，异步运行实时刷新 3 步日志并完成（1038ms），长延时脚本运行中一键「停止执行」立刻中止标记 `已停止`，切换 AI 屏后右侧三 Tab 与已保存脚本列表持续可见，公网 `https://mi.jocay.qzz.io` 同步提供 `P4.5` |
+| 23 公网 WSS 视频流、可选音频回传与剪贴板/文件互传 | **通过（P5.1 新增）** | WSL 全量 Linux Go 单测通过；同步升级 G8 Nginx 支持 WSS 与 256m 上传；小米 11 局域网与公网 `https://mi.jocay.qzz.io` 均直通 `720 × 1280 · WSS TCP`，`UID 2000` Opus 音频激活且关闭零残留，中文剪贴板与 131 KB 文件流式上传/下载/删除全过 |
+| 24 脚本分支/提取/重试、Cron 定时调度与一键操作录制 | **通过（P5.2 新增）** | WSL 全量 Linux Go 单测通过；修复 Android 静态 Go 二进制时区（`time/tzdata` + `persist.sys.timezone`）后定时 `30 8 * * *` 精准显示 `08:30`；真机 5 步提取 `net_label=网络和互联网` 命中 `then` 分支并动态写入剪贴板 `P52=网络和互联网`，一键录制生成 JSON 草稿通过 |
+| 25 截图坐标网格、控件树 Diff 与受控系统通知/验证码 | **通过（P5.3 新增）** | WSL 全量 Linux Go 单测通过（覆盖 JPEG/PNG 逻辑网格与多重集 Diff 增量）；小米 11 真机实测读取真实通知正文并自动提取验证码 `482910`、WebUI 面板展示与「设备管理」总开关关闭拦截/重新开启恢复通过，公网同步提供 `P5.3` |
 
 ## 性能记录
 

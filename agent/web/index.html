@@ -9,7 +9,7 @@
   <script type="module" src="/app.js"></script>
 </head>
 <body>
-  <header class="masthead"><a href="/" class="brand">abolt<span>.</span></a><span class="tag">Android 远控 / P5.2</span></header>
+  <header class="masthead"><a href="/" class="brand">abolt<span>.</span></a><span class="tag">Android 远控 / P5.3</span></header>
   <main>
     <section id="pair" class="card pair" hidden>
       <p class="eyebrow">浏览器登录</p>
@@ -86,6 +86,14 @@
             <div class="admin-actions">
               <button type="button" id="admin-lock-strict">严格模式</button>
               <button type="button" id="admin-lock-swipe">允许滑动锁屏</button>
+            </div>
+          </section>
+          <section class="admin-policy">
+            <h3>系统通知与验证码读取</h3>
+            <p id="admin-notifications-state">—</p>
+            <div class="admin-actions">
+              <button type="button" id="admin-notifications-on">开启通知读取</button>
+              <button type="button" id="admin-notifications-off">关闭通知读取</button>
             </div>
           </section>
           <section class="admin-policy">
@@ -389,6 +397,21 @@
               <p id="files-notice" class="panel-notice" role="status" hidden></p>
               <p id="files-empty" class="panel-hint" hidden>下载目录为空。</p>
               <ul id="files-list" aria-label="手机下载目录"></ul>
+            </details>
+            <details id="notifications-card" class="files-card">
+              <summary>系统通知与验证码 <small id="notifications-badge" class="tool-badge">0</small></summary>
+              <div class="notif-controls">
+                <input id="notifications-query" type="search" maxlength="128" placeholder="筛选关键词或包名" aria-label="筛选关键词或包名" autocomplete="off" spellcheck="false">
+                <select id="notifications-window" aria-label="通知时间范围">
+                  <option value="300">最近 5 分钟</option>
+                  <option value="1800">最近 30 分钟</option>
+                  <option value="3600" selected>最近 1 小时</option>
+                </select>
+                <button type="button" id="notifications-refresh">刷新</button>
+              </div>
+              <p id="notifications-notice" class="panel-notice" role="status" hidden></p>
+              <p id="notifications-empty" class="panel-hint" hidden>当前时间范围内没有通知。</p>
+              <ul id="notifications-list" class="notif-list" aria-label="系统通知列表"></ul>
             </details>
           </div>
 

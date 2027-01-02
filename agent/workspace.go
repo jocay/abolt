@@ -38,6 +38,7 @@ type workspaceState struct {
 	hold              *os.File
 	cancel            context.CancelFunc
 	snapshot          string
+	lastObs           *observeBaseline
 	previewing        bool
 	nextPreview       time.Time
 	reservedTab       string
@@ -164,6 +165,7 @@ func (s *console) owner(ws string) ownership {
 
 func (a *workspaceState) invalidate() {
 	a.snapshot = ""
+	a.lastObs = nil
 	if a.cancel != nil {
 		a.cancel()
 	}

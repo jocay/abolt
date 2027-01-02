@@ -172,6 +172,7 @@ func (s *console) routes() http.Handler {
 	mux.HandleFunc("POST /api/offer", s.offer)
 	mux.HandleFunc("GET /api/ws-stream", s.wsStream)
 	mux.HandleFunc("GET /api/clipboard", s.getClipboard)
+	mux.HandleFunc("GET /api/notifications", s.getNotifications(s.bridge.call))
 	mux.HandleFunc("POST /api/clipboard", s.setClipboard)
 	mux.HandleFunc("GET /api/files", s.listFiles)
 	mux.HandleFunc("POST /api/files/upload", s.uploadFile)
@@ -494,6 +495,58 @@ func (s *console) checkSession(w http.ResponseWriter, r *http.Request) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.guard(w, r)
+}
+
+type bridgeRPC func(context.Context, ...string) ([]byte, error)
+
+func notificationNumber(q url.Values, name string) (*int, error) {
+	if !q.Has(name) {
+		return nil, nil
+	}
+	n, err := strconv.Atoi(q.Get(name))
+	return &n, err
+}
+
+func (s *console) getNotifications(call bridgeRPC) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkReadOrigin(w, r) || !s.checkSession(w, r) {
+			return
+		}
+		q, err := url.ParseQuery(r.URL.RawQuery)
+		if err != nil || len(q["since_sec"]) > 1 || len(q["limit"]) > 1 ||
+			len(q["query"]) > 1 || len(q["package"]) > 1 {
+			writeError(w, 400, "Invalid notification query")
+			return
+		}
+		sinceSec, sinceErr := notificationNumber(q, "since_sec")
+		limit, limitErr := notificationNumber(q, "limit")
+		if sinceErr != nil || limitErr != nil {
+			writeError(w, 400, "Invalid since_sec or limit")
+			return
+		}
+		args, err := notificationArgs(sinceSec, q.Get("query"), q.Get("package"), limit)
+		if err != nil {
+			writeError(w, 400, err.Error())
+			return
+		}
+		data, err := call(r.Context(), args...)
+		// A session may have expired or been revoked during the Android call.
+		if !s.checkSession(w, r) {
+			return
+		}
+		if err != nil {
+			var rejected bridgeRejection
+			if errors.As(err, &rejected) && deviceRejection(rejected.Error()) == notificationsDisabledMessage {
+				writeJSON(w, 200, map[string]any{"enabled": false, "count": 0, "notifications": []any{}})
+				return
+			}
+			// Never log or reflect raw errors from a notification operation.
+			writeError(w, 503, "Notifications unavailable")
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Write(data)
+	}
 }
 
 func (s *console) getClipboard(w http.ResponseWriter, r *http.Request) {

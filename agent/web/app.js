@@ -55,6 +55,7 @@ const state = {
   statusTimer: null, statusRequest: null, appsRequest: null, appsLoaded: false, gesture: null,
   toolTab: "control", tasks: [], tasksLoaded: false, tasksRequest: null, taskBusy: false,
   clipboardBusy: false, filesRequest: null, fileBusy: false, upload: null,
+  notificationsRequest: null, notificationsLoaded: false,
   scripts: [], nextRuns: {}, selectedScriptName: "", scriptsLoaded: false, scriptsRequest: null,
   recording: null, recordDraft: null,
   scriptRuns: [], selectedRunId: "", scriptRunsRequest: null, scriptRunsTimer: null,
@@ -876,6 +877,7 @@ function requirePairing() {
   $("files-card").open = false;
   $("files-list").replaceChildren();
   $("files-badge").textContent = "0";
+  resetNotifications();
   panelNotice("clipboard-note");
   panelNotice("files-notice");
   state.tasks = [];
@@ -1704,7 +1706,7 @@ function cancelToolRead(key) {
 function stopToolRequests() {
   clearTimeout(state.scriptRunsTimer);
   state.scriptRunsTimer = null;
-  for (const key of ["tasksRequest", "scriptsRequest", "scriptRunsRequest", "filesRequest"]) cancelToolRead(key);
+  for (const key of ["tasksRequest", "scriptsRequest", "scriptRunsRequest", "filesRequest", "notificationsRequest"]) cancelToolRead(key);
   toolActions.abort();
   toolActions = new AbortController();
   if (state.fileBusy) panelNotice("files-notice", "请求已中断，请先确认手机上的操作结果。");
@@ -1714,6 +1716,7 @@ function stopToolRequests() {
 
 function refreshToolData() {
   if ($("files-card").open) void refreshFiles();
+  if ($("notifications-card").open && !state.notificationsLoaded) void refreshNotifications();
   void refreshTasks();
   void refreshScripts();
   void refreshScriptRuns();
@@ -1821,6 +1824,7 @@ function selectToolTab(name) {
 
 function renderToolControls() {
   renderTransferControls();
+  $("notifications-refresh").disabled = !toolsActive() || !!state.notificationsRequest;
   const writable = canControl() && !state.taskBusy;
   $("tasks-scope-note").textContent = observing()
     ? `当前为 ${screenName(state.workspace)}只读旁观，可查看运行中应用；接管或切回${screenName(otherScreen())}后可执行切换与结束操作。`
@@ -2068,6 +2072,94 @@ dropzone.addEventListener("drop", event => {
     return;
   }
   uploadFile(event.dataTransfer.files[0]);
+});
+
+function clearNotificationResults() {
+  cancelToolRead("notificationsRequest");
+  state.notificationsLoaded = false;
+  $("notifications-list").replaceChildren();
+  $("notifications-badge").textContent = "0";
+  $("notifications-empty").hidden = true;
+  panelNotice("notifications-notice");
+}
+
+function resetNotifications() {
+  clearNotificationResults();
+  $("notifications-card").open = false;
+  $("notifications-query").value = "";
+  $("notifications-window").value = "3600";
+}
+
+function renderNotification(item) {
+  const row = toolElement("li", "notif-card");
+  const head = toolElement("div", "row notif-head");
+  const time = item.when_ms ? new Date(item.when_ms).toLocaleTimeString("zh-CN", {
+    hour: "2-digit", minute: "2-digit", hour12: false,
+  }) : "—";
+  head.append(toolElement("bdi", "notif-package", item.package), toolElement("small", "", time));
+  if (item.ongoing) head.append(toolBadge("常驻"));
+  row.append(head);
+  if (item.title) row.append(toolElement("strong", "notif-title", item.title));
+
+  const body = item.big_text || item.text || "";
+  const lines = (item.lines || []).filter(line => line && !body.includes(line));
+  if (body) row.append(toolElement("p", "notif-body", body));
+  if (lines.length) row.append(toolElement("p", "notif-lines", lines.slice(0, 3).join("\n")));
+
+  const actions = toolElement("div", "row wrap transfer-actions");
+  if (item.code) {
+    const copyCode = toolElement("button", "primary", `复制验证码 ${item.code}`);
+    copyCode.type = "button";
+    copyCode.dataset.copyCode = item.code;
+    actions.append(toolBadge(item.code, "ok"), copyCode);
+  }
+  const copyText = toolElement("button", "", "复制正文");
+  copyText.type = "button";
+  copyText.dataset.copyText = body || lines.join("\n");
+  copyText.disabled = !copyText.dataset.copyText;
+  actions.append(copyText);
+  row.append(actions);
+  return row;
+}
+
+function refreshNotifications() {
+  if (!toolsActive() || !$("notifications-card").open) return;
+  const query = new URLSearchParams({
+    since_sec: $("notifications-window").value, query: $("notifications-query").value.trim(), limit: "20",
+  });
+  clearNotificationResults();
+  panelNotice("notifications-notice", "正在读取系统通知…");
+  return readToolList("notificationsRequest", "/api/notifications?" + query, result => {
+    const disabled = result.enabled === false;
+    const items = disabled ? [] : result.notifications || [];
+    $("notifications-list").replaceChildren(...items.map(renderNotification));
+    $("notifications-badge").textContent = String(items.length);
+    $("notifications-empty").hidden = disabled || items.length > 0;
+    panelNotice("notifications-notice", disabled ? "系统通知读取已关闭，可在「设备管理」中重新开启。" : "");
+    state.notificationsLoaded = true;
+  }, "notifications-notice");
+}
+
+$("notifications-card").addEventListener("toggle", () => {
+  if ($("notifications-card").open && !state.notificationsLoaded && !state.notificationsRequest) void refreshNotifications();
+});
+$("notifications-query").addEventListener("keydown", event => {
+  if (event.key !== "Enter" || event.isComposing) return;
+  event.preventDefault();
+  void refreshNotifications();
+});
+$("notifications-window").addEventListener("change", () => void refreshNotifications());
+$("notifications-refresh").addEventListener("click", () => void refreshNotifications());
+$("notifications-list").addEventListener("click", async event => {
+  const button = event.target.closest("button[data-copy-code], button[data-copy-text]");
+  if (!button || button.disabled || !toolsActive()) return;
+  const { copyCode, copyText } = button.dataset;
+  try {
+    await navigator.clipboard.writeText(copyCode ?? copyText);
+    if (button.isConnected) panelNotice("notifications-notice", copyCode ? "已复制验证码。" : "已复制正文。", "ok");
+  } catch {
+    if (button.isConnected) panelNotice("notifications-notice", "无法写入剪贴板，请选中文字手动复制。", "error");
+  }
 });
 
 function refreshTasks() {
@@ -3330,6 +3422,12 @@ function formatUptime(ms) {
   return (hours >= 24 ? Math.floor(hours / 24) + " 天 " : "") + (hours % 24) + " 小时 " + (minutes % 60) + " 分钟";
 }
 
+function renderAdminNotifications(enabled) {
+  $("admin-notifications-state").textContent = enabled
+    ? "已开启：WebUI 与外部 MCP 可读取近期系统通知与验证码"
+    : "已关闭：WebUI 与 MCP 均无法读取系统通知";
+}
+
 function renderAdminOverview(info) {
   const { health, supervisor, logs, unattended, mcp } = info;
   $("admin-bridge-badge").textContent = "桥接在线";
@@ -3358,6 +3456,7 @@ function renderAdminOverview(info) {
   $("admin-black-state").textContent = (info.startup_black_configured === "on" ? "已开启" : "已关闭") +
     " · " + (panelStates[info.startup_black_state] || "状态未知");
   $("admin-lock-state").textContent = info.lock_policy === "swipe" ? "允许无密码的滑动锁屏" : "严格模式，锁屏时暂停操作";
+  renderAdminNotifications(info.notifications_enabled);
   $("admin-mcp-state").textContent = mcp.enabled ? "已启用" : "未启用";
   $("admin-mcp-state").dataset.tone = mcp.enabled ? "ok" : "";
   $("admin-mcp-url").textContent = mcp.url;
@@ -3427,6 +3526,7 @@ $("admin-tab").addEventListener("click", () => {
   exitFullscreen();
   state.view = "admin";
   stopToolRequests();
+  resetNotifications();
   state.statusRequest?.abort();
   state.statusRequest = null;
   state.appsRequest?.abort();
@@ -3449,15 +3549,16 @@ $("admin-logs-load").addEventListener("click", () => {
 function bindAdminAction(id, path, body, success, confirmation = "") {
   const button = $("admin-" + id);
   // Serialize opposite policy changes but keep emergency restore independent.
-  const buttons = ["unattended", "startup-black", "lock-policy"].includes(path)
+  const buttons = ["unattended", "startup-black", "lock-policy", "notifications"].includes(path)
     ? [...button.parentElement.querySelectorAll("button")] : [button];
   button.addEventListener("click", () => {
     if (confirmation && !window.confirm(confirmation)) return;
     void adminTask(buttons, async signal => {
       $("admin-notice").dataset.tone = "";
       $("admin-notice").textContent = "正在执行…";
-      await api("/api/admin/" + path, body(), { signal });
+      const result = await api("/api/admin/" + path, body(), { signal });
       if (signal.aborted) return;
+      if (path === "notifications") renderAdminNotifications(result.notifications_enabled);
       $("admin-notice").dataset.tone = "";
       $("admin-notice").textContent = success;
       if (path === "web-restart") {
@@ -3476,6 +3577,8 @@ bindAdminAction("black-on", "startup-black", () => ({ enabled: true }), "已开�
 bindAdminAction("black-off", "startup-black", () => ({ enabled: false }), "已关闭启动黑屏并请求恢复实体屏。");
 bindAdminAction("lock-strict", "lock-policy", () => ({ policy: "strict" }), "已启用严格锁屏策略。");
 bindAdminAction("lock-swipe", "lock-policy", () => ({ policy: "swipe" }), "已允许无密码的滑动锁屏。");
+bindAdminAction("notifications-on", "notifications", () => ({ enabled: true }), "已开启系统通知与验证码读取。");
+bindAdminAction("notifications-off", "notifications", () => ({ enabled: false }), "已关闭系统通知与验证码读取。");
 bindAdminAction("wake", "wake", () => ({}), "已唤醒手机。");
 bindAdminAction("panel-off", "panel-off", () => ({ seconds: Number($("admin-panel-sec").value) }), "已请求黑屏测试。需要提前结束时，请点击紧急恢复实体屏。");
 bindAdminAction("panel-restore", "panel-restore", () => ({}), "已请求紧急恢复实体屏。");
@@ -3535,6 +3638,7 @@ for (const button of workspaceButtons) button.addEventListener("click", () => {
   finishRecording("已切换屏幕，录制结束");
   const fromAdmin = state.view === "admin";
   leaveAdmin();
+  resetNotifications();
   state.workspace = button.dataset.ws;
   panelNotice("tasks-notice");
   renderTasksList();
