@@ -8,11 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"log"
 	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -25,8 +27,13 @@ import (
 )
 
 const (
-	maxScripts     = 32
-	maxScriptBytes = 256 << 10
+	maxScripts       = 32
+	maxScriptBytes   = 256 << 10
+	maxTopLevelSteps = 30
+	maxBranchSteps   = 16
+	maxBranchDepth   = 2
+	maxStaticSteps   = 64
+	maxExecutedSteps = 80
 )
 
 var (
@@ -46,53 +53,71 @@ type scriptParam struct {
 }
 
 type scriptStep struct {
-	Op          string `json:"op"`
-	Optional    bool   `json:"optional,omitempty"`
-	Component   string `json:"component,omitempty"`
-	URL         string `json:"url,omitempty"`
-	URI         string `json:"uri,omitempty"`
-	Query       string `json:"query,omitempty"`
-	Text        string `json:"text,omitempty"`
-	ByTouch     *bool  `json:"by_touch,omitempty"`
-	Index       int    `json:"index,omitempty"`
-	TimeoutSec  int    `json:"timeout_sec,omitempty"`
-	WaitMS      *int   `json:"wait_ms,omitempty"`
-	X           int    `json:"x,omitempty"`
-	Y           int    `json:"y,omitempty"`
-	X1          int    `json:"x1,omitempty"`
-	Y1          int    `json:"y1,omitempty"`
-	X2          int    `json:"x2,omitempty"`
-	Y2          int    `json:"y2,omitempty"`
-	DurationMS  int    `json:"duration_ms,omitempty"`
-	Key         string `json:"key,omitempty"`
-	MS          int    `json:"ms,omitempty"`
-	PackageName string `json:"package_name,omitempty"`
-	FileName    string `json:"file_name,omitempty"`
+	Op           string       `json:"op"`
+	Optional     bool         `json:"optional,omitempty"`
+	Component    string       `json:"component,omitempty"`
+	URL          string       `json:"url,omitempty"`
+	URI          string       `json:"uri,omitempty"`
+	Query        string       `json:"query,omitempty"`
+	Text         string       `json:"text,omitempty"`
+	ByTouch      *bool        `json:"by_touch,omitempty"`
+	Index        int          `json:"index,omitempty"`
+	TimeoutSec   int          `json:"timeout_sec,omitempty"`
+	WaitMS       *int         `json:"wait_ms,omitempty"`
+	X            int          `json:"x,omitempty"`
+	Y            int          `json:"y,omitempty"`
+	X1           int          `json:"x1,omitempty"`
+	Y1           int          `json:"y1,omitempty"`
+	X2           int          `json:"x2,omitempty"`
+	Y2           int          `json:"y2,omitempty"`
+	DurationMS   int          `json:"duration_ms,omitempty"`
+	Key          string       `json:"key,omitempty"`
+	MS           int          `json:"ms,omitempty"`
+	PackageName  string       `json:"package_name,omitempty"`
+	FileName     string       `json:"file_name,omitempty"`
+	Retry        int          `json:"retry,omitempty"`
+	RetryDelayMS int          `json:"retry_delay_ms,omitempty"`
+	SaveAs       string       `json:"save_as,omitempty"`
+	ThenSteps    []scriptStep `json:"then_steps,omitempty"`
+	ElseSteps    []scriptStep `json:"else_steps,omitempty"`
 }
 
 type scriptDef struct {
-	Name        string        `json:"name"`
-	Title       string        `json:"title,omitempty"`
-	Description string        `json:"description,omitempty"`
-	Params      []scriptParam `json:"params,omitempty"`
-	Steps       []scriptStep  `json:"steps"`
-	UpdatedAt   string        `json:"updated_at,omitempty"`
+	Name        string          `json:"name"`
+	Title       string          `json:"title,omitempty"`
+	Description string          `json:"description,omitempty"`
+	Params      []scriptParam   `json:"params,omitempty"`
+	Steps       []scriptStep    `json:"steps"`
+	Schedule    *scriptSchedule `json:"schedule,omitempty"`
+	UpdatedAt   string          `json:"updated_at,omitempty"`
 }
 
 func (def scriptDef) clone() scriptDef {
 	def.Params = slices.Clone(def.Params)
-	def.Steps = slices.Clone(def.Steps)
-	for i, step := range def.Steps {
+	def.Steps = cloneSteps(def.Steps)
+	if def.Schedule != nil {
+		schedule := *def.Schedule
+		schedule.Params = maps.Clone(schedule.Params)
+		def.Schedule = &schedule
+	}
+	return def
+}
+
+func cloneSteps(steps []scriptStep) []scriptStep {
+	steps = slices.Clone(steps)
+	for i, step := range steps {
 		if step.ByTouch != nil {
 			v := *step.ByTouch
-			def.Steps[i].ByTouch = &v
+			steps[i].ByTouch = &v
 		}
 		if step.WaitMS != nil {
 			v := *step.WaitMS
-			def.Steps[i].WaitMS = &v
+			steps[i].WaitMS = &v
 		}
+		steps[i].ThenSteps = cloneSteps(step.ThenSteps)
+		steps[i].ElseSteps = cloneSteps(step.ElseSteps)
 	}
-	return def
+	return steps
 }
 
 type scriptStore struct {
@@ -216,6 +241,21 @@ func (step *scriptStep) fields() []*string {
 	return []*string{&step.Component, &step.URL, &step.URI, &step.Query, &step.Text, &step.Key, &step.PackageName, &step.FileName}
 }
 
+func walkSteps(steps []scriptStep, depth int, visit func(scriptStep, int) error) error {
+	for i, step := range steps {
+		if err := visit(step, depth); err != nil {
+			return fmt.Errorf("step %d: %w", i+1, err)
+		}
+		if err := walkSteps(step.ThenSteps, depth+1, visit); err != nil {
+			return fmt.Errorf("step %d then_steps: %w", i+1, err)
+		}
+		if err := walkSteps(step.ElseSteps, depth+1, visit); err != nil {
+			return fmt.Errorf("step %d else_steps: %w", i+1, err)
+		}
+	}
+	return nil
+}
+
 func validateScript(def scriptDef) error {
 	if !scriptNamePattern.MatchString(def.Name) {
 		return errors.New("invalid script name: use 1..48 letters, digits, underscores or hyphens")
@@ -223,7 +263,7 @@ func validateScript(def scriptDef) error {
 	if !validScriptString(def.Title, 64, false) || !validScriptString(def.Description, 240, false) {
 		return errors.New("invalid script title or description")
 	}
-	if len(def.Params) > 8 || len(def.Steps) < 1 || len(def.Steps) > 30 {
+	if len(def.Params) > 8 || len(def.Steps) < 1 || len(def.Steps) > maxTopLevelSteps {
 		return errors.New("scripts require 1..30 steps and at most 8 parameters")
 	}
 	declared := make(map[string]bool)
@@ -234,23 +274,44 @@ func validateScript(def scriptDef) error {
 		}
 		declared[param.Name] = true
 	}
-	for i, step := range def.Steps {
+	// Collect every declared output before checking references, including both
+	// sides of a conditional. Only the chosen branch can assign it at runtime.
+	total := 0
+	if err := walkSteps(def.Steps, 0, func(step scriptStep, depth int) error {
+		total++
+		if total > maxStaticSteps {
+			return errors.New("at most 64 steps including all branches")
+		}
+		if depth >= maxBranchDepth && step.Op == "if_text" {
+			return errors.New("if_text nesting exceeds depth 2")
+		}
+		if err := validateScriptStep(step, true); err != nil {
+			return err
+		}
+		if step.Op == "extract_text" {
+			declared[step.SaveAs] = true
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if err := walkSteps(def.Steps, 0, func(step scriptStep, _ int) error {
 		for _, field := range step.fields() {
 			for _, match := range placeholderPattern.FindAllStringSubmatch(*field, -1) {
 				if !declared[match[1]] {
-					return fmt.Errorf("step %d: undeclared parameter %s", i+1, match[1])
+					return fmt.Errorf("undeclared parameter %s", match[1])
 				}
 			}
 			literal := placeholderPattern.ReplaceAllString(*field, "")
 			if strings.Contains(literal, "{{") || strings.Contains(literal, "}}") {
-				return fmt.Errorf("step %d: malformed parameter placeholder", i+1)
+				return errors.New("malformed parameter placeholder")
 			}
 		}
-		if err := validateScriptStep(step, true); err != nil {
-			return fmt.Errorf("step %d: %w", i+1, err)
-		}
+		return nil
+	}); err != nil {
+		return err
 	}
-	return nil
+	return validateSchedule(def)
 }
 
 // Only the values of templated fields can be deferred. The op, allowed fields
@@ -275,11 +336,28 @@ func validateScriptStep(step scriptStep, templates bool) error {
 	if step.Index < 0 || step.Index >= 250 || step.TimeoutSec < 0 || step.TimeoutSec > 15 {
 		return errors.New("index must be 0..249 and timeout_sec must be 1..15 when set")
 	}
+	if step.Retry < 0 || step.Retry > 5 || (step.RetryDelayMS != 0 && (step.RetryDelayMS < 200 || step.RetryDelayMS > 5000)) {
+		return errors.New("retry must be 0..5 and retry_delay_ms must be 0 or 200..5000")
+	}
 	point := func(x, y int) bool { return x >= 0 && x < 2560 && y >= 0 && y < 2560 }
 	// Clear the fields consumed by this op so stray arguments fail closed.
 	extra := step
 	extra.Op, extra.Optional = "", false
+	extra.Retry, extra.RetryDelayMS = 0, 0
 	switch step.Op {
+	case "if_text":
+		if step.Retry > 0 || step.TimeoutSec > 10 || strings.TrimSpace(step.Query) == "" || !validQuery(step.Query) {
+			return errors.New("if_text requires a valid non-blank query, timeout_sec 0..10 and no retry")
+		}
+		if len(step.ThenSteps)+len(step.ElseSteps) == 0 || len(step.ThenSteps) > maxBranchSteps || len(step.ElseSteps) > maxBranchSteps {
+			return errors.New("if_text requires at least one step and at most 16 per branch")
+		}
+		extra.Query, extra.TimeoutSec, extra.ThenSteps, extra.ElseSteps = "", 0, nil, nil
+	case "extract_text":
+		if !paramNamePattern.MatchString(step.SaveAs) || !validQuery(step.Query) || step.Index > 20 {
+			return errors.New("extract_text requires a valid save_as, optional query and index 0..20")
+		}
+		extra.SaveAs, extra.Query, extra.Index = "", "", 0
 	case "launch_app":
 		pkg, activity, ok := strings.Cut(step.Component, "/")
 		if (!dynamic(step.Component) && (!ok || pkg == "" || activity == "" || strings.Contains(activity, "/"))) || len(step.Component) > 512 ||
@@ -362,7 +440,7 @@ func validateScriptStep(step scriptStep, templates bool) error {
 	default:
 		return errors.New("unknown script operation")
 	}
-	if extra != (scriptStep{}) {
+	if !reflect.ValueOf(extra).IsZero() {
 		return fmt.Errorf("unexpected field for %s", step.Op)
 	}
 	return nil
@@ -374,7 +452,7 @@ func renderTemplate(raw string, values map[string]string) (string, error) {
 		name := match[2 : len(match)-2]
 		value, ok := values[name]
 		if !ok {
-			err = fmt.Errorf("missing parameter %s", name)
+			err = fmt.Errorf("missing parameter or unassigned variable %s", name)
 		}
 		return value
 	})
@@ -387,7 +465,7 @@ func renderTemplate(raw string, values map[string]string) (string, error) {
 func resolveScriptParams(def scriptDef, supplied map[string]string) (map[string]string, error) {
 	// Only parameters used exclusively as clipboard text may contain tabs or newlines.
 	clipboard := make(map[string]bool)
-	for _, step := range def.Steps {
+	walkSteps(def.Steps, 0, func(step scriptStep, _ int) error {
 		for _, field := range step.fields() {
 			for _, match := range placeholderPattern.FindAllStringSubmatch(*field, -1) {
 				name := match[1]
@@ -395,7 +473,8 @@ func resolveScriptParams(def scriptDef, supplied map[string]string) (map[string]
 				clipboard[name] = (!seen || allowed) && step.Op == "set_clipboard" && field == &step.Text
 			}
 		}
-	}
+		return nil
+	})
 	values := make(map[string]string, len(def.Params))
 	for _, param := range def.Params {
 		value, ok := supplied[param.Name]
@@ -418,29 +497,55 @@ func resolveScriptParams(def scriptDef, supplied map[string]string) (map[string]
 	return values, nil
 }
 
-// Resolve the complete script before any device write. Parameter values are
-// data, so a placeholder in a replacement is never interpreted a second time.
-func prepareSteps(def scriptDef, params map[string]string) ([]scriptStep, error) {
+type preparedScript struct {
+	steps []scriptStep
+	vars  map[string]string
+}
+
+func renderStep(step scriptStep, vars map[string]string) (scriptStep, error) {
+	for _, field := range step.fields() {
+		value, err := renderTemplate(*field, vars)
+		if err != nil {
+			return scriptStep{}, err
+		}
+		*field = value
+	}
+	return step, validateScriptStep(step, false)
+}
+
+// Preflight parameter-only steps before any write, preserving the original
+// templates for execution. An extraction may overwrite even a declared param.
+func prepareSteps(def scriptDef, params map[string]string) (preparedScript, error) {
 	if err := validateScript(def); err != nil {
-		return nil, err
+		return preparedScript{}, err
 	}
 	values, err := resolveScriptParams(def, params)
 	if err != nil {
-		return nil, err
+		return preparedScript{}, err
 	}
-	steps := slices.Clone(def.Steps)
-	for i := range steps {
-		for _, field := range steps[i].fields() {
-			*field, err = renderTemplate(*field, values)
-			if err != nil {
-				return nil, err
+	outputs := make(map[string]bool)
+	err = walkSteps(def.Steps, 0, func(step scriptStep, _ int) error {
+		deferRender := false
+		for _, field := range step.fields() {
+			for _, match := range placeholderPattern.FindAllStringSubmatch(*field, -1) {
+				if _, exists := values[match[1]]; !exists || outputs[match[1]] {
+					deferRender = true
+				}
 			}
 		}
-		if err := validateScriptStep(steps[i], false); err != nil {
-			return nil, fmt.Errorf("step %d: %w", i+1, err)
+		if step.Op == "extract_text" {
+			outputs[step.SaveAs] = true
 		}
+		if deferRender {
+			return nil
+		}
+		_, err := renderStep(step, values)
+		return err
+	})
+	if err != nil {
+		return preparedScript{}, err
 	}
-	return steps, nil
+	return preparedScript{steps: def.Steps, vars: values}, nil
 }
 
 func scriptTimeout(seconds *int) (time.Duration, error) {
@@ -463,6 +568,7 @@ type scriptRunResult struct {
 	Error          string             `json:"error,omitempty"`
 	ElapsedMS      int64              `json:"elapsed_ms"`
 	Results        []scriptStepResult `json:"results"`
+	Outputs        map[string]string  `json:"outputs,omitempty"`
 	TopActivity    *string            `json:"top_activity"`
 	ObserveAgain   bool               `json:"observe_again"`
 }
@@ -496,6 +602,7 @@ type scriptRunRecord struct {
 	ElapsedMS      int64              `json:"elapsed_ms"`
 	TopActivity    *string            `json:"top_activity"`
 	Logs           []scriptStepResult `json:"logs"`
+	Outputs        map[string]string  `json:"outputs,omitempty"`
 }
 
 type trackedScriptRun struct {
@@ -513,7 +620,7 @@ type scriptRunTracker struct {
 	records []*trackedScriptRun
 	// A long run can outlive its history slot while the other screen runs short scripts.
 	active    []scriptRunControl
-	activeWeb map[string]context.CancelFunc
+	stoppable map[string]context.CancelFunc
 }
 
 func (s *console) scriptRuns() *scriptRunTracker {
@@ -528,19 +635,33 @@ func (s *console) scriptRuns() *scriptRunTracker {
 func (t *scriptRunTracker) start(actor, ws string, def scriptDef, cancel context.CancelFunc) scriptRunRecord {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	rec := t.addLocked(actor, ws, def, "running", "")
+	t.active = slices.Insert(t.active, 0, scriptRunControl{id: rec.RunID, workspace: ws, actor: actor})
+	if (actor == "web" || actor == "schedule") && cancel != nil {
+		if t.stoppable == nil {
+			t.stoppable = make(map[string]context.CancelFunc)
+		}
+		t.stoppable[rec.RunID] = cancel
+	}
+	return rec
+}
+
+func (t *scriptRunTracker) recordSkipped(actor, ws string, def scriptDef, reason string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.addLocked(actor, ws, def, "skipped", reason)
+}
+
+func (t *scriptRunTracker) addLocked(actor, ws string, def scriptDef, status, reason string) scriptRunRecord {
 	id, _ := randomHex(8)
 	now := time.Now().UTC()
 	rec := scriptRunRecord{
 		RunID: id, Actor: actor, Script: def.Name, Title: def.Title, WorkspaceID: ws,
-		Status: "running", StepsTotal: len(def.Steps), StartedAt: now.Format(time.RFC3339),
+		Status: status, Error: reason, StepsTotal: len(def.Steps), StartedAt: now.Format(time.RFC3339),
 		Logs: []scriptStepResult{},
 	}
-	t.active = slices.Insert(t.active, 0, scriptRunControl{id: id, workspace: ws, actor: actor})
-	if actor == "web" && cancel != nil {
-		if t.activeWeb == nil {
-			t.activeWeb = make(map[string]context.CancelFunc)
-		}
-		t.activeWeb[id] = cancel
+	if status == "skipped" {
+		rec.FinishedAt = rec.StartedAt
 	}
 	const limit = 12
 	if len(t.records) == limit {
@@ -564,6 +685,7 @@ func (t *scriptRunTracker) stepStart(runID string, step int, op string) {
 	defer t.mu.Unlock()
 	if rec := t.runningLocked(runID); rec != nil {
 		rec.CurrentStep, rec.CurrentOp = step, op
+		rec.StepsTotal = max(rec.StepsTotal, step)
 		rec.ElapsedMS = time.Since(rec.startedAt).Milliseconds()
 	}
 }
@@ -592,7 +714,7 @@ func (t *scriptRunTracker) finish(runID string, status string, res scriptRunResu
 			break
 		}
 	}
-	delete(t.activeWeb, runID)
+	delete(t.stoppable, runID)
 	rec := t.runningLocked(runID)
 	if rec == nil {
 		return
@@ -602,10 +724,12 @@ func (t *scriptRunTracker) finish(runID string, status string, res scriptRunResu
 	rec.Status, rec.FinishedAt = status, now.Format(time.RFC3339)
 	rec.ElapsedMS = now.Sub(rec.startedAt).Milliseconds()
 	rec.TopActivity, rec.FailedStep, rec.Error = res.TopActivity, res.FailedStep, errMsg
+	rec.Outputs = maps.Clone(res.Outputs)
+	rec.StepsTotal = max(rec.StepsTotal, res.StepsTotal)
 	if rec.Error == "" {
 		rec.Error = res.Error
 	}
-	// Cancellation may return an empty result after some steps were already logged.
+	// Preserve steps that were already logged before cancellation.
 	if len(res.Results) > len(rec.Logs) {
 		rec.Logs = append(rec.Logs, res.Results[len(rec.Logs):]...)
 	}
@@ -632,7 +756,7 @@ func (t *scriptRunTracker) stopWeb(runID, ws string) (string, string, bool) {
 		if (runID != "" && active.id != runID) || (runID == "" && active.workspace != ws) {
 			continue
 		}
-		cancel := t.activeWeb[active.id]
+		cancel := t.stoppable[active.id]
 		if cancel == nil {
 			return active.id, active.actor, false
 		}
@@ -679,6 +803,7 @@ func (t *scriptRunTracker) list() []scriptRunRecord {
 			rec.TopActivity = &top
 		}
 		rec.Logs = slices.Clone(rec.Logs)
+		rec.Outputs = maps.Clone(rec.Outputs)
 		for j, item := range rec.Logs {
 			rec.Logs[j].Detail = cloneScriptDetail(item.Detail).(map[string]any)
 		}
@@ -721,7 +846,7 @@ func (b manualScriptBridge) observe(ctx context.Context, ws, mode string, readOn
 	return b.bridge.observe(ctx, ws, mode, true, filter, query, imageFormat)
 }
 
-func (s *console) executeScript(ctx context.Context, rec scriptRunRecord, steps []scriptStep, checkGuard func() error, b scriptBridge) (scriptRunResult, error) {
+func (s *console) executeScript(ctx context.Context, rec scriptRunRecord, steps preparedScript, checkGuard func() error, b scriptBridge) (scriptRunResult, error) {
 	runs := s.scriptRuns()
 	runner := scriptRunner{
 		bridge: b, waitStable: s.waitStable,
@@ -731,7 +856,7 @@ func (s *console) executeScript(ctx context.Context, rec scriptRunRecord, steps 
 	return runner.executeSteps(ctx, rec.WorkspaceID, rec.Script, steps, checkGuard)
 }
 
-func (s *console) executeManualScript(ctx context.Context, rec scriptRunRecord, steps []scriptStep, checkGuard func() error) (scriptRunResult, error) {
+func (s *console) executeManualScript(ctx context.Context, rec scriptRunRecord, steps preparedScript, checkGuard func() error) (scriptRunResult, error) {
 	return s.executeScript(ctx, rec, steps, checkGuard, manualScriptBridge{s.bridge})
 }
 
@@ -749,8 +874,9 @@ func (r scriptRunner) executeScript(ctx context.Context, ws string, def scriptDe
 	return r.executeSteps(ctx, ws, def.Name, steps, checkGuard)
 }
 
-// Web and MCP preflight before publishing a run. Execute that exact set of steps.
-func (r scriptRunner) executeSteps(ctx context.Context, ws, name string, steps []scriptStep, checkGuard func() error) (scriptRunResult, error) {
+// Execute only the chosen branches. A retry consumes the same budget as a
+// first attempt, but produces just one log entry for the logical step.
+func (r scriptRunner) executeSteps(ctx context.Context, ws, name string, prepared preparedScript, checkGuard func() error) (scriptRunResult, error) {
 	start := time.Now()
 	guard := func() error {
 		if err := ctx.Err(); err != nil {
@@ -758,43 +884,89 @@ func (r scriptRunner) executeSteps(ctx context.Context, ws, name string, steps [
 		}
 		return checkGuard()
 	}
+	steps, vars := prepared.steps, prepared.vars
 	run := scriptRunResult{Script: name, WorkspaceID: ws, OK: true, StepsTotal: len(steps), ObserveAgain: true}
-	for i, step := range steps {
+	executed := 0
+	for len(steps) > 0 {
 		if err := guard(); err != nil {
-			return scriptRunResult{}, err
+			run.OK = false
+			return run, err
 		}
+		raw := steps[0]
+		steps = steps[1:]
+		number := len(run.Results) + 1
 		if r.onStepStart != nil {
-			r.onStepStart(i+1, step.Op)
+			r.onStepStart(number, raw.Op)
 		}
 		begin := time.Now()
-		detail, stepErr := r.runStep(ctx, ws, step)
-		// Cancellation can surface as a socket error or a cancelled settle wait.
-		// It must never be treated as an optional failure.
-		if err := ctx.Err(); err != nil {
-			return scriptRunResult{}, err
-		}
-		item := scriptStepResult{Step: i + 1, Op: step.Op, Optional: step.Optional, OK: stepErr == nil,
-			ElapsedMS: time.Since(begin).Milliseconds(), Detail: detail}
-		if stepErr == nil {
-			run.StepsCompleted++
-		} else {
-			item.Reason = scriptFailureReason(stepErr)
-			item.Skipped = step.Optional
-			if !step.Optional {
-				run.OK, run.FailedStep = false, i+1
-				run.Error = fmt.Sprintf("step %d (%s): %s", i+1, step.Op, item.Reason)
+		item := scriptStepResult{Step: number, Op: raw.Op, Optional: raw.Optional}
+		step, err := renderStep(raw, vars)
+		hard := false
+		var branch []scriptStep
+		switch {
+		case executed >= maxExecutedSteps:
+			item.Reason, hard = errStepLimit.Error(), true
+		case err != nil:
+			item.Reason, hard = err.Error(), true
+		case step.Op == "if_text":
+			executed++
+			branch, item.Detail, err = r.chooseBranch(ctx, ws, step)
+		default:
+			var interrupted error
+			item.Detail, err, interrupted = r.runWithRetry(ctx, ws, step, guard, &executed)
+			if interrupted != nil {
+				run.OK = false
+				return run, interrupted
 			}
+			if err == nil && step.Op == "extract_text" {
+				if run.Outputs == nil {
+					run.Outputs = make(map[string]string)
+				}
+				value := item.Detail["value"].(string)
+				run.Outputs[step.SaveAs], vars[step.SaveAs] = value, value
+			}
+		}
+		// Cancellation may also surface as a socket error or a cancelled settle wait.
+		if guardErr := guard(); guardErr != nil {
+			run.OK = false
+			return run, guardErr
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errHeld) {
+			run.OK = false
+			return run, err
+		}
+		if err != nil && item.Reason == "" {
+			item.Reason, hard = scriptFailureReason(err), hardScriptError(err)
+		}
+		item.OK = item.Reason == ""
+		item.ElapsedMS = time.Since(begin).Milliseconds()
+		if item.OK {
+			run.StepsCompleted++
+			if len(branch) > 0 {
+				run.StepsTotal += len(branch)
+				steps = slices.Concat(branch, steps)
+			}
+		} else if item.Optional && !hard {
+			item.Skipped = true
+		} else {
+			run.OK, run.FailedStep = false, number
+			run.Error = fmt.Sprintf("step %d (%s): %s", number, raw.Op, item.Reason)
 		}
 		run.Results = append(run.Results, item)
 		if r.onStepDone != nil {
 			r.onStepDone(item)
 		}
 		if !run.OK {
+			if hard {
+				run.ElapsedMS = time.Since(start).Milliseconds()
+				return run, nil
+			}
 			break
 		}
 	}
 	if err := guard(); err != nil {
-		return scriptRunResult{}, err
+		run.OK = false
+		return run, err
 	}
 	var status struct {
 		Top *string `json:"visible_top_activity"`
@@ -802,19 +974,92 @@ func (r scriptRunner) executeSteps(ctx context.Context, ws, name string, steps [
 	if data, err := r.bridge.call(ctx, "status", ws); err == nil && json.Unmarshal(data, &status) == nil {
 		run.TopActivity = status.Top
 	}
-	if err := guard(); err != nil {
-		return scriptRunResult{}, err
-	}
 	run.ElapsedMS = time.Since(start).Milliseconds()
+	if err := guard(); err != nil {
+		run.OK = false
+		return run, err
+	}
 	return run, nil
 }
 
+func (r scriptRunner) chooseBranch(ctx context.Context, ws string, step scriptStep) ([]scriptStep, map[string]any, error) {
+	_, _, err := r.findControl(ctx, ws, step)
+	if err == nil {
+		return step.ThenSteps, map[string]any{"matched": true, "branch": "then"}, nil
+	}
+	if !errors.Is(err, errNoMatch) {
+		return nil, nil, err
+	}
+	choice := "else"
+	if len(step.ElseSteps) == 0 {
+		choice = "none"
+	}
+	return step.ElseSteps, map[string]any{"matched": false, "branch": choice}, nil
+}
+
+// A guard failure interrupts the entire run, even for optional actions.
+func (r scriptRunner) runWithRetry(ctx context.Context, ws string, step scriptStep, guard func() error, executed *int) (detail map[string]any, stepErr, interrupted error) {
+	delay := step.RetryDelayMS
+	if delay == 0 {
+		delay = 500
+	}
+	attempts := 0
+	for {
+		attempts++
+		*executed++
+		detail, stepErr = r.runStep(ctx, ws, step)
+		if stepErr == nil || step.Op == "sleep" || attempts > step.Retry || hardScriptError(stepErr) {
+			break
+		}
+		if *executed >= maxExecutedSteps {
+			stepErr = errStepLimit
+			break
+		}
+		if err := guard(); err != nil {
+			return nil, nil, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, nil, ctx.Err()
+		case <-time.After(time.Duration(delay) * time.Millisecond):
+		}
+		if err := guard(); err != nil {
+			return nil, nil, err
+		}
+	}
+	if step.Op != "sleep" {
+		if detail == nil {
+			detail = make(map[string]any)
+		}
+		detail["attempts"] = attempts
+	}
+	return detail, stepErr, nil
+}
+
+func hardScriptError(err error) bool {
+	if errors.Is(err, errStepLimit) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errHeld) {
+		return true
+	}
+	var rejected bridgeRejection
+	if errors.As(err, &rejected) {
+		for _, reason := range []string{"device_asleep", "bfu_locked", "device_locked", "keyguard_locked", "display_busy", "wrong_user"} {
+			if strings.Contains(rejected.Error(), reason) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 var errNoMatch = errors.New("not_found")
+var errStepLimit = fmt.Errorf("executed step limit exceeded (%d)", maxExecutedSteps)
 
 func scriptFailureReason(err error) string {
 	var rejected bridgeRejection
 	var transport bridgeTransportError
 	switch {
+	case errors.Is(err, errStepLimit):
+		return errStepLimit.Error()
 	case errors.Is(err, errNoMatch):
 		return "not_found"
 	case errors.As(err, &transport):
@@ -837,6 +1082,30 @@ func scriptFailureReason(err error) string {
 
 func (r scriptRunner) runStep(ctx context.Context, ws string, step scriptStep) (map[string]any, error) {
 	switch step.Op {
+	case "extract_text":
+		meta, _, _, _, err := r.bridge.observe(ctx, ws, "controls", true, "all", step.Query, "jpeg")
+		if err != nil {
+			return nil, err
+		}
+		var obs scriptObservation
+		if json.Unmarshal(meta, &obs) != nil {
+			return nil, errors.New("invalid observation from bridge")
+		}
+		for node := range obs.controls() {
+			value := node.label()
+			if value == "" || (node.InViewport != nil && !*node.InViewport) {
+				continue
+			}
+			if step.Index > 0 {
+				step.Index--
+				continue
+			}
+			if utf8.RuneCountInString(value) > 1000 {
+				value = string([]rune(value)[:1000])
+			}
+			return map[string]any{"save_as": step.SaveAs, "value": value}, nil
+		}
+		return nil, errNoMatch
 	case "launch_app":
 		return r.call(ctx, "ai-launch", ws, step.Component)
 	case "open_url":
@@ -921,44 +1190,80 @@ func (r scriptRunner) act(ctx context.Context, ws, id, action, arg string, step 
 	return detail, nil
 }
 
+type scriptControl struct {
+	ID          int    `json:"control_id"`
+	InViewport  *bool  `json:"in_viewport"`
+	Clickable   bool   `json:"clickable"`
+	Editable    bool   `json:"editable"`
+	Password    bool   `json:"password"`
+	Text        string `json:"text"`
+	ContentDesc string `json:"content_desc"`
+	Description string `json:"description"`
+	Bounds      []int  `json:"bounds"`
+}
+
+func (node scriptControl) label() string {
+	if !node.Password {
+		for _, value := range []string{node.Text, node.ContentDesc, node.Description} {
+			if strings.TrimSpace(value) != "" {
+				return value
+			}
+		}
+	}
+	return ""
+}
+
 type scriptObservation struct {
 	Count   int `json:"controls_count"`
 	Windows []struct {
-		Nodes []struct {
-			ID         int  `json:"control_id"`
-			InViewport bool `json:"in_viewport"`
-			Clickable  bool `json:"clickable"`
-			Editable   bool `json:"editable"`
-		} `json:"nodes"`
+		Nodes    []scriptControl `json:"nodes"`
+		Controls []scriptControl `json:"controls"`
 	} `json:"windows"`
 }
 
+// The Android bridge names the controls "nodes" and content_desc "description".
+func (obs *scriptObservation) controls() iter.Seq[scriptControl] {
+	return func(yield func(scriptControl) bool) {
+		for _, window := range obs.Windows {
+			nodes := window.Controls
+			if nodes == nil {
+				nodes = window.Nodes
+			}
+			for _, node := range nodes {
+				if !yield(node) {
+					return
+				}
+			}
+		}
+	}
+}
+
 func (obs *scriptObservation) match(step scriptStep) (int, bool) {
-	if step.Op == "wait_for_text" && obs.Count > 0 {
+	readOnly := step.Op == "wait_for_text" || step.Op == "if_text"
+	if readOnly && obs.Count > 0 {
 		return 0, true
 	}
 	var preferred, fallback []int
-	for _, window := range obs.Windows {
-		for _, node := range window.Nodes {
-			if step.Op == "wait_for_text" {
-				return 0, true
+	for node := range obs.controls() {
+		if readOnly {
+			return 0, true
+		}
+		if node.ID <= 0 {
+			continue
+		}
+		visible := node.InViewport != nil && *node.InViewport
+		if step.Op == "click_text" && visible {
+			if node.Clickable {
+				preferred = append(preferred, node.ID)
+			} else {
+				fallback = append(fallback, node.ID)
 			}
-			if node.ID <= 0 {
-				continue
-			}
-			if step.Op == "click_text" && node.InViewport {
-				if node.Clickable {
-					preferred = append(preferred, node.ID)
-				} else {
-					fallback = append(fallback, node.ID)
-				}
-			}
-			if step.Op == "set_text" && node.Editable {
-				if node.InViewport {
-					preferred = append(preferred, node.ID)
-				} else {
-					fallback = append(fallback, node.ID)
-				}
+		}
+		if step.Op == "set_text" && node.Editable {
+			if visible {
+				preferred = append(preferred, node.ID)
+			} else {
+				fallback = append(fallback, node.ID)
 			}
 		}
 	}
@@ -973,17 +1278,24 @@ func (obs *scriptObservation) match(step scriptStep) (int, bool) {
 
 func (r scriptRunner) findControl(ctx context.Context, ws string, step scriptStep) (string, int, error) {
 	seconds := step.TimeoutSec
-	if seconds == 0 {
+	interval := 500 * time.Millisecond
+	if step.Op == "if_text" {
+		interval = 600 * time.Millisecond
+	} else if seconds == 0 {
 		seconds = 5
 	}
-	poll, cancel := context.WithTimeout(ctx, time.Duration(seconds)*time.Second)
-	defer cancel()
-	deadline, _ := poll.Deadline()
-	tick := time.NewTicker(500 * time.Millisecond)
+	poll := ctx
+	if seconds > 0 {
+		var cancel context.CancelFunc
+		poll, cancel = context.WithTimeout(ctx, time.Duration(seconds)*time.Second)
+		defer cancel()
+	}
+	deadline, timed := poll.Deadline()
+	tick := time.NewTicker(interval)
 	defer tick.Stop()
-	for poll.Err() == nil && time.Now().Before(deadline) {
-		meta, id, _, _, err := r.bridge.observe(poll, ws, "controls", step.Op == "wait_for_text", "all", step.Query, "jpeg")
-		if !time.Now().Before(deadline) {
+	for poll.Err() == nil && (!timed || time.Now().Before(deadline)) {
+		meta, id, _, _, err := r.bridge.observe(poll, ws, "controls", step.Op == "wait_for_text" || step.Op == "if_text", "all", step.Query, "jpeg")
+		if timed && !time.Now().Before(deadline) {
 			break
 		}
 		if err != nil {
@@ -995,6 +1307,9 @@ func (r scriptRunner) findControl(ctx context.Context, ws string, step scriptSte
 		}
 		if control, found := obs.match(step); found {
 			return id, control, nil
+		}
+		if seconds == 0 {
+			break
 		}
 		select {
 		case <-poll.Done():
@@ -1030,11 +1345,17 @@ func (s *console) listScriptsHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defs := s.scripts.list()
+	next := nextScriptRuns(defs, time.Now())
 	s.mu.Lock()
 	allowed = s.guard(w, r)
 	s.mu.Unlock()
 	if allowed {
-		writeJSON(w, 200, map[string]any{"scripts": defs})
+		// Preserve the original empty-store response for existing clients.
+		result := map[string]any{"scripts": defs}
+		if len(defs) > 0 {
+			result["next_runs"] = next
+		}
+		writeJSON(w, 200, result)
 	}
 }
 
@@ -1106,7 +1427,7 @@ func (s *console) stopScriptHTTP(w http.ResponseWriter, r *http.Request) {
 	case stopped:
 		writeJSON(w, 200, map[string]any{"stopped": true, "run_id": id})
 	default:
-		writeError(w, 404, "No running web script found")
+		writeError(w, 404, "No running web or scheduled script found")
 	}
 }
 

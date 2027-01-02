@@ -257,7 +257,8 @@ supervise() {
     else
       # The agent reads root-only configuration, then drops to UID 9999 + AID_INET itself.
       safe_file "$RUNDIR/agent.log" || exit 1
-      "$MODDIR/bin/abolt-agent" serve "$CONFIG" "$CONFIG/bridge.key" \
+      tz=$(getprop persist.sys.timezone 2>/dev/null || true)
+      TZ="$tz" "$MODDIR/bin/abolt-agent" serve "$CONFIG" "$CONFIG/bridge.key" \
         >>"$RUNDIR/agent.log" 2>&1 &
     fi
     child=$!

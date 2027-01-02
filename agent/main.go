@@ -21,12 +21,14 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
+	_ "time/tzdata"
 )
 
 const agentUID = 9999 // Android AID_NOBODY
@@ -163,7 +165,27 @@ func dropPrivileges() error {
 	return nil
 }
 
+func applyAndroidTimezone() {
+	if os.Getenv("TZ") != "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "/system/bin/getprop", "persist.sys.timezone").Output()
+	if err != nil {
+		return
+	}
+	tz := strings.TrimSpace(string(out))
+	if tz == "" {
+		return
+	}
+	if loc, err := time.LoadLocation(tz); err == nil {
+		time.Local = loc
+	}
+}
+
 func serve(dir, keyFile string) error {
+	applyAndroidTimezone()
 	if err := os.MkdirAll(dir, 0700); err != nil { return err }
 	ip, err := readListen(dir)
 	if err != nil { return err }
@@ -204,14 +226,15 @@ func serve(dir, keyFile string) error {
 	defer local.Close()
 	go s.localCommands(local)
 	go s.expireStreams(ctx)
+	go s.runScheduler(ctx)
 	server := &http.Server{
 		Handler: s.routes(), TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}},
 		ReadHeaderTimeout: 4*time.Second, ReadTimeout: 8*time.Second, WriteTimeout: 75*time.Second,
 		IdleTimeout: 35*time.Second, MaxHeaderBytes: 16<<10,
 	}
 	go func() { <-ctx.Done(); _ = server.Close(); _ = local.Close(); s.close() }()
-	log.Printf("P4.5 listening at https://%s", address)
-	if publicOrigin != "" { log.Printf("P4.5 trusted public origin: %s", publicOrigin) }
+	log.Printf("0.5.2-p5.2 listening at https://%s", address)
+	if publicOrigin != "" { log.Printf("0.5.2-p5.2 trusted public origin: %s", publicOrigin) }
 	err = server.ServeTLS(ln, "", "")
 	s.close()
 	if errors.Is(err, http.ErrServerClosed) { return nil }

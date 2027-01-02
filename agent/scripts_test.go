@@ -861,10 +861,321 @@ func TestScriptMCP(t *testing.T) {
 	}
 	call("run_script", `{"name":"demo","timeout_sec":61}`, true, "5..60")
 	call("manage_script", `{"action":"delete","name":"demo"}`, false, `"deleted":true`)
+	call("manage_script", `{"action":"save","script":{"name":"nested","schedule":{"enabled":true,"cron":"0 9 * * 1-5"},"steps":[
+		{"op":"if_text","query":"first","then_steps":[{"op":"if_text","query":"second","else_steps":[
+			{"op":"extract_text","save_as":"label","retry":1,"retry_delay_ms":200}]}]},
+		{"op":"set_clipboard","text":"{{label}}"}]}}`, false, `"saved":true`)
+	call("manage_script", `{"action":"get","name":"nested"}`, false, `"save_as":"label"`)
 	call("run_script", `{"name":"demo"}`, true, "script not found")
 	call("device_action", `{"workspace":"human","action":"list_packages","query":"\n"}`, true, "Invalid package query")
 	call("device_action", `{"workspace":"human","action":"force_stop","package_name":"com.example"}`, true, "human_intervention")
 	call("device_action", `{"action":"install_apk","file_name":"../bad.apk"}`, true, "Invalid APK filename")
 	call("device_action", `{"action":"open_deeplink","uri":"intent://invalid"}`, true, "Invalid deep link")
 	call("device_action", `{"action":"set_clipboard"}`, true, "text is required")
+}
+
+func TestScriptBranchValidationAndClone(t *testing.T) {
+	leaf := []scriptStep{{Op: "sleep", MS: 1}}
+	branch := scriptStep{Op: "if_text", Query: "q", ThenSteps: leaf}
+	nested := scriptStep{Op: "if_text", Query: "q", ElseSteps: []scriptStep{branch}}
+	for _, step := range []scriptStep{
+		{Op: "extract_text"}, {Op: "extract_text", SaveAs: "1bad"},
+		{Op: "extract_text", SaveAs: "x", Index: 21}, {Op: "extract_text", SaveAs: "x", Query: "\n"},
+		{Op: "extract_text", SaveAs: "x", Retry: -1}, {Op: "extract_text", SaveAs: "x", Retry: 6},
+		{Op: "extract_text", SaveAs: "x", RetryDelayMS: 199}, {Op: "extract_text", SaveAs: "x", RetryDelayMS: 5001},
+		{Op: "if_text", Query: "q"}, {Op: "if_text", Query: " ", ElseSteps: leaf},
+		{Op: "if_text", Query: "q", Retry: 1, ThenSteps: leaf}, {Op: "if_text", Query: "q", TimeoutSec: 11, ThenSteps: leaf},
+		{Op: "if_text", Query: "q", ThenSteps: slices.Repeat(leaf, 17)},
+		{Op: "if_text", Query: "q", ElseSteps: slices.Repeat(leaf, 17)},
+		{Op: "if_text", Query: "q", ThenSteps: []scriptStep{nested}},
+		{Op: "if_text", Query: "q", ElseSteps: []scriptStep{{Op: "set_clipboard", Text: "{{missing}}"}}},
+		{Op: "sleep", MS: 1, ThenSteps: leaf}, {Op: "tap", SaveAs: "x"},
+	} {
+		if err := validateScript(scriptDef{Name: "bad", Steps: []scriptStep{step}}); err == nil {
+			t.Errorf("accepted invalid step %+v", step)
+		}
+	}
+	def := scriptDef{Name: "ok", Steps: []scriptStep{nested, {Op: "extract_text", SaveAs: "x", Index: 20, Retry: 5, RetryDelayMS: 5000}}}
+	if err := validateScript(def); err != nil {
+		t.Fatal(err)
+	}
+	// Count both sides even though at most one side will actually run.
+	wide := scriptStep{Op: "if_text", Query: "q", ThenSteps: slices.Repeat(leaf, 16), ElseSteps: slices.Repeat(leaf, 16)}
+	def.Steps = []scriptStep{wide, wide}
+	def.Steps[1].ElseSteps = def.Steps[1].ElseSteps[:14]
+	if err := validateScript(def); err != nil {
+		t.Fatal("64 steps", err)
+	}
+	def.Steps = append(def.Steps, leaf...)
+	if err := validateScript(def); err == nil {
+		t.Fatal("accepted 65 steps")
+	}
+
+	touch, wait := true, 10
+	def.Steps = []scriptStep{{Op: "if_text", Query: "q", ThenSteps: []scriptStep{branch},
+		ElseSteps: []scriptStep{{Op: "click_text", Query: "ok", ByTouch: &touch, WaitMS: &wait}}}}
+	def.Schedule = &scriptSchedule{Cron: "* * * * *", Params: map[string]string{"x": "foo"}}
+	copy := def.clone()
+	copy.Steps[0].ThenSteps[0].ThenSteps[0].MS = 2
+	*copy.Steps[0].ElseSteps[0].ByTouch = false
+	*copy.Steps[0].ElseSteps[0].WaitMS = 11
+	copy.Schedule.Cron = ""
+	copy.Schedule.Params["x"] = "bad"
+	if leaf[0].MS != 1 || !touch || wait != 10 || def.Schedule.Cron == "" || def.Schedule.Params["x"] != "foo" {
+		t.Fatal("clone aliases branches or schedule")
+	}
+}
+
+type scriptedObservations struct {
+	fakeScriptBridge
+	frames []string
+}
+
+func (b *scriptedObservations) observe(ctx context.Context, ws, mode string, readOnly bool, filter, query, format string) ([]byte, string, []byte, string, error) {
+	if len(b.frames) != 0 {
+		b.meta, b.frames = b.frames[0], b.frames[1:]
+	}
+	return b.fakeScriptBridge.observe(ctx, ws, mode, readOnly, filter, query, format)
+}
+
+func TestScriptBranchesAndExtraction(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := &scriptedObservations{frames: []string{
+			`{"windows":[]}`, `{"controls_count":1}`, `{"windows":[]}`,
+			`{"windows":[{"controls":[{"text":"hidden","password":true},{"text":"off","in_viewport":false},{"text":" "},{"text":"first"}]},
+			{"nodes":[{"description":"{{other}}","in_viewport":true}]}]}`,
+			`{"windows":[]}`,
+		}}
+		r := scriptRunner{bridge: b}
+		write := scriptStep{Op: "set_clipboard", Text: "unexpected"}
+		def := scriptDef{Name: "branch", Params: []scriptParam{{Name: "other", Default: "OK"}, {Name: "out", Default: "initial"}},
+			Steps: []scriptStep{
+				{Op: "if_text", Query: "{{other}}", TimeoutSec: 2, ThenSteps: []scriptStep{
+					{Op: "if_text", Query: "inner", ThenSteps: []scriptStep{write}, ElseSteps: []scriptStep{
+						{Op: "extract_text", Query: "target", Index: 1, SaveAs: "out"},
+					}},
+				}, ElseSteps: []scriptStep{write}},
+				{Op: "if_text", Query: "{{out}}", ThenSteps: []scriptStep{write}},
+				{Op: "set_clipboard", Text: "{{out}}-{{other}}"},
+			}}
+		run, err := r.executeScript(t.Context(), "ai", def, nil, allowScript)
+		if err != nil || !run.OK || run.StepsTotal != 5 || run.StepsCompleted != 5 || len(run.Results) != 5 || run.ElapsedMS != 600 {
+			t.Fatal("wrong branch execution", run, err)
+		}
+		for i, want := range map[int]string{0: "then", 1: "else", 3: "none"} {
+			if item := run.Results[i]; item.Detail["branch"] != want || item.Detail["matched"] != (want == "then") || !item.OK || item.Step != i+1 {
+				t.Fatalf("wrong conditional result %+v", item)
+			}
+		}
+		if !slices.Equal(b.probes, []string{"ai:controls:true:all:OK:jpeg", "ai:controls:true:all:OK:jpeg", "ai:controls:true:all:inner:jpeg",
+			"ai:controls:true:all:target:jpeg", "ai:controls:true:all:{{other}}:jpeg"}) {
+			t.Fatal("wrong queries", b.probes)
+		}
+		if run.Outputs["out"] != "{{other}}" || run.Results[2].Detail["save_as"] != "out" || run.Results[2].Detail["value"] != "{{other}}" ||
+			len(b.calls) != 2 || !slices.Equal(b.calls[0], []string{"adb-clipboard", "set", "{{other}}-OK"}) {
+			t.Fatal("output was lost or expanded again", run, b.calls)
+		}
+		tracker := &scriptRunTracker{}
+		rec := tracker.start("mcp", "ai", def, nil)
+		tracker.complete(rec.RunID, run, nil)
+		run.Outputs["out"] = "mutated"
+		history := tracker.list()
+		if history[0].Outputs["out"] != "{{other}}" || history[0].StepsTotal != 5 {
+			t.Fatal(history)
+		}
+		history[0].Outputs["out"] = "modified"
+		if tracker.list()[0].Outputs["out"] != "{{other}}" {
+			t.Fatal("outputs leaked through list")
+		}
+	})
+}
+
+func TestScriptRuntimeValidation(t *testing.T) {
+	for _, tc := range []struct {
+		text   string
+		action scriptStep
+	}{
+		{"file:///private", scriptStep{Op: "open_url", URL: "{{x}}"}},
+		{"javascript:alert(1)", scriptStep{Op: "open_deeplink", URI: "{{x}}"}},
+		{"bad package", scriptStep{Op: "force_stop", PackageName: "{{x}}"}},
+		{"../bad.apk", scriptStep{Op: "install_apk", FileName: "{{x}}"}},
+		{strings.Repeat("界", 129), scriptStep{Op: "click_text", Query: "{{x}}"}},
+		{strings.Repeat("😀", 501), scriptStep{Op: "set_text", Query: "ok", Text: "{{x}}"}},
+	} {
+		b := &fakeScriptBridge{meta: fmt.Sprintf(`{"windows":[{"controls":[{"text":%q}]}]}`, tc.text)}
+		def := scriptDef{Name: "unsafe", Steps: []scriptStep{{Op: "extract_text", SaveAs: "x"}, tc.action}}
+		run, err := (scriptRunner{bridge: b}).executeScript(t.Context(), "ai", def, nil, allowScript)
+		if err != nil || run.OK || run.FailedStep != 2 || len(b.calls) != 0 || len(b.probes) != 1 || run.Error == "" {
+			t.Fatal("unsafe rendered action", tc.action.Op, run, err, b.calls)
+		}
+	}
+	b := &fakeScriptBridge{meta: `{"windows":[]}`}
+	def := scriptDef{Name: "unassigned", Steps: []scriptStep{
+		{Op: "if_text", Query: "missing", ThenSteps: []scriptStep{{Op: "extract_text", SaveAs: "result"}}},
+		{Op: "set_clipboard", Text: "{{result}}"},
+	}}
+	run, err := (scriptRunner{bridge: b}).executeScript(t.Context(), "ai", def, nil, allowScript)
+	if err != nil || run.OK || !strings.Contains(run.Error, "unassigned variable result") || len(b.calls) != 0 {
+		t.Fatal("unassigned output was usable", run, err)
+	}
+}
+
+func TestScriptRetriesAndLimits(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		text := strings.Repeat("界", 1001)
+		b := &scriptedObservations{frames: []string{`{}`, `{}`, fmt.Sprintf(`{"windows":[{"controls":[{"text":%q,"content_desc":"ignored"}]}]}`, text)}}
+		def := scriptDef{Name: "retry", Steps: []scriptStep{{Op: "extract_text", SaveAs: "v", Retry: 2}}}
+		run, err := (scriptRunner{bridge: b}).executeScript(t.Context(), "ai", def, nil, allowScript)
+		if err != nil || !run.OK || run.Outputs["v"] != strings.Repeat("界", 1000) || run.ElapsedMS != 1000 || run.Results[0].Detail["attempts"] != 3 {
+			t.Fatal("retry or truncation failed", run, err)
+		}
+		for _, optional := range []bool{false, true} {
+			miss := &fakeScriptBridge{meta: `{}`}
+			def.Steps[0].RetryDelayMS, def.Steps[0].Optional = 200, optional
+			run, err = (scriptRunner{bridge: miss}).executeScript(t.Context(), "ai", def, nil, allowScript)
+			if err != nil || run.OK != optional || run.Results[0].Skipped != optional || run.Results[0].Reason != "not_found" || len(run.Outputs) != 0 ||
+				run.ElapsedMS != 400 || run.Results[0].Detail["attempts"] != 3 || len(miss.probes) != 3 {
+				t.Fatal("retry exhaustion", run, err)
+			}
+		}
+		def.Steps[0].Retry = 5
+		def.Steps = slices.Repeat(def.Steps, 14)
+		miss := &fakeScriptBridge{meta: `{}`}
+		run, err = (scriptRunner{bridge: miss}).executeScript(t.Context(), "ai", def, nil, allowScript)
+		if err != nil || run.OK || run.FailedStep != 14 || len(miss.probes) != 80 || run.Results[13].Detail["attempts"] != 2 || !strings.Contains(run.Error, "80") {
+			t.Fatal("execution limit failed", run, err, len(miss.probes))
+		}
+	})
+}
+
+func TestScriptHardFailuresAndCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		def := scriptDef{Name: "hard", Steps: []scriptStep{{Op: "set_clipboard", Text: "v", Retry: 5, Optional: true}, {Op: "sleep", MS: 1}}}
+		for _, reason := range []string{"device_asleep", "bfu_locked", "device_locked", "keyguard_locked", "display_busy", "wrong_user"} {
+			b := &fakeScriptBridge{fail: bridgeRejection("rejected " + reason + " private")}
+			run, err := (scriptRunner{bridge: b}).executeScript(t.Context(), "ai", def, nil, allowScript)
+			if err != nil || run.OK || run.ElapsedMS != 0 || len(run.Results) != 1 || run.Results[0].Detail["attempts"] != 1 ||
+				run.Results[0].Reason != reason || run.Results[0].Skipped || strings.Contains(run.Error, "private") {
+				t.Fatal("retried or ignored hard rejection", reason, run, err)
+			}
+		}
+		b := &fakeScriptBridge{fail: bridgeRejection("stale_snapshot")}
+		ctx, cancel := context.WithCancel(t.Context())
+		time.AfterFunc(100*time.Millisecond, cancel)
+		start := time.Now()
+		_, err := (scriptRunner{bridge: b}).executeScript(ctx, "ai", def, nil, allowScript)
+		if !errors.Is(err, context.Canceled) || len(b.calls) != 1 || time.Since(start) != 100*time.Millisecond {
+			t.Fatal("retry was not cancelled", err, b.calls)
+		}
+		b.calls = nil
+		_, err = (scriptRunner{bridge: b}).executeScript(t.Context(), "ai", def, nil, func() error {
+			if len(b.calls) > 0 {
+				return errHeld
+			}
+			return nil
+		})
+		if !errors.Is(err, errHeld) || len(b.calls) != 1 {
+			t.Fatal("retried after guard failed", err, b.calls)
+		}
+	})
+}
+
+func TestRecordInspectHTTP(t *testing.T) {
+	s := &console{address: "127.0.0.1:8443", token: "paired", tokenExpiry: time.Now().Add(time.Hour),
+		screens: &workspaces{human: workspaceState{manual: true, snapshot: "keep"}}}
+	const path = "/api/record/inspect"
+	const body = `{"workspace":"human","x":360,"y":640}`
+	handler := s.routes()
+	scriptTestRequest(t, handler, path, body, false, 401, scriptTestOrigin)
+	scriptTestRequest(t, handler, path, body, true, 403)
+	scriptTestRequest(t, handler, path, body, true, 403, "https://other.invalid")
+	for _, invalid := range []string{
+		`{"workspace":"other","x":0,"y":0}`, `{"workspace":"human","x":-1,"y":0}`,
+		`{"workspace":"human","x":2560,"y":0}`, `{"workspace":"human","x":0,"y":2560}`,
+		`{"workspace":"human","x":0}`, `{"workspace":"human","y":0}`,
+	} {
+		scriptTestRequest(t, handler, path, invalid, true, 400, scriptTestOrigin)
+	}
+	scriptTestRequest(t, handler, path, `{"workspace":"ai","x":0,"y":0}`, true, 409, scriptTestOrigin)
+	a := &s.screens.human
+	a.switching = true
+	scriptTestRequest(t, handler, path, body, true, 409, scriptTestOrigin)
+	a.switching = false
+	a.ops.Lock()
+	defer a.ops.Unlock()
+	b := &fakeScriptBridge{meta: `{"windows":[
+		{"nodes":[{"bounds":[0,0,10,10],"description":"same"},{"text":"same","password":true,"bounds":[360,640,361,641]}]},
+		{"controls":[{"bounds":[0,0,700,800],"text":"parent"},{"bounds":[350,630,370,650],"content_desc":"same","editable":true},
+			{"bounds":[360,640,362,642],"text":"password","password":true},{"bounds":[360,640,362,642],"text":" "},
+			{"bounds":[358,639,360,641],"text":"right edge"},{"bounds":[359,639,361,640],"text":"bottom edge"}]}]}`}
+	inspect := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { s.inspectRecord(w, r, b) })
+	var hit struct {
+		Matched   bool
+		Op, Query string
+		Index     int
+		Bounds    []int
+		Editable  bool
+	}
+	got := scriptTestRequest(t, inspect, path, body, true, 200, scriptTestOrigin)
+	if json.Unmarshal([]byte(got), &hit) != nil || !hit.Matched || hit.Op != "click_text" || hit.Query != "same" || hit.Index != 1 ||
+		!hit.Editable || !slices.Equal(hit.Bounds, []int{350, 630, 370, 650}) || a.snapshot != "keep" ||
+		!slices.Equal(b.probes, []string{"human:controls:true:all::jpeg"}) || len(b.calls) != 0 {
+		t.Fatal("incorrect smallest hit, duplicate index or snapshot", got, b.probes)
+	}
+	got = scriptTestRequest(t, inspect, path, `{"workspace":"human","x":0,"y":0}`, true, 200, scriptTestOrigin)
+	if !strings.Contains(got, `"editable":false`) || !strings.Contains(got, `"index":0`) || !strings.Contains(got, `"query":"same"`) {
+		t.Fatal("left/top edge or node description lost", got)
+	}
+	b.meta = `{"windows":[{"controls":[{"password":true,"text":"secret","bounds":[0,0,720,1280]}]}]}`
+	if got := scriptTestRequest(t, inspect, path, body, true, 200, scriptTestOrigin); strings.TrimSpace(got) != `{"matched":false}` {
+		t.Fatal("password returned", got)
+	}
+	b.meta = "malformed secret"
+	if got := scriptTestRequest(t, inspect, path, body, true, 503, scriptTestOrigin); strings.Contains(got, "secret") {
+		t.Fatal("raw bridge data returned", got)
+	}
+}
+
+type staleFirstActionBridge struct{ fakeScriptBridge }
+
+func (b *staleFirstActionBridge) call(ctx context.Context, args ...string) ([]byte, error) {
+	data, err := b.fakeScriptBridge.call(ctx, args...)
+	if len(b.calls) == 1 {
+		return nil, bridgeRejection("stale_snapshot")
+	}
+	return data, err
+}
+
+func TestScriptClickRetryUsesNewSnapshot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := &staleFirstActionBridge{}
+		b.meta = `{"windows":[{"nodes":[{"control_id":4,"in_viewport":true,"clickable":true}]}]}`
+		zero := 0
+		def := scriptDef{Name: "click", Steps: []scriptStep{{Op: "click_text", Query: "OK", Retry: 2, WaitMS: &zero, RetryDelayMS: 250}}}
+		run, err := (scriptRunner{bridge: b}).executeScript(t.Context(), "ai", def, nil, allowScript)
+		if err != nil || !run.OK || run.ElapsedMS != 250 || run.StepsCompleted != 1 || run.Results[0].Detail["attempts"] != 2 ||
+			len(b.calls) != 3 || len(b.probes) != 2 || b.calls[0][2] != "snap1" || b.calls[1][2] != "snap2" {
+			t.Fatal("did not reacquire snapshot", run, err, b.calls)
+		}
+	})
+}
+
+func TestScriptConditionalTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := &fakeScriptBridge{meta: `{"windows":[]}`}
+		def := scriptDef{Name: "timeout", Steps: []scriptStep{{Op: "if_text", Query: "missing", TimeoutSec: 1,
+			ElseSteps: []scriptStep{{Op: "set_clipboard", Text: "fallback"}}}}}
+		run, err := (scriptRunner{bridge: b}).executeScript(t.Context(), "ai", def, nil, allowScript)
+		if err != nil || !run.OK || run.ElapsedMS != 1000 || len(b.probes) != 2 || len(b.calls) != 2 || b.calls[0][2] != "fallback" ||
+			run.Results[0].Detail["branch"] != "else" || run.Results[0].Detail["matched"] != false {
+			t.Fatal("conditional timeout", run, err, b.probes, b.calls)
+		}
+		b.calls = nil
+		ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+		defer cancel()
+		_, err = (scriptRunner{bridge: b}).executeScript(ctx, "ai", def, nil, allowScript)
+		if !errors.Is(err, context.DeadlineExceeded) || len(b.calls) != 0 {
+			t.Fatal("script timeout entered else branch", err, b.calls)
+		}
+	})
 }

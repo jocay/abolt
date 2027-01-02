@@ -16,12 +16,14 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/pion/webrtc/v4"
 )
@@ -166,7 +168,16 @@ func (s *console) routes() http.Handler {
 	mux.HandleFunc("GET /api/scripts/runs", s.listScriptRunsHTTP)
 	mux.HandleFunc("POST /api/scripts/stop", s.stopScriptHTTP)
 	mux.HandleFunc("POST /api/scripts/delete", s.deleteScriptHTTP)
+	mux.HandleFunc("POST /api/record/inspect", s.inspectRecordHTTP)
 	mux.HandleFunc("POST /api/offer", s.offer)
+	mux.HandleFunc("GET /api/ws-stream", s.wsStream)
+	mux.HandleFunc("GET /api/clipboard", s.getClipboard)
+	mux.HandleFunc("POST /api/clipboard", s.setClipboard)
+	mux.HandleFunc("GET /api/files", s.listFiles)
+	mux.HandleFunc("POST /api/files/upload", s.uploadFile)
+	mux.HandleFunc("GET /api/files/download", s.downloadFile)
+	mux.HandleFunc("POST /api/files/install", s.installFile)
+	mux.HandleFunc("POST /api/files/delete", s.deleteFile)
 	mux.HandleFunc("POST /api/lease", s.lease)
 	mux.HandleFunc("POST /api/stop", s.stop)
 	mux.HandleFunc("POST /api/control", s.control)
@@ -174,7 +185,7 @@ func (s *console) routes() http.Handler {
 	mcpHandler := s.mcpHandler()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; media-src 'self' blob:; img-src 'self' blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; connect-src 'self' wss:; script-src 'self'; style-src 'self'; media-src 'self' blob:; img-src 'self' blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		if r.Host != s.address && (s.publicHost == "" || !strings.EqualFold(r.Host, s.publicHost)) {
@@ -185,10 +196,13 @@ func (s *console) routes() http.Handler {
 			return
 		}
 		if r.Method == http.MethodPost {
-			kind, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+			kind, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+			expected := "application/json"
+			if r.URL.Path == "/api/files/upload" { expected = "application/octet-stream" }
 			origins := r.Header.Values("Origin")
-			if len(origins) != 1 || !s.trustedOrigin(origins[0]) || kind != "application/json" {
-				writeError(w, http.StatusForbidden, "Same-origin JSON required"); return
+			if len(origins) != 1 || !s.trustedOrigin(origins[0]) || err != nil ||
+				len(r.Header.Values("Content-Type")) != 1 || kind != expected {
+				writeError(w, http.StatusForbidden, "Same-origin "+expected+" required"); return
 			}
 		}
 		mux.ServeHTTP(w, r)
@@ -283,6 +297,89 @@ func reportBridgeError(w http.ResponseWriter, err error) {
 
 func workspaceID(v string) bool { return v == "human" || v == "ai" }
 
+func (s *console) inspectRecordHTTP(w http.ResponseWriter, r *http.Request) {
+	s.inspectRecord(w, r, s.bridge)
+}
+
+func (s *console) inspectRecord(w http.ResponseWriter, r *http.Request, b scriptBridge) {
+	var req struct {
+		Workspace string `json:"workspace"`
+		X         *int   `json:"x"`
+		Y         *int   `json:"y"`
+	}
+	if !readJSON(w, r, 512, &req) {
+		return
+	}
+	s.mu.Lock()
+	if !s.guard(w, r) {
+		s.mu.Unlock()
+		return
+	}
+	if !workspaceID(req.Workspace) || req.X == nil || req.Y == nil ||
+		*req.X < 0 || *req.X >= 2560 || *req.Y < 0 || *req.Y >= 2560 {
+		s.mu.Unlock()
+		writeError(w, 400, "Invalid workspace or coordinates")
+		return
+	}
+	a := s.screen(req.Workspace)
+	if !a.manual || a.switching {
+		s.mu.Unlock()
+		writeError(w, 409, "Take over this screen to inspect controls")
+		return
+	}
+	revision := a.revision
+	s.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	defer cancel()
+	// observeManual creates a writable snapshot. Read-only observation keeps
+	// a concurrent manual script's snapshot intact without taking a.ops.
+	meta, _, _, _, err := b.observe(ctx, req.Workspace, "controls", true, "all", "", "jpeg")
+	var obs scriptObservation
+	if err != nil || json.Unmarshal(meta, &obs) != nil {
+		writeError(w, 503, "Control inspection unavailable")
+		return
+	}
+	result := inspectControl(&obs, *req.X, *req.Y)
+	s.mu.Lock()
+	allowed := s.guard(w, r)
+	manual := a.manual && !a.switching && a.revision == revision
+	s.mu.Unlock()
+	if !allowed {
+		return
+	}
+	if !manual {
+		writeError(w, 409, "Workspace ownership changed")
+		return
+	}
+	writeJSON(w, 200, result)
+}
+
+func inspectControl(obs *scriptObservation, x, y int) map[string]any {
+	counts := make(map[string]int)
+	result := map[string]any{"matched": false}
+	var smallest int64
+	for node := range obs.controls() {
+		label := node.label()
+		if label == "" {
+			continue
+		}
+		index := counts[label]
+		counts[label]++
+		b := node.Bounds
+		if len(b) != 4 || x < b[0] || y < b[1] || x >= b[2] || y >= b[3] {
+			continue
+		}
+		area := int64(b[2]-b[0]) * int64(b[3]-b[1])
+		if area > 0 && (smallest == 0 || area < smallest) {
+			smallest = area
+			result = map[string]any{"matched": true, "op": "click_text", "query": label,
+				"index": index, "bounds": b, "editable": node.Editable}
+		}
+	}
+	return result
+}
+
 func (s *console) checkReadOrigin(w http.ResponseWriter, r *http.Request) bool {
 	origins := r.Header.Values("Origin")
 	if len(origins) > 0 && (len(origins) != 1 || !s.trustedOrigin(origins[0])) {
@@ -336,6 +433,10 @@ func (s *console) clearTasksHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *console) taskActionHTTP(w http.ResponseWriter, r *http.Request, ws string, valid bool, takeover string, args ...string) {
+	s.manualAction(w, r, ws, valid, "Invalid task request", takeover, args...)
+}
+
+func (s *console) manualAction(w http.ResponseWriter, r *http.Request, ws string, valid bool, invalid, takeover string, args ...string) {
 	s.mu.Lock()
 	if !s.guard(w, r) {
 		s.mu.Unlock()
@@ -343,7 +444,7 @@ func (s *console) taskActionHTTP(w http.ResponseWriter, r *http.Request, ws stri
 	}
 	if !workspaceID(ws) || !valid {
 		s.mu.Unlock()
-		writeError(w, 400, "Invalid task request")
+		writeError(w, 400, invalid)
 		return
 	}
 	a := s.screen(ws)
@@ -381,8 +482,128 @@ func (s *console) taskActionHTTP(w http.ResponseWriter, r *http.Request, ws stri
 		reportBridgeError(w, err)
 		return
 	}
+	if args[0] == "adb-clipboard" {
+		writeJSON(w, 200, map[string]bool{"ok": true})
+		return
+	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Write(data)
+}
+
+func (s *console) checkSession(w http.ResponseWriter, r *http.Request) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.guard(w, r)
+}
+
+func (s *console) getClipboard(w http.ResponseWriter, r *http.Request) {
+	if !s.checkReadOrigin(w, r) || !s.checkSession(w, r) { return }
+	data, err := s.bridge.call(r.Context(), "adb-clipboard", "get")
+	if !s.checkSession(w, r) { return }
+	if err != nil { reportBridgeError(w, err); return }
+	var clip struct { Text string `json:"text"` }
+	if json.Unmarshal(data, &clip) != nil {
+		writeError(w, 503, "Invalid clipboard response"); return
+	}
+	writeJSON(w, 200, clip)
+}
+
+func (s *console) setClipboard(w http.ResponseWriter, r *http.Request) {
+	if !s.checkSession(w, r) { return }
+	var req struct {
+		Workspace string `json:"workspace"`
+		Text *string `json:"text"`
+	}
+	if !readJSON(w, r, 32<<10, &req) { return }
+	if req.Text == nil || !validClipboardText(*req.Text) {
+		writeError(w, 400, "Invalid clipboard text"); return
+	}
+	s.manualAction(w, r, req.Workspace, true, "Invalid workspace", "Take over this screen to write the clipboard",
+		"adb-clipboard", "set", *req.Text)
+}
+
+var fileNamePattern = regexp.MustCompile(`^[A-Za-z0-9\x{4e00}-\x{9fff}._()+ \[\]@-]{1,180}$`)
+
+func validFileName(name string) bool {
+	return utf8.ValidString(name) && !strings.HasPrefix(name, ".") &&
+		!strings.Contains(name, "..") && fileNamePattern.MatchString(name)
+}
+
+func (s *console) fileReply(w http.ResponseWriter, r *http.Request, data []byte, err error) {
+	if !s.checkSession(w, r) { return }
+	if err != nil { reportBridgeError(w, err); return }
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Write(data)
+}
+
+func (s *console) listFiles(w http.ResponseWriter, r *http.Request) {
+	if !s.checkReadOrigin(w, r) || !s.checkSession(w, r) { return }
+	data, err := s.bridge.fileList(r.Context())
+	s.fileReply(w, r, data, err)
+}
+
+func (s *console) deleteFile(w http.ResponseWriter, r *http.Request) {
+	if !s.checkSession(w, r) { return }
+	var req struct { Name string `json:"name"` }
+	if !readJSON(w, r, 2048, &req) { return }
+	if !validFileName(req.Name) { writeError(w, 400, "Invalid filename"); return }
+	data, err := s.bridge.fileDelete(r.Context(), req.Name)
+	s.fileReply(w, r, data, err)
+}
+
+func (s *console) installFile(w http.ResponseWriter, r *http.Request) {
+	if !s.checkSession(w, r) { return }
+	var req struct {
+		Workspace string `json:"workspace"`
+		Name string `json:"name"`
+	}
+	if !readJSON(w, r, 2048, &req) { return }
+	ctx, cancel := context.WithTimeout(r.Context(), 65*time.Second)
+	defer cancel()
+	s.manualAction(w, r.WithContext(ctx), req.Workspace, validFileName(req.Name) && validAPKFileName(req.Name),
+		"Invalid APK request", "Take over this screen to install an APK", "adb-install-apk", req.Name)
+}
+
+func uploadName(r *http.Request) string {
+	if headers := r.Header.Values("X-File-Name"); len(headers) != 0 {
+		if len(headers) != 1 { return "" }
+		name, err := url.PathUnescape(headers[0])
+		if err != nil { return "" }
+		return name
+	}
+	return r.URL.Query().Get("name")
+}
+
+func (s *console) uploadFile(w http.ResponseWriter, r *http.Request) {
+	if !s.checkSession(w, r) { return }
+	name := uploadName(r)
+	if !validFileName(name) { writeError(w, 400, "Invalid filename"); return }
+	if r.ContentLength < 0 { writeError(w, 411, "Content-Length required"); return }
+	if r.ContentLength > maxUpload { writeError(w, 413, "Upload exceeds 256 MiB"); return }
+	rc := http.NewResponseController(w)
+	deadline := time.Now().Add(fileTimeout)
+	_ = rc.SetReadDeadline(deadline)
+	_ = rc.SetWriteDeadline(deadline)
+	data, err := s.bridge.fileUpload(r.Context(), name, r.ContentLength, io.LimitReader(r.Body, maxUpload+1))
+	s.fileReply(w, r, data, err)
+}
+
+func (s *console) downloadFile(w http.ResponseWriter, r *http.Request) {
+	if !s.checkReadOrigin(w, r) || !s.checkSession(w, r) { return }
+	name := r.URL.Query().Get("name")
+	if !validFileName(name) { writeError(w, 400, "Invalid filename"); return }
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(fileTimeout))
+	size, rc, err := s.bridge.fileDownload(r.Context(), name)
+	if err != nil { reportBridgeError(w, err); return }
+	defer rc.Close()
+	if !s.checkSession(w, r) { return }
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Disposition", `attachment; filename="`+name+`"; filename*=UTF-8''`+url.PathEscape(name))
+	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+	w.WriteHeader(http.StatusOK)
+	if n, err := io.Copy(w, io.LimitReader(rc, size)); err != nil || n != size {
+		panic(http.ErrAbortHandler)
+	}
 }
 
 type streamRef struct { Tab string `json:"tab"`; ID string `json:"stream_id"` }

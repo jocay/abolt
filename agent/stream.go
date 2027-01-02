@@ -4,8 +4,10 @@ package main
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"math/rand/v2"
 	"net/http"
 	"strconv"
 	"strings"
@@ -14,6 +16,7 @@ import (
 	"time"
 
 	"github.com/pion/rtcp"
+	"github.com/pion/rtp"
 	"github.com/pion/webrtc/v4"
 )
 
@@ -64,12 +67,21 @@ func (v videoSettings) codec() webrtc.RTPCodecCapability {
 	}
 }
 
-func (s *console) newVideoPeer(codec webrtc.RTPCodecCapability) (*webrtc.PeerConnection, error) {
-	// Register only the screen format, keeping codec selection local to this offer.
+var opusCodec = webrtc.RTPCodecCapability{
+	MimeType: webrtc.MimeTypeOpus, ClockRate: 48000, Channels: 2, SDPFmtpLine: "minptime=10;useinbandfec=1",
+}
+
+func (s *console) newVideoPeer(codec webrtc.RTPCodecCapability, audio bool) (*webrtc.PeerConnection, error) {
+	// Keep codec selection local to this offer.
 	engine := &webrtc.MediaEngine{}
 	if err := engine.RegisterCodec(webrtc.RTPCodecParameters{
 		RTPCodecCapability: codec, PayloadType: 102,
 	}, webrtc.RTPCodecTypeVideo); err != nil { return nil, err }
+	if audio {
+		if err := engine.RegisterCodec(webrtc.RTPCodecParameters{
+			RTPCodecCapability: opusCodec, PayloadType: 111,
+		}, webrtc.RTPCodecTypeAudio); err != nil { return nil, err }
+	}
 	api := webrtc.NewAPI(webrtc.WithMediaEngine(engine), webrtc.WithSettingEngine(s.settings))
 	return api.NewPeerConnection(webrtc.Configuration{})
 }
@@ -79,6 +91,12 @@ type stream struct {
 	workspace string
 	revision uint64
 	readOnly bool
+	transport string
+	ws *wsConn
+	audioMu sync.Mutex // The video reader may exit during audio startup.
+	audio *audioSource
+	audioEnabled bool
+	audioError string
 	pc *webrtc.PeerConnection
 	track *webrtc.TrackLocalStaticRTP
 	source *videoSource
@@ -103,14 +121,98 @@ type offerTicket struct {
 func (p *stream) close() {
 	p.once.Do(func() {
 		p.closed.Store(true)
-		p.cancel()
-		if p.source != nil { _ = p.source.conn.Close() }
-		_ = p.pc.Close()
+		if p.cancel != nil { p.cancel() }
+		if p.source != nil && p.source.conn != nil { _ = p.source.conn.Close() }
+		p.audioMu.Lock()
+		if p.audio != nil { _ = p.audio.conn.Close() }
+		p.audioMu.Unlock()
+		if p.ws != nil { _ = p.ws.Close() }
+		if p.pc != nil { _ = p.pc.Close() }
 	})
 }
 
 func (s *console) cancelOfferLocked() {
 	if s.pending != nil { s.pending.cancel(); s.pending = nil }
+}
+
+// Both transports reserve the same slot, including while signaling or starting
+// an encoder. A stopped or superseded request must never publish its sources.
+func (s *console) beginStream(w http.ResponseWriter, r *http.Request, ticket *offerTicket, revision uint64) (bool, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.guard(w, r) { return false, false }
+	switch {
+	case !s.mayStream(ticket.workspace, revision):
+		writeError(w, 409, "Workspace ownership changed")
+	case time.Now().Before(s.stopped[ticket.streamRef]):
+		writeError(w, 409, "Stream request was stopped")
+	case s.otherTab(ticket.Tab, ticket.workspace):
+		writeError(w, 409, "Another tab is controlling the phone; close it first")
+	default:
+		readOnly := !s.screen(ticket.workspace).manual
+		s.cancelOfferLocked()
+		s.stopStreamLocked()
+		s.pending = ticket
+		return readOnly, true
+	}
+	return false, false
+}
+
+func (s *console) finishOffer(ticket *offerTicket) {
+	s.mu.Lock()
+	if s.pending == ticket { s.pending = nil }
+	s.mu.Unlock()
+	ticket.cancel()
+}
+
+func (s *console) commitStream(ctx context.Context, r *http.Request, ticket *offerTicket, p *stream) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if ctx.Err() != nil || p.closed.Load() || s.pending != ticket || !s.authorized(r) ||
+		!s.mayStream(p.workspace, p.revision) || p.readOnly == s.screen(p.workspace).manual {
+		return false
+	}
+	s.pending = nil
+	p.expires = time.Now().Add(streamLease)
+	s.stream = p
+	if a := s.screen(p.workspace); a.reservedTab == p.Tab { a.reservedTab = "" }
+	return true
+}
+
+func (p *stream) openAudio(ctx context.Context, b bridge) {
+	// Leave time to commit video even if the helper times out.
+	if deadline, ok := ctx.Deadline(); ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline.Add(-500*time.Millisecond))
+		defer cancel()
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(p.ctx, cancel)
+	defer stop()
+	audio, err := b.audio(ctx)
+	if err != nil {
+		var rejected bridgeRejection
+		p.audioError = "audio_unavailable"
+		if errors.As(err, &rejected) { p.audioError = rejected.Error() }
+		return
+	}
+	p.audioMu.Lock()
+	defer p.audioMu.Unlock()
+	if p.closed.Load() {
+		audio.conn.Close()
+		return
+	}
+	p.audio, p.audioEnabled = audio, true
+}
+
+func (p *stream) actualVideo() videoSettings {
+	video := p.settings
+	if p.readOnly {
+		video.Size = min(p.source.Width, p.source.Height)
+		if !video.valid() { return p.settings }
+	}
+	return video
 }
 
 func (s *console) offer(w http.ResponseWriter, r *http.Request) {
@@ -120,6 +222,7 @@ func (s *console) offer(w http.ResponseWriter, r *http.Request) {
 		Revision uint64 `json:"revision"`
 		Video *videoSettings `json:"video"`
 		Adaptive bool `json:"adaptive"`
+		Audio bool `json:"audio"`
 		SDP string `json:"sdp"`
 	}
 	if !readJSON(w,r,96<<10,&req) { return }
@@ -132,44 +235,32 @@ func (s *console) offer(w http.ResponseWriter, r *http.Request) {
 	if !video.valid() { writeError(w,422,"Invalid video settings"); return }
 	ctx, cancel := context.WithTimeout(r.Context(), 16*time.Second)
 	ticket := &offerTicket{streamRef:req.streamRef, workspace:req.Workspace, cancel:cancel}
-	defer cancel()
-	s.mu.Lock()
-	if !s.guard(w,r) { s.mu.Unlock(); return }
-	if !s.mayStream(req.Workspace, req.Revision) {
-		s.mu.Unlock(); writeError(w,409,"Workspace ownership changed"); return
-	}
-	if until, ok := s.stopped[req.streamRef]; ok && time.Now().Before(until) {
-		s.mu.Unlock()
-		writeError(w,409,"Stream request was stopped"); return
-	}
-	if s.otherTab(req.Tab, req.Workspace) {
-		s.mu.Unlock()
-		writeError(w,409,"Another tab is controlling the phone; close it first")
-		return
-	}
-	readOnly := !s.screen(req.Workspace).manual
-	s.cancelOfferLocked()
-	s.stopStreamLocked()
-	s.pending = ticket
-	s.mu.Unlock()
-	defer func() {
-		s.mu.Lock()
-		if s.pending == ticket { s.pending = nil }
-		s.mu.Unlock()
-	}()
+	defer s.finishOffer(ticket)
+	readOnly, ok := s.beginStream(w, r, ticket, req.Revision)
+	if !ok { return }
 
 	codec := video.codec()
-	pc, err := s.newVideoPeer(codec)
+	wantAudio := req.Audio && offersOpus(req.SDP)
+	pc, err := s.newVideoPeer(codec, wantAudio)
 	if err != nil { writeError(w,503,"Could not create WebRTC connection"); return }
 	live, stop := context.WithCancel(s.ctx)
 	p := &stream{streamRef: req.streamRef, settings: video, workspace: req.Workspace, revision: req.Revision,
-		readOnly: readOnly, pc: pc, ctx: live, cancel: stop, connectedCh: make(chan struct{}, 1)}
+		readOnly: readOnly, transport: "webrtc", pc: pc, ctx: live, cancel: stop, connectedCh: make(chan struct{}, 1)}
 	committed := false
 	defer func() { if !committed { p.close() } }()
 	p.track, err = webrtc.NewTrackLocalStaticRTP(codec, "screen", req.Workspace)
 	if err != nil { writeError(w,503,"Could not create H.264 track"); return }
 	sender, err := pc.AddTrack(p.track)
 	if err != nil { writeError(w,503,"Could not attach H.264 track"); return }
+	var audioTrack *webrtc.TrackLocalStaticRTP
+	var audioSender *webrtc.RTPSender
+	if wantAudio {
+		audioTrack, err = webrtc.NewTrackLocalStaticRTP(opusCodec, "audio", req.Workspace)
+		if err == nil { audioSender, err = pc.AddTrack(audioTrack) }
+		if err != nil { p.audioError = "audio_unavailable: could not attach Opus track" }
+	} else if req.Audio {
+		p.audioError = "audio_unavailable: no receive-only Opus track offered"
+	}
 	if p.readOnly {
 		pc.OnDataChannel(func(dc *webrtc.DataChannel) { go dc.Close() })
 	} else {
@@ -187,7 +278,7 @@ func (s *console) offer(w http.ResponseWriter, r *http.Request) {
 	case <-ctx.Done(): writeError(w,503,"WebRTC signaling timed out"); return
 	}
 	local := pc.LocalDescription()
-	if local == nil || !strings.Contains(local.SDP, "a=sendonly") || !strings.Contains(local.SDP, "a=candidate:") {
+	if local == nil || !sendingMedia(local.SDP, "video") || !strings.Contains(local.SDP, "a=candidate:") {
 		writeError(w,503,"H.264 or LAN ICE candidates unavailable"); return
 	}
 	a := s.screen(p.workspace)
@@ -200,6 +291,14 @@ func (s *console) offer(w http.ResponseWriter, r *http.Request) {
 			writeError(w,422,"Video configuration failed"); return
 		}
 		reportBridgeError(w,err); return
+	}
+	// Drain H.264 while the optional helper starts. The bridge's video socket
+	// write timeout is shorter than the audio startup timeout.
+	go p.sendVideo(s.bridge, video.FPS)
+	if audioSender != nil && sendingMedia(local.SDP, "audio") {
+		p.openAudio(ctx, s.bridge)
+	} else if audioSender != nil {
+		p.audioError = "audio_unavailable: Opus not negotiated"
 	}
 	pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
 		wasConnected := p.connected.Swap(state == webrtc.PeerConnectionStateConnected)
@@ -218,59 +317,263 @@ func (s *console) offer(w http.ResponseWriter, r *http.Request) {
 			go p.close()
 		}
 	})
-	s.mu.Lock()
-	if ctx.Err() != nil || s.pending != ticket || !s.authorized(r) || !s.mayStream(p.workspace, p.revision) {
-		s.mu.Unlock()
+	if !s.commitStream(ctx, r, ticket, p) {
 		writeError(w,409,"Stream request was superseded"); return
 	}
-	s.pending = nil
-	p.expires = time.Now().Add(streamLease)
-	s.stream = p
-	if a.reservedTab == req.Tab { a.reservedTab = "" }
 	committed = true
-	s.mu.Unlock()
-	go p.sendVideo(s.bridge, video.FPS)
 	go p.readFeedback(s.bridge, sender, video.Bitrate, req.Adaptive)
-	actualVideo := video
-	if p.readOnly {
-		actualVideo.Size = min(p.source.Width, p.source.Height)
-		if !actualVideo.valid() {
-			actualVideo.Size = video.Size
-		}
+	if audioSender != nil {
+		go func() {
+			for {
+				if _, _, err := audioSender.ReadRTCP(); err != nil { return }
+			}
+		}()
 	}
+	if p.audio != nil { go p.sendAudioRTP(audioTrack) }
 	writeJSON(w, 200, struct {
 		Answer   *webrtc.SessionDescription `json:"answer"`
 		Video    videoSettings              `json:"video"`
 		ReadOnly bool                       `json:"read_only"`
+		AudioEnabled bool                   `json:"audio_enabled"`
+		AudioError string                   `json:"audio_error,omitempty"`
 		geometry
-	}{local, actualVideo, p.readOnly, p.source.geometry})
+	}{local, p.actualVideo(), p.readOnly, p.audioEnabled, p.audioError, p.source.geometry})
 }
 
 func videoOffer(sdp string) bool {
-	var video, data, recv, inVideo bool
+	var video, audio, data, recv bool
+	var media string
 	for _, raw := range strings.Split(sdp,"\n") {
-		line := strings.TrimSuffix(raw,"\r")
+		line := strings.TrimSpace(raw)
 		if strings.HasPrefix(line,"m=") {
 			fields := strings.Fields(line)
 			if len(fields) < 4 || fields[1] == "0" { return false }
-			inVideo = fields[0] == "m=video"
+			if (media == "m=video" || media == "m=audio") && !recv { return false }
+			media, recv = fields[0], false
 			switch {
-			case inVideo && !video:
+			case media == "m=video" && !video:
 				video = true
+			case media == "m=audio" && !audio:
+				audio = true
 			case fields[0] == "m=application" && !data && len(fields) == 4 &&
 				fields[2] == "UDP/DTLS/SCTP" && fields[3] == "webrtc-datachannel":
 				data = true
 			default:
 				return false
 			}
-		} else if inVideo {
+		} else if media == "m=video" || media == "m=audio" {
 			switch line {
-			case "a=recvonly": recv = true
+			case "a=recvonly":
+				if recv { return false }
+				recv = true
 			case "a=sendrecv", "a=sendonly", "a=inactive": return false
 			}
 		}
 	}
-	return video && recv
+	return video && (media == "m=application" || recv)
+}
+
+func offersOpus(sdp string) bool {
+	var formats []string
+	for _, raw := range strings.Split(sdp, "\n") {
+		line := strings.TrimSpace(raw)
+		if strings.HasPrefix(line, "m=") {
+			fields := strings.Fields(line)
+			formats = nil
+			if fields[0] == "m=audio" && len(fields) >= 4 { formats = fields[3:] }
+		} else if len(formats) != 0 && strings.HasPrefix(line, "a=rtpmap:") {
+			fields := strings.Fields(strings.TrimPrefix(line, "a=rtpmap:"))
+			if len(fields) == 2 && strings.EqualFold(fields[1], "opus/48000/2") {
+				for _, pt := range formats {
+					if pt == fields[0] { return true }
+				}
+			}
+		}
+	}
+	return false
+}
+
+func sendingMedia(sdp, kind string) bool {
+	active := false
+	for _, raw := range strings.Split(sdp, "\n") {
+		line := strings.TrimSpace(raw)
+		if strings.HasPrefix(line, "m=") {
+			fields := strings.Fields(line)
+			active = len(fields) >= 4 && fields[0] == "m="+kind && fields[1] != "0"
+		} else if active && line == "a=sendonly" {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *console) wsStream(w http.ResponseWriter, r *http.Request) {
+	origins := r.Header.Values("Origin")
+	if len(origins) != 1 || !s.trustedOrigin(origins[0]) {
+		writeError(w, 403, "Invalid WebSocket origin"); return
+	}
+	if !s.checkSession(w, r) { return }
+	q := r.URL.Query()
+	ws := q.Get("workspace")
+	ref := streamRef{Tab: q.Get("tab"), ID: q.Get("id")}
+	revision, err := strconv.ParseUint(q.Get("revision"), 10, 64)
+	if err != nil || !tabPattern.MatchString(ref.Tab) || !tabPattern.MatchString(ref.ID) ||
+		!workspaceID(ws) || !validWSRequest(r) {
+		writeError(w, 400, "Invalid WebSocket stream request"); return
+	}
+	video := defaultVideo
+	for name, value := range map[string]*int{"size": &video.Size, "fps": &video.FPS, "bitrate": &video.Bitrate} {
+		if q.Has(name) {
+			*value, err = strconv.Atoi(q.Get(name))
+			if err != nil { writeError(w, 422, "Invalid video settings"); return }
+		}
+	}
+	if q.Has("latency") { video.Latency = q.Get("latency") }
+	if !video.valid() { writeError(w, 422, "Invalid video settings"); return }
+	audio := q.Get("audio")
+	if audio != "" && audio != "0" && audio != "false" && audio != "1" && audio != "true" {
+		writeError(w, 400, "Invalid audio setting"); return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 16*time.Second)
+	ticket := &offerTicket{streamRef: ref, workspace: ws, cancel: cancel}
+	defer s.finishOffer(ticket)
+	readOnly, ok := s.beginStream(w, r, ticket, revision)
+	if !ok { return }
+	conn, err := upgradeWS(w, r)
+	if err != nil { return }
+	live, stop := context.WithCancel(s.ctx)
+	p := &stream{streamRef: ref, workspace: ws, revision: revision, settings: video, readOnly: readOnly,
+		transport: "ws", ws: conn, ctx: live, cancel: stop, connectedCh: make(chan struct{}, 1)}
+	committed := false
+	defer func() { if !committed { p.close() } }()
+	a := s.screen(ws)
+	a.webOps.Lock()
+	defer a.webOps.Unlock()
+	if ctx.Err() != nil { return }
+	p.source, err = s.bridge.video(ctx, ws, video, readOnly)
+	if err != nil {
+		_ = conn.WriteClose(1011, "Video unavailable")
+		return
+	}
+	// Cache the first IDR without sending any binary data ahead of hello.
+	go p.sendVideo(s.bridge, video.FPS)
+	if audio == "1" || audio == "true" { p.openAudio(ctx, s.bridge) }
+	if !s.commitStream(ctx, r, ticket, p) {
+		_ = conn.WriteClose(1008, "Stream request was superseded")
+		return
+	}
+	committed = true
+	if err := p.helloWS(); err != nil { p.close(); return }
+	p.metrics.markConnected(time.Now())
+	p.connected.Store(true)
+	p.connectedCh <- struct{}{}
+	go p.syncFrame(s.bridge)
+	go s.readWS(p)
+	go p.pingWS()
+	if p.audio != nil { go p.sendAudioWS() }
+}
+
+func (p *stream) helloWS() error {
+	hello, err := json.Marshal(map[string]any{
+		"type": "hello", "transport": p.transport, "read_only": p.readOnly, "video": p.actualVideo(),
+		"geometry": p.source.geometry, "audio_enabled": p.audioEnabled, "audio_error": p.audioError,
+	})
+	if err != nil { return err }
+	return p.ws.WriteText(hello)
+}
+
+func (p *stream) pingWS() {
+	ticker := time.NewTicker(10*time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-p.ctx.Done(): return
+		case <-ticker.C:
+			if p.ws.WritePing(nil) != nil { p.close(); return }
+		}
+	}
+}
+
+func (s *console) readWS(p *stream) {
+	defer p.close()
+	var lastSync time.Time
+	for p.ctx.Err() == nil {
+		op, data, err := p.ws.ReadMessage(8192)
+		if err != nil { return }
+		now := time.Now()
+		var msg struct {
+			Type string `json:"type"`
+			Seq uint32 `json:"seq"`
+			Event inputEvent `json:"event"`
+		}
+		if op == wsBinary {
+			var ok bool
+			msg.Event, msg.Seq, ok = decodeMotion(data, p.source.ID)
+			if !ok { return }
+			msg.Type = "input"
+		} else if json.Unmarshal(data, &msg) != nil {
+			return
+		}
+		switch msg.Type {
+		case "lease", "keyframe":
+			s.mu.Lock()
+			valid := s.stream == p && s.owns(p.streamRef) && s.token != "" && time.Now().Before(s.tokenExpiry)
+			if valid && msg.Type == "lease" { p.expires = now.Add(streamLease) }
+			s.mu.Unlock()
+			if !valid { return }
+			if msg.Type == "keyframe" && now.Sub(lastSync) >= 500*time.Millisecond {
+				lastSync = now
+				go p.syncFrame(s.bridge)
+			}
+		case "input":
+			reply := "Read-only stream"
+			if !p.readOnly { reply = s.applyInput(p, msg.Event, now) }
+			ack, _ := json.Marshal(struct {
+				Type string `json:"type"`
+				Seq uint32 `json:"seq"`
+				Reply string `json:"reply"`
+			}{"ack", msg.Seq, reply})
+			if p.ws.WriteText(ack) != nil { return }
+		default:
+			_ = p.ws.WriteClose(1008, "Unsupported stream message")
+			return
+		}
+	}
+}
+
+func (p *stream) writeMedia(kind byte, pts int64, data []byte) error {
+	frame := make([]byte, 9+len(data))
+	frame[0] = kind
+	binary.BigEndian.PutUint64(frame[1:], uint64(pts))
+	copy(frame[9:], data)
+	return p.ws.WriteBinary(frame)
+}
+
+func (p *stream) sendAudioWS() {
+	defer p.audio.conn.Close()
+	for p.ctx.Err() == nil {
+		pts, opus, err := p.audio.next()
+		if err != nil { return }
+		if len(opus) > 0 && p.writeMedia(2, pts, opus) != nil {
+			p.close()
+			return
+		}
+	}
+}
+
+func (p *stream) sendAudioRTP(track interface{ WriteRTP(*rtp.Packet) error }) {
+	defer p.audio.conn.Close()
+	seq := rtp.NewRandomSequencer()
+	header := rtp.Header{Version: 2, Marker: true, Timestamp: rand.Uint32()}
+	for p.ctx.Err() == nil {
+		_, opus, err := p.audio.next()
+		if err != nil { return }
+		if len(opus) == 0 || !p.connected.Load() { continue }
+		header.SequenceNumber = seq.NextSequenceNumber()
+		if err := track.WriteRTP(&rtp.Packet{Header: header, Payload: opus}); err != nil { return }
+		header.Marker = false
+		header.Timestamp += 960
+	}
 }
 
 // The authenticated offer owns exactly one ordered channel. Never block Pion
@@ -444,7 +747,8 @@ func (p *stream) sendVideo(b bridge, fps int) {
 		}
 	}()
 
-	packetizer := newVideoPacketizer(fps)
+	var packetizer *videoPacketizer
+	if p.ws == nil { packetizer = newVideoPacketizer(fps) }
 	started := false
 	var lastRequest time.Time
 	var pendingIDR []byte
@@ -452,6 +756,11 @@ func (p *stream) sendVideo(b bridge, fps int) {
 	var pendingQueueUs uint32
 	writeFrame := func(pts int64, data []byte, queueUs uint32, isKey bool) bool {
 		start := time.Now()
+		if p.ws != nil {
+			if p.writeMedia(1, pts, data) != nil { return false }
+			p.metrics.sent(0, time.Since(start), fps, queueUs, isKey, 0, 0)
+			return true
+		}
 		packets := packetizer.packetize(pts, data)
 		sending := time.Now()
 		for _, packet := range packets {
@@ -468,7 +777,7 @@ func (p *stream) sendVideo(b bridge, fps int) {
 		case <-p.ctx.Done():
 			return
 		case <-p.connectedCh:
-			// Immediately flush the current cached IDR on ICE Connected without waiting for bridge heartbeat.
+			// Flush the current IDR on ICE connection or after the WS hello.
 			if p.connected.Load() && !started && len(pendingIDR) > 0 {
 				if !writeFrame(pendingPTS, pendingIDR, pendingQueueUs, true) { return }
 				pendingIDR = nil
@@ -480,8 +789,8 @@ func (p *stream) sendVideo(b bridge, fps int) {
 			if !p.connected.Load() {
 				started = false
 				lastRequest = time.Time{}
-				// Retain the latest current IDR across ICE handshake so static screens
-				// emit frame #1 immediately once connected without waiting for a sync RPC.
+				// Retain a current IDR during startup so static screens emit
+				// frame #1 without having to wait for the sync RPC.
 				if len(data) > 0 {
 					if annexBIDR(data) && len(data) <= 1<<20 {
 						pendingIDR = data

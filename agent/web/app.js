@@ -31,22 +31,32 @@ const savedVideo = { human: loadVideo("human"), ai: loadVideo("ai") };
 const canDecode = !!(window.RTCRtpScriptTransform && window.RTCRtpReceiver &&
   "transform" in RTCRtpReceiver.prototype && window.Worker && window.VideoDecoder &&
   window.EncodedVideoChunk && HTMLCanvasElement.prototype.transferControlToOffscreen);
+const canWSVideo = !!(window.WebSocket && window.Worker && window.VideoDecoder &&
+  window.EncodedVideoChunk && HTMLCanvasElement.prototype.transferControlToOffscreen);
+const canWSAudio = !!(window.AudioDecoder && window.EncodedAudioChunk);
 if (!canDecode) {
   $("renderer").querySelector('[value="webcodecs"]').disabled = true;
-  $("render-hint").textContent = "当前浏览器缺少 WebCodecs、接收端编码变换或离屏画布支持，使用 WebRTC 原生播放。";
+  $("render-hint").textContent = "WebRTC 仅支持原生播放。WebSocket 使用独立线程解码和固定码率。";
+}
+if (!canWSVideo) {
+  $("transport").querySelector('[value="ws"]').disabled = true;
+  $("render-hint").textContent = "当前浏览器缺少 WebSocket、WebCodecs 或离屏画布支持，仅可使用 WebRTC，无法自动切换到 TCP。";
 }
 const savedModes = { human: loadMode("human"), ai: loadMode("ai") };
 const state = {
   paired: false, suspended: document.hidden, view: "screen", workspace: "human", tab: "",
   fullscreen: false, fsCollapsed: false,
-  generation: 0, peer: null, ref: null, abort: null, geometry: null,
+  generation: 0, peer: null, socket: null, ref: null, abort: null, geometry: null,
+  audioDesired: false, audioCtx: null, audioPlayer: null, audioError: "",
   streamReadOnly: false, watchFallback: false,
   connected: false, connecting: false, frame: false, busy: false, status: null, statusFresh: false, statusError: null,
   retry: null, attempts: 0, blocked: false, lease: null, deadline: null,
   firstDeadline: null, waitingForApp: false,
   statusTimer: null, statusRequest: null, appsRequest: null, appsLoaded: false, gesture: null,
   toolTab: "control", tasks: [], tasksLoaded: false, tasksRequest: null, taskBusy: false,
-  scripts: [], selectedScriptName: "", scriptsLoaded: false, scriptsRequest: null,
+  clipboardBusy: false, filesRequest: null, fileBusy: false, upload: null,
+  scripts: [], nextRuns: {}, selectedScriptName: "", scriptsLoaded: false, scriptsRequest: null,
+  recording: null, recordDraft: null,
   scriptRuns: [], selectedRunId: "", scriptRunsRequest: null, scriptRunsTimer: null,
   scriptEditorOpen: false, scriptSaving: false, scriptStopping: false, scriptSubmitting: false, scriptDeleting: false,
   input: null, rotating: false, composing: false, commitTimer: null,
@@ -103,24 +113,31 @@ function videoDraft() {
     fps: Number($("fps").value), bitrate: $("bitrate").valueAsNumber * 1e6, autoBitrate: $("auto-bitrate").checked };
 }
 
+function availableTransport(value) {
+  return value === "webrtc" || (value === "ws" && canWSVideo) ? value : "auto";
+}
+
 function loadMode(workspace) {
   let value;
   try { value = JSON.parse(localStorage.getItem(`abolt.mode.${workspace}`)); } catch { /* Optional. */ }
   return { adaptive: value?.adaptive !== false,
+    transport: availableTransport(value?.transport),
     latency: ["low", "ultra"].includes(value?.latency) ? value.latency : "stable",
     renderer: canDecode && value?.renderer === "webcodecs" ? "webcodecs" : "native" };
 }
 
 function modeDraft() {
-  return { adaptive: $("rate-mode").value === "adaptive", renderer: $("renderer").value, latency: $("latency").value };
+  return { adaptive: $("rate-mode").value === "adaptive", renderer: $("renderer").value,
+    latency: $("latency").value, transport: $("transport").value };
 }
 
 function sameMode(a, b) {
-  return a.adaptive === b.adaptive && a.renderer === b.renderer && a.latency === b.latency;
+  return a.adaptive === b.adaptive && a.renderer === b.renderer && a.latency === b.latency && a.transport === b.transport;
 }
 
 function validProfile(profile) {
-  return validVideo(profile) && Object.keys(profile).length === 9 &&
+  return validVideo(profile) && Object.keys(profile).length === (profile.transport === undefined ? 9 : 10) &&
+    (profile.transport === undefined || ["auto", "webrtc", "ws"].includes(profile.transport)) &&
     typeof profile.id === "string" && profile.id.trim() !== "" &&
     typeof profile.name === "string" && profile.name.trim() === profile.name && profile.name.length > 0 && profile.name.length <= 32 &&
     typeof profile.autoBitrate === "boolean" && (!profile.autoBitrate || profile.bitrate === recommendedBitrate(profile.size, profile.fps)) &&
@@ -135,15 +152,22 @@ function loadProfiles() {
     if (!Array.isArray(stored)) return valid;
     for (const profile of stored) {
       if (!validProfile(profile) || valid.some(p => p.id === profile.id || p.name === profile.name)) continue;
-      valid.push(profile);
+      valid.push({ transport: "auto", ...profile });
       if (valid.length === maxProfiles) break;
     }
   } catch { /* Storage is optional. */ }
   return valid;
 }
 
+function selectOption(label, value) {
+  const option = document.createElement("option");
+  option.textContent = label;
+  option.value = value;
+  return option;
+}
+
 function renderProfiles() {
-  $("saved-presets-group").replaceChildren(...profiles.map(p => new Option(p.name, `saved:${p.id}`)));
+  $("saved-presets-group").replaceChildren(...profiles.map(p => selectOption(p.name, `saved:${p.id}`)));
 }
 
 function selectedProfile() {
@@ -177,10 +201,12 @@ function updateQuality() {
   }
   const draft = videoDraft();
   const mode = modeDraft();
+  $("renderer").disabled = $("rate-mode").disabled = mode.transport === "ws";
   const selected = selectedProfile();
   const matches = p => sameVideoPreference(draft, p) && sameMode(mode, p);
   // A constrained profile can look identical to another one. Keep the user's selection for deletion.
-  const effective = selected && { ...videoForScreen(selected), renderer: canDecode ? selected.renderer : "native" };
+  const effective = selected && { ...videoForScreen(selected), renderer: canDecode ? selected.renderer : "native",
+    transport: availableTransport(selected.transport) };
   const match = effective && matches(effective) ? selected : profiles.find(matches);
   $("preset").value = match ? `saved:${match.id}` :
     Object.keys(presets).find(name => sameVideoPreference(draft, presets[name])) ?? "custom";
@@ -200,6 +226,7 @@ function fillQuality(video, mode) {
     $("rate-mode").value = mode.adaptive ? "adaptive" : "fixed";
     $("renderer").value = canDecode ? mode.renderer : "native";
     $("latency").value = mode.latency;
+    $("transport").value = availableTransport(mode.transport);
   }
   updateQuality();
 }
@@ -216,14 +243,15 @@ function playbackStatus() {
   const active = state.statusFresh && state.geometry && ws?.geometry_id === state.geometry.geometry_id ? ws.video : null;
   const { fps, bitrate } = state.video;
   const size = state.streamReadOnly ? Math.min(state.geometry.width, state.geometry.height) : state.video.size;
-  const adaptive = state.mode.adaptive && !active?.bitrate_rejected;
+  const tcp = !!state.socket || state.mode.transport === "ws";
+  const adaptive = !tcp && state.mode.adaptive && !active?.bitrate_rejected;
   const rate = ((active?.target_bitrate ?? bitrate) / 1e6).toFixed(2).replace(/0$/, "");
-  const renderName = state.mode.renderer === "webcodecs" ? "WebCodecs" : "WebRTC";
+  const renderName = tcp ? "WSS TCP · WebCodecs" : state.mode.renderer === "webcodecs" ? "WebRTC · WebCodecs" : "WebRTC";
   $("target").textContent = `${size}p · ${fps} FPS · ${state.video.autoBitrate ? "自动 · " : ""}${adaptive ? "动态" : "固定"} ${rate} Mbps · ${renderName}`;
   $("display-label").textContent = state.decoder ? "绘制 FPS" : "显示 FPS";
-  const buffer = state.lowDelay ? "接收缓冲已调节" : "浏览器默认缓冲";
+  const buffer = tcp ? "" : state.lowDelay ? "接收缓冲已调节" : "浏览器默认缓冲";
   const latency = { stable: "稳定", low: "低延迟", ultra: "极低延迟" }[state.mode.latency];
-  const policy = active?.bitrate_rejected ? "编码器拒绝动态调整，已保留上次目标" :
+  const policy = !tcp && active?.bitrate_rejected ? "编码器拒绝动态调整，已保留上次目标" :
     adaptive ? `码率上限 ${bitrate / 1e6} Mbps · 调节 ${active?.bitrate_updates ?? 0} 次` : "固定码率";
   const input = state.status?.input_transport;
   const transport = active && input?.geometry_id === state.geometry.geometry_id
@@ -236,7 +264,7 @@ function fallbackVideo(reason) {
   if (state.mode.latency !== "stable") {
     state.mode = { ...state.mode, latency: "stable" };
     selectVideo(state.video, reason + "，正在以原画质重试稳定模式。");
-    void connect();
+    void reconnectStream();
     return true;
   }
   if (sameVideo(state.video, presets.default)) return false;
@@ -244,13 +272,13 @@ function fallbackVideo(reason) {
   const useDefault = sameVideo(previous, state.video) || sameVideo(previous, presets.default);
   selectVideo(useDefault ? presets.default : previous,
     `${reason}，已切回${useDefault ? "默认画质" : "上次可用的画质"}。可重新调整设置。`);
-  void connect();
+  void reconnectStream();
   return true;
 }
 
 function syncStats() {
   if (!$("stats").hidden && state.connected && state.geometry && !state.suspended) {
-    state.stats ??= startStats(state.peer, screen, state.decoder);
+    state.stats ??= startStats(state.peer ?? state.decoder.network, screen, state.decoder);
     state.stats.firstFrame(state.firstFrameMs);
   } else if (state.stats) {
     state.stats.stop();
@@ -338,6 +366,11 @@ function friendly(error) {
     "Invalid video settings": "画质参数超出可用范围，请重新选择。",
     "Video configuration failed": "手机无法启动当前画质，请降低分辨率或帧率。",
     "Workspace ownership changed": "这块屏的控制权已变化，请查看当前状态。",
+    "Take over this screen to write the clipboard": "请先接管当前屏再写入手机剪贴板。",
+    "Take over this screen to install an APK": "请先接管当前屏再安装 APK。",
+    "Invalid clipboard text": "剪贴板文字无效，请检查内容和长度。",
+    "Invalid filename": "文件名不符合手机要求，请用中文、英文、数字或常用符号重新命名。",
+    "Upload exceeds 256 MiB": "单个文件不能超过 256 MiB。",
     "Task not found": "该后台任务已结束或不存在，请刷新列表。",
     "Task is running on the other workspace": "该应用正在另一块虚拟屏运行，不能跨屏抢占。",
     "Protected system package cannot be force-stopped": "系统核心进程受保护，禁止强停。",
@@ -347,6 +380,7 @@ function friendly(error) {
     "Take over this screen to run a script": "请先接管当前屏后再运行脚本。",
     "Take over this screen to stop an AI script": "该脚本由 AI 发起，点击上方「接管」即可立即中止。",
     "No running web script found": "当前没有正在运行的手动脚本。",
+    "No running web or scheduled script found": "该人工或定时任务已结束，请刷新执行记录。",
     "Workspace is busy": "当前屏正在执行其他操作，请稍后再试。",
     "script not found": "脚本不存在或已被删除，请刷新列表。",
     "AI control paused; check ownership before retrying": "切换未完成，AI 操作已暂停。请确认手机状态后重试。",
@@ -486,9 +520,9 @@ function renderOwnership() {
   $("reconnect").disabled = state.changingOwner;
   for (const button of workspaceButtons) button.disabled = state.changingOwner;
   $("preview").hidden = !staticView;
-  screen.hidden = staticView;
+  screen.hidden = staticView || !!state.socket;
   $("observer").hidden = !observing();
-  $("input-tools").hidden = observing();
+  $("input-tools").classList.toggle("read-only", observing());
   $("stream-tools").hidden = staticView;
   $("mcp-status").textContent = owner?.mcp_enabled ? "已启用 · AI 只能操作已交给它的屏幕" :
     "尚未启用。可在手机 Root 终端执行 abolt mcp-token 生成凭据。";
@@ -557,6 +591,7 @@ async function changeOwner() {
   const ws = state.workspace;
   const owner = ownerOf(ws);
   const mode = owner.mode === "manual" ? "managed" : "manual";
+  if (mode === "managed") finishRecording("交给 AI 操作，已结束录制");
   state.changingOwner = true;
   state.watchFallback = false;
   state.blocked = false;
@@ -693,7 +728,8 @@ function render() {
   $("refresh").disabled = !state.paired || !!state.appsRequest;
   renderToolTabs();
   renderToolControls();
-  screen.setAttribute("aria-disabled", String(!canPoint()));
+  (state.socket && state.decoder ? state.decoder.canvas : screen).setAttribute("aria-disabled", String(!canPoint()));
+  renderAudio();
   const ws = state.status?.workspaces?.[state.workspace];
   const unavailable = !state.statusFresh ? statusUnavailableInfo() : null;
   const restrictionInfo = state.statusFresh ? deviceRestrictionInfo() : null;
@@ -717,7 +753,7 @@ function render() {
     ? ws.visible_top_activity : "当前屏为空栈，请启动一个应用。");
   $("preview-activity").textContent = restriction || ws?.visible_top_activity || "当前屏没有运行中的应用";
   $("resolution").textContent = state.geometry
-    ? `${state.geometry.width} × ${state.geometry.height} · ${state.workspace}${state.streamReadOnly ? " · 只读" : ""}` :
+    ? `${state.geometry.width} × ${state.geometry.height} · ${state.workspace} · ${state.socket ? "WSS TCP" : "WebRTC"}${state.streamReadOnly ? " · 只读" : ""}` :
       observing() && ws ? `${ws.width} × ${ws.height} · ${state.workspace}` : "—";
   let note = unavailable ? unavailable.note : (restrictionInfo?.message || "");
   if (!note && useStaticPreview()) {
@@ -742,11 +778,11 @@ function render() {
 
 function forgetInput() {
   const pipe = state.input;
-  if (state.gesture && pipe?.channel?.readyState === "open" && !pipe.http) {
+  if (state.gesture && pipe && channelOpen(pipe) && !pipe.http) {
     // Best effort before pagehide/stop. Android also cancels when the video
     // socket closes, even if this last packet cannot be delivered.
     try {
-      pipe.channel.send(JSON.stringify({ action: "pointer", geometry_id: state.geometry.geometry_id,
+      pipe.channel.send(channelFrame(pipe, { action: "pointer", geometry_id: state.geometry.geometry_id,
         value: "cancel", points: state.gesture.sent }));
     } catch { /* The peer may already be closed. */ }
   }
@@ -775,7 +811,8 @@ function disconnect(beacon = false) {
   state.generation++;
   clearPreview();
   clearTimeout(state.retry);
-  clearTimeout(state.lease);
+  if (state.socket) clearInterval(state.lease);
+  else clearTimeout(state.lease);
   clearTimeout(state.deadline);
   clearTimeout(state.firstDeadline);
   state.retry = state.lease = state.deadline = state.firstDeadline = null;
@@ -787,12 +824,27 @@ function disconnect(beacon = false) {
   state.ref = null;
   const peer = state.peer;
   state.peer = null;
-  state.decoder?.worker.terminate();
+  if (state.socket) {
+    state.socket.close();
+    state.socket = null;
+    if (state.decoder) {
+      const { worker } = state.decoder;
+      // Let the worker close its decoder, but bound teardown if it is stuck.
+      const timeout = setTimeout(() => worker.terminate(), 1000);
+      worker.onmessage = ({ data }) => {
+        if (data.closed) { clearTimeout(timeout); worker.terminate(); }
+      };
+      worker.postMessage({ type: "close" });
+    }
+  } else state.decoder?.worker.terminate();
   state.decoder?.canvas.remove();
   state.decoder = null;
   state.lowDelay = false;
   state.rtt = undefined;
   peer?.close();
+  stopAudio();
+  state.audioError = "";
+  panelNotice("stream-notice");
   screen.srcObject = null;
   state.connected = state.connecting = state.frame = state.busy = state.rotating = false;
   state.streamReadOnly = false;
@@ -806,21 +858,35 @@ function requirePairing() {
   exitFullscreen();
   leaveAdmin();
   state.paired = false;
+  finishRecording("登录已过期，已结束录制");
+  if (state.recordDraft && state.scriptEditorOpen) state.recordDraft.json = $("script-json").value;
+  $("record-pair-note").hidden = !state.recordDraft;
   state.status = null;
   state.statusFresh = false;
   state.statusError = null;
   state.appsLoaded = false;
+  state.audioDesired = false;
+  state.audioCtx?.close().catch(() => {});
+  state.audioCtx = null;
   state.statusRequest?.abort();
   state.appsRequest?.abort();
   stopToolRequests();
+  state.upload?.abort();
+  $("clipboard-text").value = "";
+  $("files-card").open = false;
+  $("files-list").replaceChildren();
+  $("files-badge").textContent = "0";
+  panelNotice("clipboard-note");
+  panelNotice("files-notice");
   state.tasks = [];
   state.tasksLoaded = false;
   state.scripts = [];
+  state.nextRuns = {};
   state.selectedScriptName = "";
   state.scriptsLoaded = false;
   state.scriptRuns = [];
   state.selectedRunId = "";
-  closeScriptEditor();
+  closeScriptEditor(true);
   panelNotice("tasks-notice");
   panelNotice("script-result");
   renderTasksList();
@@ -832,10 +898,26 @@ function requirePairing() {
   render();
 }
 
+// A rotation, audio change or automatic retry keeps the working TCP route.
+// An explicit reconnect or a new workspace tries the saved preference afresh.
+function reconnectStream() {
+  return connect({ wsFallback: !!state.socket && state.mode.transport === "auto" });
+}
+
+function switchToWS(generation) {
+  if (generation !== state.generation || state.mode.transport !== "auto" || !canWSVideo ||
+      state.socket || state.rotating || state.suspended || navigator.onLine === false) return false;
+  void connect({ wsFallback: true });
+  return true;
+}
+
 function retryConnection(error, generation) {
   if (generation !== state.generation) return;
   if (error.status === 401) { requirePairing(); showMessage(friendly(error)); return; }
-  if (state.rotating) { void connect(); return; }
+  if (state.rotating) { void reconnectStream(); return; }
+  // A failed ICE session can end the lease before the browser reports "failed".
+  if (state.peer && state.firstFrameMs === null && error.message === "Stream ended; reconnect to continue" &&
+      switchToWS(generation)) return;
   if (error.status === 422 && fallbackVideo("当前画质无法启用")) return;
   if (error.message === "Workspace ownership changed") state.statusFresh = false;
   const otherTab = error.status === 409 && /Another tab/.test(error.message);
@@ -855,6 +937,7 @@ function retryConnection(error, generation) {
     state.statusFresh = false;
     state.statusError = { kind, error };
   }
+  const wsFallback = !!state.socket && state.mode.transport === "auto";
   void disconnect();
   showMessage(friendly(error));
   if (otherTab) {
@@ -879,7 +962,7 @@ function retryConnection(error, generation) {
   const delay = Math.min(15000, 1000 * 2 ** Math.min(state.attempts++, 4));
   const prefix = kind === "bridge_offline" ? "桥接离线 · " : kind === "https_unreachable" ? "HTTPS 不可达 · " : "";
   $("conn").textContent = `${prefix}${delay / 1000} 秒后重连`;
-  state.retry = setTimeout(() => { state.retry = null; void connect(); }, delay);
+  state.retry = setTimeout(() => { state.retry = null; void connect({ wsFallback }); }, delay);
 }
 
 function gatherICE(peer, signal) {
@@ -940,7 +1023,7 @@ function emptyStream() {
 }
 
 function syncFirstDeadline() {
-  if (!state.peer?.remoteDescription || !state.geometry || state.firstFrameMs !== null) return;
+  if ((!state.socket && !state.peer?.remoteDescription) || !state.geometry || state.firstFrameMs !== null) return;
   if (emptyStream()) {
     clearTimeout(state.firstDeadline);
     state.firstDeadline = null;
@@ -958,6 +1041,7 @@ function syncFirstDeadline() {
     if (generation !== state.generation) return;
     state.firstDeadline = null;
     if (emptyStream()) { syncFirstDeadline(); return; }
+    if (switchToWS(generation)) return;
     if (state.connected && state.decoder) { fallbackRenderer(generation, "WebCodecs 等待首帧超时"); return; }
     if (state.connected && fallbackVideo("等待当前画质的首帧超时")) return;
     retryConnection(new APIError(state.connected ? "应用未输出可用首帧，正在重新连接。" :
@@ -980,7 +1064,12 @@ function requestLowDelay(receiver, milliseconds = 0) {
 }
 
 function fallbackRenderer(generation, reason) {
-  if (generation !== state.generation || state.mode.renderer !== "webcodecs") return;
+  if (generation !== state.generation) return;
+  if (state.socket) {
+    retryConnection(new Error(reason + "，正在重连 WebSocket。"), generation);
+    return;
+  }
+  if (state.mode.renderer !== "webcodecs") return;
   state.mode = { ...state.mode, renderer: "native" };
   selectVideo(state.video, `${reason}，正在用相同画质切回 WebRTC 原生播放。`);
   void connect();
@@ -989,19 +1078,32 @@ function fallbackRenderer(generation, reason) {
 function attachDecoder(receiver, geometry, generation) {
   const canvas = document.createElement("canvas");
   canvas.className = "decoded";
-  canvas.setAttribute("aria-hidden", "true");
+  if (receiver) canvas.setAttribute("aria-hidden", "true");
+  else {
+    canvas.tabIndex = 0;
+    canvas.setAttribute("aria-label", screen.getAttribute("aria-label"));
+    bindSurface(canvas);
+  }
   canvas.width = geometry.width;
   canvas.height = geometry.height;
   const surface = canvas.transferControlToOffscreen();
   const worker = new Worker("/decoder.js");
   const decoder = { worker, canvas, ready: false };
   state.decoder = decoder;
-  // The video remains the focus and hit target. Both surfaces use object-fit: contain.
+  // RTC keeps the video as its hit target. TCP uses the canvas directly.
   screen.after(canvas);
   worker.onerror = () => fallbackRenderer(generation, "无法启动 WebCodecs 线程");
   worker.onmessage = ({ data }) => {
     if (state.decoder !== decoder || generation !== state.generation) return;
     if (data.error) { fallbackRenderer(generation, data.error); return; }
+    if (data.needKey && state.socket?.readyState === WebSocket.OPEN) {
+      state.socket.send(JSON.stringify({ type: "keyframe" }));
+    }
+    if (data.resized && state.socket) {
+      clearGesture();
+      state.geometry = { ...state.geometry, ...data.resized };
+      render();
+    }
     if (data.recovering) {
       decoder.ready = false;
       decoder.recovering = true;
@@ -1020,21 +1122,255 @@ function attachDecoder(receiver, geometry, generation) {
     }
     if (data.counters) state.stats?.decoded(data.counters, data.at);
   };
-  receiver.transform = new RTCRtpScriptTransform(worker, { canvas: surface, fps: state.video.fps, latency: state.mode.latency }, [surface]);
+  const options = { canvas: surface, fps: state.video.fps, latency: state.mode.latency };
+  if (receiver) receiver.transform = new RTCRtpScriptTransform(worker, options, [surface]);
+  else worker.postMessage({ type: "init", ...options }, [surface]);
+}
+
+function renderAudio() {
+  const button = $("audio-toggle");
+  const unsupported = !window.AudioContext || (state.socket && !canWSAudio);
+  button.disabled = !state.connected || state.busy || state.changingOwner || !!state.audioError || !!unsupported;
+  const playing = state.connected && state.audioDesired && (!!state.audioPlayer || !screen.muted);
+  button.textContent = playing ? "有声" : "静音";
+  button.setAttribute("aria-pressed", String(playing));
+  button.title = state.audioError || (unsupported ? "浏览器不支持当前通道的音频播放" :
+    state.audioDesired ? "关闭手机声音并重连" : "播放手机声音并重连");
+  const fallback = state.socket && state.connected && state.mode.transport === "auto"
+    ? "WebRTC 受阻，已切换 WebSocket TCP 通道。" : "";
+  const notice = [fallback, state.audioError].filter(Boolean).join(" ");
+  if ($("stream-notice").textContent !== notice) panelNotice("stream-notice", notice);
+}
+
+function stopAudio() {
+  screen.muted = true;
+  state.audioPlayer?.close();
+  state.audioPlayer = null;
+}
+
+function audioUnavailable(reason) {
+  stopAudio();
+  state.audioDesired = false;
+  state.audioError = `${reason}，已静音。视频可继续播放。`;
+  renderAudio();
+}
+
+function acceptAudio(answer) {
+  if (!state.audioDesired) return;
+  if (state.socket && !canWSAudio) { audioUnavailable("浏览器不支持 WebSocket 音频解码"); return; }
+  if (answer.audio_error || !answer.audio_enabled) { audioUnavailable("手机音频暂不可用"); return; }
+  if (!state.socket) {
+    screen.muted = false;
+    return;
+  }
+  try { state.audioPlayer = createOpusPlayer(state.audioCtx); }
+  catch { audioUnavailable("无法初始化 Opus 音频解码器"); }
+}
+
+function createOpusPlayer(audioCtx) {
+  let nextAudioTime = 0;
+  const sources = new Set();
+  const stopSources = () => {
+    for (const source of sources) {
+      source.stop();
+      source.disconnect();
+    }
+    sources.clear();
+    nextAudioTime = 0;
+  };
+  const fail = () => {
+    if (state.audioPlayer === player) audioUnavailable("Opus 音频播放失败");
+  };
+  const decoder = new AudioDecoder({
+    error: fail,
+    output(data) {
+      try {
+        if (state.audioPlayer !== player) return;
+        const buffer = audioCtx.createBuffer(2, data.numberOfFrames, 48000);
+        for (let i = 0; i < 2; i++) {
+          data.copyTo(buffer.getChannelData(i), { planeIndex: i, format: "f32-planar" });
+        }
+        const now = audioCtx.currentTime;
+        // Drop an accumulated burst after network stalls instead of playing old audio.
+        if (nextAudioTime > now + 0.15) stopSources();
+        if (!nextAudioTime || nextAudioTime < now - 0.15) nextAudioTime = now + 0.03;
+        nextAudioTime = Math.max(now, nextAudioTime);
+        const source = audioCtx.createBufferSource();
+        source.buffer = buffer;
+        source.connect(audioCtx.destination);
+        source.onended = () => { sources.delete(source); source.disconnect(); };
+        source.start(nextAudioTime);
+        sources.add(source);
+        nextAudioTime += buffer.duration;
+      } catch { fail(); }
+      finally { data.close(); }
+    },
+  });
+  const player = {
+    decode(data, timestamp) {
+      try { decoder.decode(new EncodedAudioChunk({ type: "key", timestamp, duration: 20000, data })); }
+      catch { fail(); }
+    },
+    close() {
+      if (decoder.state !== "closed") decoder.close();
+      stopSources();
+    },
+  };
+  try { decoder.configure({ codec: "opus", sampleRate: 48000, numberOfChannels: 2 }); }
+  catch (error) { player.close(); throw error; }
+  return player;
+}
+
+$("audio-toggle").addEventListener("click", () => {
+  if ($("audio-toggle").disabled) return;
+  state.audioDesired = !state.audioDesired;
+  if (state.audioDesired) {
+    try {
+      // The context must be unlocked by the click, before signaling starts.
+      state.audioCtx ??= new AudioContext({ sampleRate: 48000 });
+      const context = state.audioCtx;
+      if (context.state !== "running") context.resume().catch(() => {
+        if (state.audioCtx === context && state.audioDesired) audioUnavailable("浏览器未允许音频播放");
+      });
+    } catch {
+      audioUnavailable("浏览器未允许音频播放");
+      return;
+    }
+  } else stopAudio();
+  void reconnectStream();
+});
+
+function hasIDR(bytes) {
+  // Both Annex-B start codes end in 00 00 01.
+  for (let i = 2; i + 1 < bytes.length; i++) {
+    if (bytes[i] === 1 && bytes[i - 1] === 0 && bytes[i - 2] === 0 && (bytes[i + 1] & 31) === 5) return true;
+  }
+  return false;
+}
+
+async function wsHandshakeFailed(generation) {
+  // A rejected upgrade hides the HTTP status. Check for an existing stream
+  // only if this socket never opened, so it cannot be our own stream.
+  try {
+    const status = await api("/api/status", undefined, { signal: state.abort.signal, timeout: 4000 });
+    if (status.transport?.geometry_id) {
+      retryConnection(new APIError("Another tab is controlling the phone; close it first", 409), generation);
+      return;
+    }
+  } catch (error) {
+    retryConnection(error, generation);
+    return;
+  }
+  retryConnection(new Error("WebSocket 握手失败，请检查反代是否支持 WebSocket，或关闭其他远控标签页。"), generation);
+}
+
+function connectWS(generation, workspace, revision, video, readOnly) {
+  const ref = { tab: state.tab, stream_id: randomID() };
+  state.ref = ref;
+  const url = new URL("/api/ws-stream", location.href);
+  url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
+  url.search = new URLSearchParams({ workspace, tab: ref.tab, id: ref.stream_id, revision,
+    size: video.size, fps: video.fps, bitrate: video.bitrate, latency: state.mode.latency,
+    audio: state.audioDesired && canWSAudio ? "1" : "0" });
+  const socket = new WebSocket(url);
+  state.socket = socket;
+  socket.binaryType = "arraybuffer";
+  let opened = false;
+  socket.onopen = () => { opened = true; };
+  state.deadline = setTimeout(() => retryConnection(new Error("WebSocket 连接超时，正在重连。"), generation), 20000);
+  socket.onclose = ({ code, reason }) => {
+    if (generation !== state.generation) return;
+    clearTimeout(state.deadline);
+    if (!opened) { void wsHandshakeFailed(generation); return; }
+    if (code === 1011 && reason === "Video unavailable") {
+      retryConnection(new APIError("Video configuration failed", 422), generation);
+      return;
+    }
+    retryConnection(new Error("WebSocket 已断开，正在重连。未确认的操作不会重发。"), generation);
+  };
+
+  // Expose only actual reception counters to the existing stats sampler.
+  const counters = { id: ref.stream_id, type: "inbound-rtp", kind: "video", framesReceived: 0, bytesReceived: 0 };
+  socket.onmessage = ({ data }) => {
+    if (generation !== state.generation) return;
+    try {
+      if (typeof data === "string") {
+        const message = JSON.parse(data);
+        if (message.type === "ack") {
+          const pipe = state.input;
+          if (!pipe || !pipe.sent.length || pipe.sent[0].sequence !== message.seq) {
+            throw new Error("输入确认顺序异常，正在重连。");
+          }
+          acknowledge(pipe, message.reply === "ok" ? null : new APIError(String(message.reply), 409));
+          return;
+        }
+        if (message.type !== "hello" || message.transport !== "ws" || state.connected) {
+          throw new Error("WebSocket 握手信息异常。");
+        }
+        const { geometry, video: actual } = message;
+        if (message.read_only !== readOnly || ownerOf()?.revision !== revision) {
+          throw new APIError("Workspace ownership changed", 409);
+        }
+        if (!geometry?.geometry_id || !(geometry.width > 0 && geometry.height > 0) ||
+            !validVideo(actual) || actual.latency !== state.mode.latency ||
+            (!readOnly && (!sameVideo(actual, video) || Math.min(geometry.width, geometry.height) !== video.size))) {
+          throw new APIError("服务端返回的画面尺寸或画质异常。", 422);
+        }
+        clearTimeout(state.deadline);
+        state.deadline = null;
+        state.geometry = geometry;
+        state.streamReadOnly = message.read_only;
+        state.video = { size: actual.size, fps: actual.fps, bitrate: actual.bitrate, autoBitrate: video.autoBitrate };
+        attachDecoder(null, geometry, generation);
+        state.decoder.network = {
+          getStats: () => new Map([[counters.id, { ...counters, timestamp: performance.now() }]]),
+        };
+        if (!readOnly) setupInput(null, generation, false, socket);
+        state.connected = true;
+        state.connecting = false;
+        state.lease = setInterval(() => {
+          if (generation === state.generation && socket.readyState === WebSocket.OPEN) {
+            socket.send(JSON.stringify({ type: "lease" }));
+          }
+        }, 8000);
+        showMessage();
+        acceptAudio(message);
+        displayConnection();
+        updateFrame();
+        return;
+      }
+      if (!state.connected || !(data instanceof ArrayBuffer) || data.byteLength <= 9) return;
+      const view = new DataView(data);
+      const kind = view.getUint8(0);
+      const ptsUs = Number(view.getBigInt64(1, false));
+      if (kind === 1) {
+        const payload = data.slice(9);
+        const isKey = hasIDR(new Uint8Array(payload));
+        counters.framesReceived++;
+        counters.bytesReceived += payload.byteLength;
+        state.decoder.worker.postMessage({ type: "frame", data: payload, ptsUs, isKey }, [payload]);
+      } else if (kind === 2) {
+        state.audioPlayer?.decode(new Uint8Array(data, 9), ptsUs);
+      }
+    } catch (error) {
+      retryConnection(error, generation);
+    }
+  };
 }
 
 // HTTPS-only input is a single retry. Only manual streams negotiate a DataChannel.
-async function connect({ httpsOnly = false } = {}) {
+async function connect({ httpsOnly = false, wsFallback = false } = {}) {
   if (state.view !== "screen" || !state.paired || state.suspended || state.blocked || state.changingOwner) return;
   const stopped = disconnect();
   const generation = state.generation;
   const workspace = state.workspace;
   const abort = new AbortController();
+  let rtcAttempt = false;
   state.abort = abort;
   state.connecting = true;
   state.startedAt = performance.now();
   updateQuality();
-  $("conn").textContent = "正在连接";
+  $("conn").textContent = wsFallback ? "WebRTC 受阻，正在切换 TCP" : "正在连接";
   try {
     await stopped;
     if (generation !== state.generation) return;
@@ -1075,6 +1411,11 @@ async function connect({ httpsOnly = false } = {}) {
     const video = videoForScreen(state.video);
     state.video = video;
     const revision = owner.revision;
+    if (state.mode.transport === "ws" || wsFallback) {
+      connectWS(generation, workspace, revision, video, readOnly);
+      return;
+    }
+    rtcAttempt = true;
     if (!window.RTCPeerConnection) {
       const error = new APIError("当前浏览器不支持 WebRTC，请使用支持 H.264 的浏览器。");
       error.fatal = true;
@@ -1082,7 +1423,15 @@ async function connect({ httpsOnly = false } = {}) {
     }
     const peer = new RTCPeerConnection({ iceServers: [] });
     state.peer = peer;
+    const lost = () => {
+      if (!switchToWS(generation)) retryConnection(new APIError("实时连接中断，正在重新连接。"), generation);
+    };
+    state.deadline = setTimeout(lost, 20000);
+    peer.oniceconnectionstatechange = () => {
+      if (peer.iceConnectionState === "failed") lost();
+    };
     const transceiver = peer.addTransceiver("video", { direction: "recvonly" });
+    if (state.audioDesired) peer.addTransceiver("audio", { direction: "recvonly" });
     state.lowDelay = requestLowDelay(transceiver.receiver);
     if (!readOnly) setupInput(peer, generation, httpsOnly);
     const capabilities = RTCRtpReceiver.getCapabilities?.("video");
@@ -1095,13 +1444,20 @@ async function connect({ httpsOnly = false } = {}) {
       }
       transceiver.setCodecPreferences(h264);
     }
-    peer.ontrack = ({ track, streams, receiver }) => {
+    peer.ontrack = ({ track, receiver }) => {
       if (generation !== state.generation) return;
-      state.lowDelay = requestLowDelay(receiver) || state.lowDelay;
-      if (state.decoder) return;
-      screen.srcObject = streams[0] || new MediaStream([track]);
+      if (track.kind === "video") {
+        state.lowDelay = requestLowDelay(receiver) || state.lowDelay;
+        if (state.decoder) return;
+      } else if (track.kind !== "audio" || screen.muted) return;
+      if (screen.srcObject) screen.srcObject.addTrack(track);
+      else screen.srcObject = new MediaStream([track]);
       screen.play().catch(() => {
-        if (generation === state.generation) showMessage("浏览器暂停了自动播放，请点击画面播放。");
+        if (generation !== state.generation) return;
+        if (!screen.muted) {
+          audioUnavailable("浏览器阻止了有声播放");
+          void screen.play().catch(() => {});
+        } else showMessage("浏览器暂停了自动播放，请点击画面播放。");
       });
     };
     peer.onconnectionstatechange = () => {
@@ -1113,7 +1469,7 @@ async function connect({ httpsOnly = false } = {}) {
         displayConnection();
         showMessage();
       } else if (["failed", "closed"].includes(peer.connectionState)) {
-        retryConnection(new APIError("实时连接中断，正在重新连接。"), generation);
+        lost();
         return;
       } else if (peer.connectionState === "disconnected") {
         if (state.gesture || state.input?.sent.length || state.rotating) {
@@ -1123,7 +1479,7 @@ async function connect({ httpsOnly = false } = {}) {
         clearGesture();
         $("conn").textContent = "连接暂时中断";
         clearTimeout(state.deadline);
-        state.deadline = setTimeout(() => retryConnection(new APIError("实时连接中断，正在重新连接。"), generation), 6000);
+        state.deadline = setTimeout(lost, 6000);
       }
       updateFrame();
     };
@@ -1134,7 +1490,7 @@ async function connect({ httpsOnly = false } = {}) {
     if (generation !== state.generation) return;
     const ref = { tab: state.tab, stream_id: randomID() };
     state.ref = ref;
-    const answer = await api("/api/offer", { ...ref, workspace, revision,
+    const answer = await api("/api/offer", { ...ref, workspace, revision, audio: state.audioDesired,
       video: { size: video.size, fps: video.fps, bitrate: video.bitrate, latency: state.mode.latency }, adaptive: state.mode.adaptive,
       sdp: peer.localDescription.sdp }, { signal: abort.signal });
     if (generation !== state.generation) { void release(ref); return; }
@@ -1146,6 +1502,7 @@ async function connect({ httpsOnly = false } = {}) {
     }
     state.geometry = answer;
     state.streamReadOnly = readOnly;
+    acceptAudio(answer);
     if (state.mode.renderer === "webcodecs") {
       try { attachDecoder(transceiver.receiver, answer, generation); }
       catch { fallbackRenderer(generation, "浏览器无法建立 WebCodecs 解码通道"); return; }
@@ -1156,6 +1513,12 @@ async function connect({ httpsOnly = false } = {}) {
     updateFrame();
   } catch (error) {
     if (generation !== state.generation) return;
+    // The agent also uses 409 for H.264 negotiation failures. Ownership
+    // and tab conflicts, in contrast, must go through the usual retry path.
+    const signalingError = ![401, 403, 409, 422].includes(error.status) ||
+      (error.status === 409 && /H\.264|WebRTC/.test(error.message));
+    if (rtcAttempt && signalingError &&
+        error.message !== "Android bridge unavailable" && switchToWS(generation)) return;
     const negotiationFailed = error.name === "OperationError" || error.name === "RTCError";
     if (state.decoder && negotiationFailed) { fallbackRenderer(generation, "WebCodecs 协商失败"); return; }
     if (state.geometry && negotiationFailed && fallbackVideo("浏览器无法协商当前画质")) return;
@@ -1168,14 +1531,14 @@ async function connect({ httpsOnly = false } = {}) {
     retryConnection(error, generation);
   } finally {
     if (generation === state.generation) {
-      state.connecting = false;
+      state.connecting = !!state.socket && !state.connected;
       updateQuality();
     }
   }
 }
 
 function frameReady() {
-  if (!state.peer || !state.geometry) return false;
+  if ((!state.peer && !state.socket) || !state.geometry) return false;
   if (state.decoder) return state.decoder.ready;
   return !!screen.srcObject && screen.readyState >= 2 &&
     screen.videoWidth === state.geometry.width && screen.videoHeight === state.geometry.height;
@@ -1231,6 +1594,7 @@ async function refreshStatus() {
       state.statusError = null;
       const ownerChanged = oldOwner && (oldOwner.revision !== ownerOf()?.revision || oldOwner.mode !== ownerOf()?.mode);
       if (ownerChanged) {
+        if (observing()) finishRecording("控制权已变更，已结束录制");
         if (state.watchFallback) showMessage();
         state.watchFallback = false;
         state.attempts = 0;
@@ -1246,7 +1610,7 @@ async function refreshStatus() {
         $("conn").textContent = restricted.conn;
       } else {
         if (!state.appsLoaded) void refreshApps();
-        if (ownerChanged && (!state.connecting || state.peer)) void connect();
+        if (ownerChanged && (!state.connecting || state.peer || state.socket)) void connect();
         if (!state.connecting) {
           if (useStaticPreview() || (state.connected && state.streamReadOnly)) displayConnection();
           void refreshPreview();
@@ -1268,7 +1632,7 @@ async function refreshStatus() {
         }
         if (generation === state.generation && geometryID && geometryID === state.geometry?.geometry_id &&
             state.connected && (!ws?.geometry_id || ws.geometry_id !== geometryID)) {
-          void connect();
+          void reconnectStream();
         } else if ((previousRestriction || !wasFresh) && !useStaticPreview() && !state.connecting &&
                    !state.peer && !state.ref && !state.retry && !state.blocked) {
           // Defer until this status request has been retired.
@@ -1310,8 +1674,8 @@ async function refreshApps() {
     const result = await api("/api/apps", undefined, { signal: request.signal });
     if (request.signal.aborted || !state.paired) return;
     const selected = $("app").value;
-    const options = result.apps.map((app) => new Option(`${app.label} · ${app.component.split("/")[0]}`, app.component));
-    $("app").replaceChildren(...(options.length ? options : [new Option("没有可启动的应用", "")]));
+    const options = result.apps.map((app) => selectOption(`${app.label} · ${app.component.split("/")[0]}`, app.component));
+    $("app").replaceChildren(...(options.length ? options : [selectOption("没有可启动的应用", "")]));
     if (options.some((option) => option.value === selected)) $("app").value = selected;
     $("app").disabled = !options.length;
     state.appsLoaded = true;
@@ -1340,13 +1704,16 @@ function cancelToolRead(key) {
 function stopToolRequests() {
   clearTimeout(state.scriptRunsTimer);
   state.scriptRunsTimer = null;
-  for (const key of ["tasksRequest", "scriptsRequest", "scriptRunsRequest"]) cancelToolRead(key);
+  for (const key of ["tasksRequest", "scriptsRequest", "scriptRunsRequest", "filesRequest"]) cancelToolRead(key);
   toolActions.abort();
   toolActions = new AbortController();
+  if (state.fileBusy) panelNotice("files-notice", "请求已中断，请先确认手机上的操作结果。");
+  state.fileBusy = state.clipboardBusy = false;
   state.taskBusy = state.scriptSaving = state.scriptStopping = state.scriptSubmitting = state.scriptDeleting = false;
 }
 
 function refreshToolData() {
+  if ($("files-card").open) void refreshFiles();
   void refreshTasks();
   void refreshScripts();
   void refreshScriptRuns();
@@ -1430,7 +1797,9 @@ function renderToolTabs() {
   }
   $("tasks-badge").textContent = String(state.tasks.length);
   const running = anyRunning();
-  $("scripts-badge").textContent = running ? "运行中" : String(state.scripts.length);
+  $("scripts-badge").textContent = state.recording ? `录制 ${state.recording.steps.length}` :
+    running ? "运行中" : String(state.scripts.length);
+  $("tab-scripts").classList.toggle("recording", !!state.recording);
   if (running) $("tab-scripts").dataset.running = "true";
   else delete $("tab-scripts").dataset.running;
 }
@@ -1451,6 +1820,7 @@ function selectToolTab(name) {
 }
 
 function renderToolControls() {
+  renderTransferControls();
   const writable = canControl() && !state.taskBusy;
   $("tasks-scope-note").textContent = observing()
     ? `当前为 ${screenName(state.workspace)}只读旁观，可查看运行中应用；接管或切回${screenName(otherScreen())}后可执行切换与结束操作。`
@@ -1462,20 +1832,243 @@ function renderToolControls() {
   }
 
   const script = selectedScript();
-  const active = activeWebRun();
+  const active = activeWorkspaceRun();
   const editing = state.scriptSaving || state.scriptDeleting;
+  renderRecording();
   $("scripts-refresh").disabled = !toolsActive() || !!state.scriptsRequest || editing;
   $("script-runs-refresh").disabled = !toolsActive() || !!state.scriptRunsRequest;
   $("script-editor").hidden = !state.scriptEditorOpen;
-  $("script-new").disabled = editing;
-  for (const field of $("script-editor").querySelectorAll("button, textarea")) field.disabled = editing;
-  $("script-detail").hidden = !script && !active;
+  $("script-new").disabled = editing || !!state.recording;
+  for (const field of $("script-editor").querySelectorAll("button, textarea, input, select")) field.disabled = editing;
+  $("script-detail").hidden = !script;
   $("script-run").disabled = !script || !canControl() || !!active || state.scriptSubmitting || editing;
-  $("script-stop").hidden = !active;
+  $("script-stop").hidden = !stoppableRun();
   $("script-stop").disabled = state.scriptStopping;
-  $("script-edit").disabled = !script || editing;
+  $("script-edit").disabled = !script || editing || !!state.recording;
   $("script-delete").disabled = !script || editing || state.scriptSubmitting || active?.script === script.name;
 }
+
+function manualToolsAvailable() {
+  return toolsActive() && state.statusFresh && !state.changingOwner && !observing() && !state.streamReadOnly;
+}
+
+function renderTransferControls() {
+  const manual = manualToolsAvailable();
+  $("clipboard-pull").disabled = !toolsActive() || state.clipboardBusy;
+  $("clipboard-text").readOnly = state.clipboardBusy;
+  $("clipboard-push").disabled = $("clipboard-paste-push").disabled = !manual || state.clipboardBusy;
+  const busy = !toolsActive() || !!state.filesRequest || state.fileBusy || !!state.upload;
+  $("files-refresh").disabled = $("files-pick").disabled = busy;
+  $("files-dropzone").setAttribute("aria-disabled", String(busy));
+  for (const button of $("files-list").querySelectorAll("button")) {
+    button.disabled = busy || (button.dataset.action === "install" && !manual);
+  }
+}
+
+async function syncClipboard(action) {
+  if (!toolsActive() || state.clipboardBusy || (action !== "pull" && !manualToolsAvailable())) return;
+  const { signal } = toolActions;
+  const workspace = state.workspace;
+  const revision = ownerOf()?.revision;
+  const field = $("clipboard-text");
+  const note = message => panelNotice("clipboard-note", message);
+  state.clipboardBusy = true;
+  renderTransferControls();
+  note("");
+  try {
+    if (action === "pull") {
+      const { text } = await api("/api/clipboard", undefined, { signal });
+      if (signal.aborted) return;
+      field.value = text;
+      note("已读取手机剪贴板。");
+      try {
+        await navigator.clipboard.writeText(text);
+        if (!signal.aborted) note("已读取并复制到本机剪贴板。");
+      } catch { /* The text is still available for manual copying. */ }
+      return;
+    }
+    let text = field.value;
+    if (action === "paste") {
+      try { text = await navigator.clipboard.readText(); }
+      catch {
+        if (!signal.aborted) note("无法读取本机剪贴板，请手动粘贴到文本框，再点击「发到手机」。");
+        return;
+      }
+    }
+    if (signal.aborted) return;
+    if (!manualToolsAvailable() || workspace !== state.workspace || revision !== ownerOf()?.revision) {
+      note("屏幕或控制权已变化，请确认后重新发送。");
+      return;
+    }
+    if (text.length > field.maxLength) { note("剪贴板内容超过 4000 个字符，请缩短后再发送。"); return; }
+    field.value = text;
+    await api("/api/clipboard", { workspace, text }, { signal });
+    if (!signal.aborted) panelNotice("clipboard-note", "已写入手机剪贴板。", "ok");
+  } catch (error) {
+    if (!signal.aborted) toolError(error, "clipboard-note");
+  } finally {
+    if (!signal.aborted) {
+      state.clipboardBusy = false;
+      renderTransferControls();
+    }
+  }
+}
+
+$("clipboard-pull").addEventListener("click", () => void syncClipboard("pull"));
+$("clipboard-push").addEventListener("click", () => void syncClipboard("push"));
+$("clipboard-paste-push").addEventListener("click", () => void syncClipboard("paste"));
+
+function fileSize(bytes) {
+  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+  let i = 0;
+  while (bytes >= 1024 && i < units.length - 1) { bytes /= 1024; i++; }
+  return `${bytes.toFixed(i ? 1 : 0)} ${units[i]}`;
+}
+
+function renderFile(file) {
+  const row = toolElement("li", "file-row");
+  const name = toolElement("strong", "file-name", file.name);
+  const time = new Date(file.modified_ms).toLocaleString("zh-CN", {
+    month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false,
+  });
+  const meta = toolElement("small", "panel-meta", `${fileSize(file.size)} · ${time}`);
+  const actions = toolElement("div", "row wrap transfer-actions");
+  const button = (action, title, handler) => {
+    const node = toolElement("button", "", title);
+    node.type = "button";
+    node.dataset.action = action;
+    node.addEventListener("click", handler);
+    actions.append(node);
+  };
+  button("download", "下载", () => {
+    const link = document.createElement("a");
+    link.href = "/api/files/download?name=" + encodeURIComponent(file.name);
+    link.download = file.name;
+    link.click();
+  });
+  if (file.is_apk === true) button("install", "安装", () => void fileAction("install", file.name));
+  button("delete", "删除", () => void fileAction("delete", file.name));
+  row.append(name, meta, actions);
+  return row;
+}
+
+function refreshFiles(message = "") {
+  if (state.fileBusy || state.upload || state.filesRequest || !toolsActive()) return;
+  panelNotice("files-notice", message || "正在读取下载目录…", message ? "ok" : "");
+  $("files-empty").hidden = true;
+  return readToolList("filesRequest", "/api/files", ({ files }) => {
+    $("files-badge").textContent = String(files.length);
+    $("files-list").replaceChildren(...files.map(renderFile));
+    $("files-empty").hidden = files.length !== 0;
+    panelNotice("files-notice", message, "ok");
+  }, "files-notice");
+}
+
+async function fileAction(action, name) {
+  const install = action === "install";
+  if ($("files-refresh").disabled || (install && !manualToolsAvailable())) return;
+  if (!install && !window.confirm(`确认从手机下载目录删除「${name}」？`)) return;
+  const { signal } = toolActions;
+  const body = install ? { workspace: state.workspace, name } : { name };
+  state.fileBusy = true;
+  renderTransferControls();
+  panelNotice("files-notice", install ? `正在安装「${name}」，请稍候…` : `正在删除「${name}」…`);
+  try {
+    await api(install ? "/api/files/install" : "/api/files/delete", body, { signal, timeout: install ? 70000 : 20000 });
+    if (signal.aborted) return;
+    state.fileBusy = false;
+    if (install) {
+      panelNotice("files-notice", `已安装「${name}」。`, "ok");
+      void refreshApps();
+    } else void refreshFiles(`已删除「${name}」。`);
+  } catch (error) {
+    if (!signal.aborted) toolError(error, "files-notice");
+  } finally {
+    if (!signal.aborted) {
+      state.fileBusy = false;
+      renderTransferControls();
+    }
+  }
+}
+
+function uploadFile(file) {
+  if (!file || state.fileBusy || state.upload || !toolsActive()) return;
+  if (file.size > 256 * 1024 * 1024) {
+    panelNotice("files-notice", "单个文件不能超过 256 MiB。", "error");
+    return;
+  }
+  const exists = Array.from($("files-list").querySelectorAll(".file-name")).some(node => node.textContent === file.name);
+  if (exists && !window.confirm(`手机已有「${file.name}」，确认覆盖？`)) return;
+  // A mobile picker can resume the page and trigger a list refresh before change.
+  cancelToolRead("filesRequest");
+  const request = new XMLHttpRequest();
+  state.upload = request;
+  renderTransferControls();
+  const progress = $("files-progress");
+  const update = percent => {
+    progress.querySelector("progress").value = percent;
+    progress.querySelector("span").textContent = percent + "%";
+  };
+  update(0);
+  progress.hidden = false;
+  panelNotice("files-notice", `正在上传「${file.name}」…`);
+  const finish = error => {
+    if (state.upload !== request) return;
+    state.upload = null;
+    progress.hidden = true;
+    renderTransferControls();
+    if (!state.paired) return;
+    if (error) toolError(error, "files-notice");
+    else {
+      const message = `已上传「${file.name}」。`;
+      panelNotice("files-notice", message, "ok");
+      void refreshFiles(message);
+    }
+  };
+  try {
+    request.open("POST", "/api/files/upload");
+    request.timeout = 185000;
+    request.responseType = "json";
+    request.setRequestHeader("Content-Type", "application/octet-stream");
+    request.setRequestHeader("X-File-Name", encodeURIComponent(file.name));
+    request.upload.onprogress = event => {
+      if (event.lengthComputable && event.total) update(Math.floor(event.loaded * 100 / event.total));
+    };
+    request.onload = () => {
+      if (request.status === 200 && request.response?.uploaded) finish();
+      else finish(new APIError(request.response?.error || `上传失败 (${request.status})`, request.status));
+    };
+    request.onerror = () => finish(new Error("上传失败，请检查网络连接。"));
+    request.ontimeout = () => finish(new Error("上传超时，请刷新目录确认结果。"));
+    request.onabort = () => finish(new Error("上传已取消。"));
+    request.send(file);
+  } catch (error) { finish(error); }
+}
+
+$("files-card").addEventListener("toggle", () => { if ($("files-card").open) void refreshFiles(); });
+$("files-refresh").addEventListener("click", () => void refreshFiles());
+$("files-pick").addEventListener("click", () => $("files-input").click());
+$("files-input").addEventListener("change", event => {
+  const file = event.target.files[0];
+  event.target.value = "";
+  uploadFile(file);
+});
+const dropzone = $("files-dropzone");
+dropzone.addEventListener("dragover", event => {
+  event.preventDefault();
+  if (!$("files-pick").disabled) dropzone.classList.add("dragging");
+});
+dropzone.addEventListener("dragleave", () => dropzone.classList.remove("dragging"));
+dropzone.addEventListener("drop", event => {
+  event.preventDefault();
+  dropzone.classList.remove("dragging");
+  if ($("files-pick").disabled) return;
+  if (event.dataTransfer.files.length !== 1) {
+    panelNotice("files-notice", "每次请拖放一个文件。", "error");
+    return;
+  }
+  uploadFile(event.dataTransfer.files[0]);
+});
 
 function refreshTasks() {
   return readToolList("tasksRequest", "/api/tasks", result => {
@@ -1552,12 +2145,202 @@ async function taskAction(action, task) {
   void refreshStatus();
 }
 
+const recordingLimit = 30;
+const recordedKeys = new Set(["back", "enter", "delete", "tab", "home"]);
+
+function renderRecording() {
+  const recording = state.recording;
+  const count = recording?.steps.length || 0;
+  const button = $("script-record");
+  button.disabled = !recording && (!canControl() || state.scriptSaving || state.scriptDeleting);
+  button.classList.toggle("danger-btn", !!recording);
+  button.textContent = recording ? `停止录制 (${count}步)` : "开始录制";
+  $("record-banner").hidden = !recording;
+  $("record-count").textContent = String(count);
+  $("record-undo").disabled = !recording?.actions.length;
+}
+
+function startRecording() {
+  if (!canControl() || state.recording || $("script-record").disabled) return;
+  if (state.scriptEditorOpen && $("script-json").value.trim() &&
+      !window.confirm("开始录制将关闭当前编辑器，未保存的修改会丢失。继续吗？")) return;
+  closeScriptEditor();
+  state.recording = { actions: [], steps: [], workspace: state.workspace };
+  panelNotice("script-result");
+  renderToolTabs();
+  renderToolControls();
+}
+
+function recordAction(step, start = performance.now(), end = start) {
+  const recording = state.recording;
+  if (!recording || observing() || recording.workspace !== state.workspace) return;
+  const action = { step, start, end };
+  recording.actions.push(action);
+  updateRecording(recording);
+  return action;
+}
+
+// Keep waits attached to the following action. Undo and delayed input acknowledgements
+// can then rebuild the timeline without leaving a stray sleep or reordering actions.
+function updateRecording(recording) {
+  if (recording !== state.recording && recording !== state.recordDraft) return;
+  const steps = [];
+  let lastEnd, field;
+  for (const action of recording.actions) {
+    if (!action.step || steps.length >= recordingLimit) continue;
+    const gap = action.start - lastEnd;
+    if (gap > 700 && steps.length + 1 < recordingLimit) {
+      steps.push({ op: "sleep", ms: Math.min(3000, Math.round(gap / 100) * 100) });
+    }
+    action.index = steps.length;
+    const step = action.step;
+    if (step.op === "set_text") {
+      steps.push(field ? { ...step, ...field } : step);
+    } else {
+      field = action.field;
+      steps.push(step);
+    }
+    lastEnd = action.end;
+  }
+  recording.steps = steps;
+  if (recording === state.recordDraft) {
+    // A late match may refine an untouched draft, never an edit or a save in progress.
+    const editor = $("script-json");
+    if (!state.paired || state.scriptSaving || editor.value !== recording.json) return;
+    recording.json = recordedJSON(recording);
+    editor.value = recording.json;
+    showTextHint(readEditorScript());
+    return;
+  }
+  if (steps.length >= recordingLimit) {
+    finishRecording("已达到 30 步上限，自动停止录制");
+    return;
+  }
+  renderRecording();
+  renderToolTabs();
+}
+
+function recordedJSON(recording) {
+  return JSON.stringify({ name: recording.name, title: "录制脚本", steps: recording.steps }, null, 2);
+}
+
+function showTextHint(script) {
+  const missing = [];
+  if (Array.isArray(script?.steps)) script.steps.forEach((step, i) => {
+    if (step?.op === "set_text" && !String(step.query || "").trim()) missing.push(i + 1);
+  });
+  panelNotice("record-text-hint", missing.length ?
+    `第 ${missing.join("、")} 步需要定位输入框。请在 set_text 中补充 query，例如 "query": "搜索"（输入框提示文字或资源 ID）。` : "");
+}
+
+function openRecordDraft() {
+  const draft = state.recordDraft;
+  if (!draft || !state.paired) return;
+  selectToolTab("scripts");
+  state.scriptEditorOpen = true;
+  $("script-editor-title").textContent = "录制脚本 · 未保存";
+  $("script-json").value = draft.json;
+  $("script-schedule").open = false;
+  try {
+    const script = readEditorScript();
+    syncScheduleControls(script);
+    showTextHint(script);
+  } catch {
+    panelNotice("schedule-notice", "草稿尚未编辑完成，请先补全 JSON。");
+  }
+  renderToolControls();
+  panelNotice("script-result", draft.message + "。草稿已保留，请确认后保存。", "ok");
+  $("script-json").focus();
+}
+
+function finishRecording(message = "录制已停止") {
+  const recording = state.recording;
+  if (!recording) return;
+  state.recording = null;
+  const now = new Date();
+  const stamp = [now.getHours(), now.getMinutes()].map(n => String(n).padStart(2, "0")).join("");
+  const base = `recorded_${stamp}`;
+  recording.name = base;
+  while (state.scripts.some(script => script.name === recording.name)) {
+    recording.name = `${base}_${randomID().slice(0, 6)}`;
+  }
+  recording.json = recordedJSON(recording);
+  recording.message = message;
+  state.recordDraft = recording;
+  openRecordDraft();
+}
+
+async function inspectTap(recording, action) {
+  const tap = action.step;
+  try {
+    const hit = await api("/api/record/inspect", { workspace: recording.workspace, x: tap.x, y: tap.y },
+      { signal: toolActions.signal, timeout: 3500 });
+    if (!hit?.matched || !hit.query || recording.steps[action.index] !== tap ||
+        (recording !== state.recording && recording !== state.recordDraft)) return;
+    const target = { query: hit.query };
+    if (hit.index > 0) target.index = hit.index;
+    if (hit.editable) action.field = target;
+    else action.step = { op: "click_text", ...target };
+    updateRecording(recording);
+  } catch {
+    // Inspection is optional. The coordinate tap remains usable offline or on a miss.
+  }
+}
+
+function recordGesture(gesture, end) {
+  const recording = state.recording;
+  if (!recording || recording !== gesture.recording || observing()) return;
+  const [x1, y1] = gesture.start;
+  const [x2, y2] = end;
+  const now = performance.now();
+  const duration = now - gesture.startTime;
+  if (Math.hypot(x2 - x1, y2 - y1) > 18) {
+    recordAction({ op: "swipe", x1, y1, x2, y2, duration_ms: Math.max(100, Math.min(700, Math.round(duration))) },
+      gesture.startTime, now);
+  } else if (duration < 600) {
+    const action = recordAction({ op: "tap", x: x2, y: y2 }, gesture.startTime, now);
+    if (action && $("record-semantic").checked) void inspectTap(recording, action);
+  }
+}
+
+// Only the bridge's insert/text operations reject password fields. Reserve the
+// position now, but add characters to the draft only after a successful reply.
+function trackRecordedInput(event) {
+  const recording = state.recording;
+  if (!recording || observing()) return;
+  if (event.action === "key" && !event.modifiers && recordedKeys.has(event.value)) {
+    recordAction({ op: "key", key: event.value });
+    return;
+  }
+  if (event.action !== "insert" || !event.value) return;
+  const now = performance.now();
+  const previous = recording.actions.at(-1);
+  const action = previous?.typing && now - previous.end <= 700 ? previous : recordAction(null, now);
+  if (!action) return;
+  action.typing = true;
+  action.end = now;
+  action.pending = (action.pending || 0) + 1;
+  // Non-enumerable so no recording metadata goes onto the wire.
+  Object.defineProperty(event, "onRecordedInput", { value: ok => {
+    action.pending--;
+    if (!recording.actions.includes(action)) return;
+    if (ok) {
+      action.step = { op: "set_text", text: (action.step?.text || "") + event.value };
+    } else if (!action.step && !action.pending) {
+      recording.actions.splice(recording.actions.indexOf(action), 1);
+    }
+    updateRecording(recording);
+  } });
+}
+
 function refreshScripts() {
   return readToolList("scriptsRequest", "/api/scripts", result => {
     const previous = selectedScript();
     state.scripts = result.scripts || [];
+    state.nextRuns = result.next_runs || {};
     state.scriptsLoaded = true;
     renderScriptsList(previous);
+    if (!anyRunning()) scheduleScriptRunsPoll();
   });
 }
 
@@ -1577,6 +2360,7 @@ function renderScriptsList(previous) {
     button.append(toolElement("strong", "", script.title || script.name),
       toolBadge(`${script.steps?.length || 0} 步`),
       toolElement("span", "panel-meta", script.description || script.name));
+    if (script.schedule?.enabled) button.append(toolBadge(`定时 · ${script.schedule.cron}`, "schedule"));
     button.addEventListener("click", () => {
       if (state.selectedScriptName === script.name) return;
       state.selectedScriptName = script.name;
@@ -1593,6 +2377,29 @@ function scriptTime(value) {
   return value ? new Date(value).toLocaleString("zh-CN", { hour12: false }) : "";
 }
 
+function localRunTime(value) {
+  const time = new Date(value);
+  if (!value || !Number.isFinite(time.getTime())) return "—";
+  const pad = n => String(n).padStart(2, "0");
+  return `${time.getFullYear()}-${pad(time.getMonth() + 1)}-${pad(time.getDate())} ${pad(time.getHours())}:${pad(time.getMinutes())}`;
+}
+
+function renderScheduleInfo(script) {
+  const info = $("script-schedule-info");
+  const schedule = script?.schedule;
+  info.hidden = !script;
+  info.replaceChildren();
+  if (!script) return;
+  info.append(toolBadge(schedule?.enabled ? "定时已启用" : "定时已关闭", schedule?.enabled ? "schedule" : ""));
+  if (!schedule) return;
+  const ws = schedule.workspace || "ai";
+  info.append(toolElement("span", "", `Cron · ${schedule.cron || "—"}`),
+    toolElement("span", "", `${screenName(ws)} (${ws}) · ${schedule.wake_if_asleep ? "休眠时自动唤醒" : "不自动唤醒"}`));
+  if (schedule.enabled) {
+    info.append(toolElement("strong", "", `下次预计执行：${localRunTime(state.nextRuns[script.name])}`));
+  }
+}
+
 function renderSelectedScript(previous) {
   const script = selectedScript();
   for (const button of $("scripts-list").children) {
@@ -1604,6 +2411,7 @@ function renderSelectedScript(previous) {
   $("script-detail-meta").textContent = [script?.name, scriptTime(script?.updated_at)].filter(Boolean).join(" · ");
   $("script-desc").textContent = script?.description || "";
   $("script-desc").hidden = !script?.description;
+  renderScheduleInfo(script);
   // Refreshing the list on tab changes should preserve an unchanged form.
   if (previous && previous.name === script?.name && JSON.stringify(previous.params) === JSON.stringify(script.params)) return;
   const params = $("script-params");
@@ -1626,28 +2434,88 @@ function renderSelectedScript(previous) {
 
 const scriptTemplate = {
   name: "open_site_demo",
-  title: "打开网页示例",
-  description: "打开指定网址并等待页面关键字出现",
+  title: "打开网页并提取文字",
+  description: "等待页面加载，命中关键字时提取文字到 result，未命中时返回上一页。",
   params: [
     { name: "url", description: "目标网址", default: "https://115.com", required: true },
     { name: "keyword", description: "等待出现的关键字", default: "115", required: false },
   ],
   steps: [
     { op: "open_url", url: "{{url}}" },
-    { op: "wait_for_text", query: "{{keyword}}", timeout_sec: 8, optional: true },
+    { op: "if_text", query: "{{keyword}}", timeout_sec: 8,
+      then_steps: [{ op: "extract_text", query: "{{keyword}}", save_as: "result", retry: 2, retry_delay_ms: 500 }],
+      else_steps: [{ op: "key", key: "back" }] },
   ],
 };
 
+function syncSchedulePreset() {
+  const cron = $("schedule-cron").value.trim();
+  const preset = $("schedule-preset");
+  preset.value = Array.from(preset.options).some(option => option.value === cron) ? cron : "";
+}
+
+function syncScheduleControls(script) {
+  const schedule = script?.schedule;
+  $("schedule-enabled").checked = !!schedule?.enabled;
+  $("schedule-cron").value = schedule?.cron || "";
+  $("schedule-ws").value = schedule?.workspace || "ai";
+  // The server omits false on saved schedules. Only brand-new schedules default to wake.
+  $("schedule-wake").checked = !schedule || !!schedule.wake_if_asleep;
+  syncSchedulePreset();
+  panelNotice("schedule-notice");
+}
+
+function readEditorScript() {
+  const script = JSON.parse($("script-json").value);
+  if (!script || typeof script !== "object" || Array.isArray(script)) throw new Error("脚本 JSON 必须是一个对象。");
+  return script;
+}
+
+function updateSchedule(event) {
+  let script;
+  try {
+    script = readEditorScript();
+  } catch {
+    panelNotice("schedule-notice", "请先补全脚本 JSON，再调整定时设置。原文已保留。");
+    return;
+  }
+  if (event.target.id === "schedule-preset") {
+    if (!event.target.value) {
+      $("schedule-cron").focus();
+      return;
+    }
+    $("schedule-cron").value = event.target.value;
+  }
+  syncSchedulePreset();
+  const enabled = $("schedule-enabled").checked;
+  const cron = $("schedule-cron").value.trim();
+  if (!enabled && !cron) {
+    delete script.schedule;
+  } else {
+    script.schedule = { ...script.schedule, enabled, cron, workspace: $("schedule-ws").value,
+      wake_if_asleep: $("schedule-wake").checked };
+  }
+  // Leave the Cron input untouched, including spaces between unfinished fields.
+  $("script-json").value = JSON.stringify(script, null, 2);
+  panelNotice("script-editor-error");
+  panelNotice("schedule-notice", enabled && !cron ? "请选择预设或输入五段 Cron 表达式。" : "");
+}
+
 function fillScriptJSON(value) {
   $("script-json").value = JSON.stringify(value, null, 2);
+  syncScheduleControls(value);
+  showTextHint(value);
   panelNotice("script-editor-error");
 }
 
 function openScriptEditor(script) {
+  if (state.recordDraft && !window.confirm("要放弃当前未保存的录制草稿吗？")) return;
+  if (state.recordDraft) closeScriptEditor();
   state.scriptEditorOpen = true;
   $("script-editor-title").textContent = script ? `编辑脚本 · ${script.name}` : "新建脚本";
   panelNotice("script-result");
   panelNotice("script-editor-error");
+  $("script-schedule").open = !!script?.schedule;
   if (script) {
     const clean = { ...script };
     delete clean.updated_at;
@@ -1659,10 +2527,13 @@ function openScriptEditor(script) {
   $("script-json").focus();
 }
 
-function closeScriptEditor() {
+function closeScriptEditor(keepDraft = false) {
+  if (!keepDraft) state.recordDraft = null;
   state.scriptEditorOpen = false;
   $("script-editor").hidden = true;
   $("script-json").value = "";
+  panelNotice("schedule-notice");
+  panelNotice("record-text-hint");
   panelNotice("script-editor-error");
 }
 
@@ -1677,8 +2548,7 @@ function formatScriptJSON() {
 async function saveScript() {
   let parsed;
   try {
-    parsed = JSON.parse($("script-json").value);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("脚本 JSON 必须是一个对象。");
+    parsed = readEditorScript();
   } catch (error) {
     panelNotice("script-editor-error", error.message, "error");
     return;
@@ -1688,6 +2558,7 @@ async function saveScript() {
   closeScriptEditor();
   cancelToolRead("scriptsRequest");
   state.selectedScriptName = res.script.name;
+  delete state.nextRuns[res.script.name];
   state.scripts = [res.script, ...state.scripts.filter(script => script.name !== res.script.name)];
   renderScriptsList();
   renderToolTabs();
@@ -1708,8 +2579,17 @@ async function deleteSelectedScript() {
   void refreshScripts();
 }
 
-function activeWebRun() {
-  return state.scriptRuns.find(r => r.status === "running" && r.actor === "web" && r.workspace_id === state.workspace);
+function activeWorkspaceRun() {
+  return state.scriptRuns.find(r => r.status === "running" && r.workspace_id === state.workspace);
+}
+
+function selectedRun() {
+  return state.scriptRuns.find(run => run.run_id === state.selectedRunId);
+}
+
+function stoppableRun() {
+  const run = selectedRun();
+  return run?.status === "running" && (run.actor === "web" || run.actor === "schedule") ? run : null;
 }
 
 function anyRunning() {
@@ -1718,7 +2598,7 @@ function anyRunning() {
 
 async function runSelectedScript() {
   const script = selectedScript();
-  if (!script || !canControl() || activeWebRun() || $("script-run").disabled) return;
+  if (!script || !canControl() || activeWorkspaceRun() || $("script-run").disabled) return;
   const params = {};
   for (const input of $("script-params").querySelectorAll("input[data-param-name]")) {
     const name = input.dataset.paramName;
@@ -1746,10 +2626,10 @@ async function runSelectedScript() {
 }
 
 async function stopScript() {
-  const active = activeWebRun();
+  const active = stoppableRun();
   if (!active || state.scriptStopping) return;
   const res = await postTool("/api/scripts/stop", {
-    run_id: active.run_id, workspace: state.workspace,
+    run_id: active.run_id, workspace: active.workspace_id,
   }, "scriptStopping");
   if (!toolsActive()) return;
   if (res) panelNotice("script-result", `已请求停止脚本「${active.title || active.script}」。`, "ok");
@@ -1760,8 +2640,21 @@ async function stopScript() {
 function scheduleScriptRunsPoll() {
   clearTimeout(state.scriptRunsTimer);
   state.scriptRunsTimer = null;
-  if (!toolsActive() || !anyRunning() || state.scriptRunsRequest) return;
-  state.scriptRunsTimer = setTimeout(() => void refreshScriptRuns(), state.toolTab === "scripts" ? 600 : 2500);
+  if (!toolsActive() || state.scriptRunsRequest) return;
+  const inPanel = state.toolTab === "scripts";
+  if (anyRunning()) {
+    state.scriptRunsTimer = setTimeout(() => void refreshScriptRuns(), inPanel ? 600 : 2500);
+    return;
+  }
+  // A scheduled run may start and finish between visits to this tab.
+  if (!inPanel) return;
+  const times = Object.values(state.nextRuns).map(Date.parse).filter(Number.isFinite);
+  if (!times.length) return;
+  const due = Math.min(...times) - Date.now();
+  state.scriptRunsTimer = setTimeout(() => {
+    void refreshScripts();
+    void refreshScriptRuns();
+  }, Math.max(1500, Math.min(due + 1000, 60000)));
 }
 
 async function refreshScriptRuns() {
@@ -1770,8 +2663,9 @@ async function refreshScriptRuns() {
   state.scriptRunsTimer = null;
   const wasRunning = anyRunning();
   await readToolList("scriptRunsRequest", "/api/scripts/runs", result => {
+    const followingLatest = !state.selectedRunId || state.selectedRunId === state.scriptRuns[0]?.run_id;
     state.scriptRuns = result.runs || [];
-    if (!state.scriptRuns.some(r => r.run_id === state.selectedRunId)) {
+    if (followingLatest || !selectedRun()) {
       state.selectedRunId = state.scriptRuns[0]?.run_id || "";
     }
     renderScriptRuns();
@@ -1783,16 +2677,85 @@ async function refreshScriptRuns() {
   scheduleScriptRunsPoll();
 }
 
-const runStatuses = { running: "运行中", succeeded: "成功", failed: "失败", stopped: "已停止" };
+const runStatuses = { running: "运行中", succeeded: "成功", failed: "失败", stopped: "已停止", skipped: "已跳过" };
+const runActors = { web: "人工", mcp: "AI", schedule: "定时" };
+const runReasons = {
+  manual_control: "目标屏正由人工控制",
+  workspace_busy: "目标屏正在执行其他操作",
+  handover_in_progress: "目标屏正在交接控制权",
+  awaiting_human: "正在等待人工协助",
+  access_changed_or_cancelled: "控制权已变更或任务已取消",
+  device_asleep: "手机正在休眠",
+  device_locked: "手机尚未解锁",
+  keyguard_locked: "手机尚未解锁",
+  bfu_locked: "手机重启后尚未首次解锁",
+  wrong_user: "手机未切回主用户",
+  display_inactive: "目标虚拟屏处于休眠状态",
+  display_unavailable: "目标虚拟屏暂不可用",
+  "workspace status unavailable": "无法读取目标屏状态",
+  "invalid script or schedule parameters": "脚本或定时参数无效",
+};
+
+function runReason(reason) {
+  const key = reason.replace(/^can_act_reason=/, "");
+  return Object.hasOwn(runReasons, key) ? runReasons[key] : reason;
+}
+
+function stepLog(item) {
+  const mark = item.skipped ? "↷ 跳过" : item.ok ? "✓" : "✕ 失败";
+  const parts = [`#${item.step} [${mark}] ${item.op} (${item.elapsed_ms}ms)`];
+  const detail = item.detail || {};
+  if (detail.attempts > 1) parts.push(`重试第 ${detail.attempts - 1} 次（共尝试 ${detail.attempts} 次）`);
+  if (item.op === "if_text" && typeof detail.matched === "boolean") {
+    const branch = detail.branch === "none" ? "无分支" : detail.branch || (detail.matched ? "then" : "else");
+    parts.push(`${detail.matched ? "命中" : "未命中"}→${branch}`);
+  }
+  if (item.op === "extract_text" && detail.save_as) {
+    parts.push(`提取 ${detail.save_as} = ${detail.value ?? ""}`);
+  }
+  if (item.reason) parts.push(runReason(item.reason));
+  return parts.join(" · ");
+}
+
+function renderScriptOutputs(rec) {
+  const entries = Object.entries(rec?.outputs || {});
+  const list = $("script-output-list");
+  const signature = JSON.stringify([rec?.run_id, entries]);
+  // Keep keyboard focus and copy feedback during progress updates.
+  if (list.dataset.signature === signature) return;
+  list.dataset.signature = signature;
+  $("script-outputs").hidden = !entries.length;
+  panelNotice("script-copy-notice");
+  list.replaceChildren(...entries.map(([key, value]) => {
+    const row = toolElement("div", "script-output");
+    const copy = toolElement("button", "", "复制");
+    copy.type = "button";
+    copy.setAttribute("aria-label", `复制 ${key} 的值`);
+    copy.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(String(value));
+        if (row.isConnected) panelNotice("script-copy-notice", `已复制 ${key} 的值。`);
+      } catch {
+        if (row.isConnected) panelNotice("script-copy-notice", "无法访问剪贴板，请选中变量值手动复制。");
+      }
+    });
+    const pair = toolElement("span", "script-output-pair");
+    pair.append(toolElement("strong", "", `${key} = `), toolElement("span", "", value));
+    row.append(pair, copy);
+    return row;
+  }));
+}
 
 function renderScriptRuns() {
   const select = $("script-run-select");
-  const rec = state.scriptRuns.find(r => r.run_id === state.selectedRunId);
+  const rec = selectedRun();
   $("script-runs-empty").hidden = !!rec;
   $("script-runs-body").hidden = !rec;
+  $("script-stop").hidden = !stoppableRun();
+  renderScriptOutputs(rec);
   // Leave an open native picker intact during progress updates.
   for (const [index, run] of state.scriptRuns.entries()) {
-    const text = `${scriptTime(run.started_at)} · ${run.title || run.script} · ${runStatuses[run.status]}`;
+    const text = `${scriptTime(run.started_at)} · ${runActors[run.actor] || run.actor} · ${run.title || run.script} · ${runStatuses[run.status] || run.status}`;
     let option = select.options[index];
     if (!option) {
       option = document.createElement("option");
@@ -1810,19 +2773,17 @@ function renderScriptRuns() {
     log.textContent = "";
     return;
   }
-  const tone = { running: "warn", succeeded: "ok", failed: "error" }[rec.status];
-  summary.replaceChildren(toolBadge(runStatuses[rec.status], tone),
-    toolElement("span", "", `${rec.actor === "web" ? "人工" : "AI"} · ${screenName(rec.workspace_id)}`),
+  const tone = { running: "warn", succeeded: "ok", failed: "error", skipped: "warn" }[rec.status];
+  summary.replaceChildren(toolBadge(runStatuses[rec.status] || rec.status, tone),
+    toolBadge(runActors[rec.actor] || rec.actor, rec.actor),
+    toolElement("span", "", screenName(rec.workspace_id)),
     toolElement("span", "", `${rec.steps_completed}/${rec.steps_total} 步 · ${rec.elapsed_ms}ms`));
   if (rec.top_activity) summary.append(toolElement("span", "panel-meta", rec.top_activity));
-  const lines = (rec.logs || []).map(item => {
-    const mark = item.ok ? "✓" : item.skipped ? "↷ 跳过" : "✕ 失败";
-    return `#${item.step} [${mark}] ${item.op} (${item.elapsed_ms}ms)` + (item.reason ? ` ${item.reason}` : "");
-  });
+  const lines = (rec.logs || []).map(stepLog);
   if (rec.status === "running" && rec.current_step > 0) {
     lines.push(`#${rec.current_step} [▶ 执行中] ${rec.current_op}…`);
   }
-  if (rec.error) lines.push(`错误: ${rec.error}`);
+  if (rec.error) lines.push(`${rec.status === "skipped" ? "跳过原因" : "错误"}：${runReason(rec.error)}`);
   const text = lines.join("\n");
   if (log.textContent !== text) {
     const follow = log.dataset.runId !== rec.run_id || log.scrollHeight - log.scrollTop - log.clientHeight < 8;
@@ -1839,20 +2800,21 @@ function displayConnection() {
     return;
   }
   if (state.streamReadOnly) {
-    $("conn").textContent = ownerOf()?.help ? "实时旁观 · 等待人工协助" : "实时旁观 · WebRTC";
+    $("conn").textContent = `实时旁观 · ${state.socket ? "WSS TCP" : "WebRTC"}${ownerOf()?.help ? " · 等待人工协助" : ""}`;
     return;
   }
+  if (state.socket) { $("conn").textContent = "已连接 · WSS TCP"; return; }
   $("conn").textContent = state.input?.channel?.readyState === "open"
     ? "已连接 · WebRTC" : "已连接 · WebRTC 视频 / HTTPS 操作";
 }
 
 // Keep only a few events in flight, so a slow phone cannot build up seconds of
 // delayed motion. Replies arrive in order. Never resend an unconfirmed input.
-function setupInput(peer, generation, httpsOnly) {
+function setupInput(peer, generation, httpsOnly, socket = null) {
   const pipe = { generation, sequence: 0, window: state.mode.latency === "stable" ? 6 : 3,
-    queue: [], sent: [], channel: null, opened: false, http: false, timer: null, idle: null };
+    queue: [], sent: [], channel: socket, ws: !!socket, opened: false, http: false, timer: null, idle: null };
   state.input = pipe;
-  if (httpsOnly) return;
+  if (socket || httpsOnly) return;
   let channel;
   try { channel = peer.createDataChannel("abolt.input", { ordered: true }); }
   catch { return; } // pumpInput can use HTTPS for this peer.
@@ -1878,6 +2840,8 @@ function setupInput(peer, generation, httpsOnly) {
   };
   channel.onclose = () => {
     if (pipe !== state.input) return;
+    if (state.firstFrameMs === null && (peer.iceConnectionState === "failed" || peer.connectionState === "failed") &&
+        switchToWS(generation)) return;
     if (!pipe.opened && (pipe.http || !pipe.sent.length)) {
       // No unacknowledged input on SCTP. Preserve working video and let
       // signaling handle any simultaneous SDP failure before choosing a retry.
@@ -1901,6 +2865,7 @@ function inputTimeout(pipe) {
 function acknowledge(pipe, error) {
   if (state.input !== pipe) return;
   const event = pipe.sent.shift();
+  event.onRecordedInput?.(!error);
   if (!error) {
     state.stats?.confirmed(event);
     if (state.mode.latency !== "stable") {
@@ -1929,14 +2894,18 @@ function acknowledge(pipe, error) {
   pumpInput(pipe);
 }
 
+function channelOpen(pipe) {
+  return pipe.channel?.readyState === (pipe.ws ? WebSocket.OPEN : "open");
+}
+
 function channelFrame(pipe, event) {
-  if (state.mode.latency === "stable" || !["pointer", "scroll"].includes(event.action)) {
-    return JSON.stringify(event);
-  }
+  const motion = ["pointer", "scroll"].includes(event.action);
+  if (!pipe.ws && (state.mode.latency === "stable" || !motion)) return JSON.stringify(event);
+  pipe.sequence = ((pipe.sequence + 1) >>> 0) || 1;
+  Object.defineProperty(event, "sequence", { value: pipe.sequence });
+  if (!motion) return JSON.stringify({ type: "input", seq: pipe.sequence, event });
   const op = event.action === "scroll" ? 9 : ({ down: 5, move: 6, up: 7, cancel: 8 })[event.value];
   const data = new DataView(new ArrayBuffer(5 + event.points.length * 2));
-  pipe.sequence = ((pipe.sequence + 1) >>> 0) || 1;
-  event.sequence = pipe.sequence;
   data.setUint32(0, event.sequence);
   data.setUint8(4, op);
   event.points.forEach((value, index) => data.setInt16(5 + index * 2, value));
@@ -1946,7 +2915,11 @@ function channelFrame(pipe, event) {
 function pumpInput(pipe) {
   if (pipe !== state.input || pipe.http) return;
   while (pipe.queue.length && pipe.sent.length < pipe.window) {
-    const useChannel = pipe.channel?.readyState === "open";
+    const useChannel = channelOpen(pipe);
+    if (pipe.ws && !useChannel) {
+      retryConnection(new Error("WebSocket 输入通道已关闭，正在重连。"), pipe.generation);
+      return;
+    }
     if (!useChannel && pipe.sent.length) return;
     const event = pipe.queue.shift();
     pipe.sent.push(event);
@@ -1974,6 +2947,12 @@ function pumpInput(pipe) {
 function sendInput(action, fields) {
   const pipe = state.input;
   if (!pipe || !state.geometry || !state.connected) return;
+  // During recording even single printable characters must use the password-aware
+  // insertion path. Modified shortcuts and navigation remain physical keys.
+  if (state.recording && !observing() && action === "key" && !fields.modifiers && /^[ -~]$/.test(fields.value)) {
+    action = "insert";
+    fields = { value: fields.value };
+  }
   const event = { action, geometry_id: state.geometry.geometry_id, ...fields };
   const tail = pipe.queue.at(-1);
   if (tail?.action === action && action === "pointer" && tail.value === "move" && event.value === "move") {
@@ -1989,6 +2968,7 @@ function sendInput(action, fields) {
     retryConnection(new APIError("输入积压，已停止本次操作并重新连接。"), pipe.generation);
     return;
   }
+  trackRecordedInput(event);
   pipe.queue.push(event);
   pumpInput(pipe);
 }
@@ -1999,6 +2979,8 @@ async function control(action, extra = {}) {
       (state.geometry.width > state.geometry.height) === (extra.value === "landscape")) return;
   const generation = state.generation;
   const pipe = state.input;
+  const recording = state.recording;
+  const slot = recording && extra.value && (action === "launch" || action === "text") ? recordAction(null) : null;
   state.busy = true;
   clearGesture();
   resetTyping();
@@ -2019,8 +3001,13 @@ async function control(action, extra = {}) {
       ...state.ref, workspace: state.workspace, action, ...extra,
     }, { signal: state.abort.signal });
     if (generation !== state.generation) return;
+    if (slot && !observing()) {
+      slot.step = action === "launch" ? { op: "launch_app", component: extra.value } :
+        { op: "set_text", text: extra.value };
+      updateRecording(recording);
+    }
     showMessage();
-    if (action === "orient") { void connect(); return; }
+    if (action === "orient") { void reconnectStream(); return; }
     void refreshStatus();
   } catch (error) {
     if (generation !== state.generation) return;
@@ -2030,12 +3017,16 @@ async function control(action, extra = {}) {
       return;
     } else if (state.rotating && (!error.status || error.status >= 500)) {
       // The orientation may have applied even when the response was lost.
-      void connect();
+      void reconnectStream();
       return;
     }
     // Inputs are never replayed after a lost response: they may already have applied.
     showMessage(friendly(error));
   } finally {
+    if (slot && !slot.step && recording.actions.includes(slot)) {
+      recording.actions.splice(recording.actions.indexOf(slot), 1);
+      updateRecording(recording);
+    }
     if (generation === state.generation) {
       if (state.rotating) displayConnection();
       state.rotating = state.busy = false;
@@ -2048,7 +3039,7 @@ async function control(action, extra = {}) {
 // logical pixels from the current stream; Android already rotates this picture.
 function point(event, clamp = false) {
   if (!canPoint()) return null;
-  const rect = screen.getBoundingClientRect();
+  const rect = event.currentTarget.getBoundingClientRect();
   const { width, height } = state.geometry;
   const scale = Math.min(rect.width / width, rect.height / height);
   if (!(scale > 0)) return null;
@@ -2070,77 +3061,83 @@ function finishGesture(end) {
   state.gesture = null;
   cancelAnimationFrame(gesture.raf);
   clearInterval(gesture.hold);
-  if (screen.hasPointerCapture(gesture.pointer)) screen.releasePointerCapture(gesture.pointer);
+  if (gesture.target.hasPointerCapture(gesture.pointer)) gesture.target.releasePointerCapture(gesture.pointer);
   if (gesture.pipe !== state.input) return;
   if (end && (gesture.sent[0] !== end[0] || gesture.sent[1] !== end[1])) {
     // Even a flick that finishes within one animation frame needs a MOVE.
     sendInput("pointer", { value: "move", points: end });
   }
+  if (end && gesture.pipe === state.input) recordGesture(gesture, end);
   sendInput("pointer", { value: end ? "up" : "cancel", points: end || gesture.sent });
 }
 
 function clearGesture() { finishGesture(null); }
 
-screen.addEventListener("pointerdown", (event) => {
-  if (!event.isPrimary) { clearGesture(); return; }
-  if (state.gesture || (event.button !== 0 && event.button !== 2)) return;
-  const start = point(event);
-  if (!start) return;
-  event.preventDefault();
-  if (event.button === 2) {
-    sendInput("key", { value: "back" });
-    return;
-  }
-  // A real input lets desktop IMEs compose locally. Touching the video on a
-  // phone must not summon a second on-screen keyboard.
-  (event.pointerType === "mouse" && !state.fullscreen ? typing : screen).focus({ preventScroll: true });
-  screen.setPointerCapture(event.pointerId);
-  const gesture = { pointer: event.pointerId, pipe: state.input, latest: start, sent: start, raf: null };
-  state.gesture = gesture;
-  gesture.hold = setInterval(() => movePointer(gesture, gesture.latest), 1200);
-  sendInput("pointer", { value: "down", points: start });
-});
-screen.addEventListener("pointermove", (event) => {
-  const gesture = state.gesture;
-  if (!gesture || gesture.pointer !== event.pointerId) return;
-  const xy = point(event, true);
-  if (!xy || (event.pointerType === "mouse" && !(event.buttons & 1))) { clearGesture(); return; }
-  event.preventDefault();
-  gesture.latest = xy;
-  if (state.mode.latency !== "stable" && !gesture.startedMoving) {
-    gesture.startedMoving = true;
-    movePointer(gesture, xy);
-    return;
-  }
-  if (gesture.raf === null) gesture.raf = requestAnimationFrame(() => {
-    gesture.raf = null;
-    movePointer(gesture, gesture.latest);
-  });
-});
-screen.addEventListener("pointerup", (event) => {
-  if (state.gesture?.pointer !== event.pointerId) return;
-  event.preventDefault();
-  finishGesture(point(event, true));
-});
-for (const name of ["pointercancel", "lostpointercapture"]) screen.addEventListener(name, (event) => {
-  if (state.gesture?.pointer === event.pointerId) clearGesture();
-});
-screen.addEventListener("contextmenu", (event) => event.preventDefault());
-screen.addEventListener("click", () => { if (screen.paused && screen.srcObject) void screen.play().catch(() => {}); });
-
 function clampScroll(delta) { return Math.max(-8000, Math.min(8000, Math.round(delta))); }
-screen.addEventListener("wheel", (event) => {
-  if (event.ctrlKey || event.metaKey || state.gesture) return;
-  const xy = point(event);
-  if (!xy) return;
-  event.preventDefault();
-  // Thousandths of a mouse notch. Android's positive Y scrolls upwards.
-  const scale = event.deltaMode === 1 ? 1000 / 3 : event.deltaMode === 2 ? 6000 : 10;
-  let dx = event.deltaX, dy = event.deltaY;
-  if (event.shiftKey && !dx) { dx = dy; dy = 0; }
-  const horizontal = clampScroll(dx * scale), vertical = clampScroll(-dy * scale);
-  if (horizontal || vertical) sendInput("scroll", { points: [...xy, horizontal, vertical] });
-}, { passive: false });
+
+function bindSurface(target) {
+  bindKeyboard(target);
+  target.addEventListener("pointerdown", (event) => {
+    if (!event.isPrimary) { clearGesture(); return; }
+    if (state.gesture || (event.button !== 0 && event.button !== 2)) return;
+    const start = point(event);
+    if (!start) return;
+    event.preventDefault();
+    if (event.button === 2) {
+      sendInput("key", { value: "back" });
+      return;
+    }
+    // A real input lets desktop IMEs compose locally. Touching the video on a
+    // phone must not summon a second on-screen keyboard.
+    (event.pointerType === "mouse" && !state.fullscreen ? typing : target).focus({ preventScroll: true });
+    target.setPointerCapture(event.pointerId);
+    const gesture = { target, pointer: event.pointerId, pipe: state.input, latest: start, sent: start, raf: null,
+      start, startTime: performance.now(), recording: state.recording };
+    state.gesture = gesture;
+    gesture.hold = setInterval(() => movePointer(gesture, gesture.latest), 1200);
+    sendInput("pointer", { value: "down", points: start });
+  });
+  target.addEventListener("pointermove", (event) => {
+    const gesture = state.gesture;
+    if (!gesture || gesture.pointer !== event.pointerId) return;
+    const xy = point(event, true);
+    if (!xy || (event.pointerType === "mouse" && !(event.buttons & 1))) { clearGesture(); return; }
+    event.preventDefault();
+    gesture.latest = xy;
+    if (state.mode.latency !== "stable" && !gesture.startedMoving) {
+      gesture.startedMoving = true;
+      movePointer(gesture, xy);
+      return;
+    }
+    if (gesture.raf === null) gesture.raf = requestAnimationFrame(() => {
+      gesture.raf = null;
+      movePointer(gesture, gesture.latest);
+    });
+  });
+  target.addEventListener("pointerup", (event) => {
+    if (state.gesture?.pointer !== event.pointerId) return;
+    event.preventDefault();
+    finishGesture(point(event, true));
+  });
+  for (const name of ["pointercancel", "lostpointercapture"]) target.addEventListener(name, (event) => {
+    if (state.gesture?.pointer === event.pointerId) clearGesture();
+  });
+  target.addEventListener("contextmenu", (event) => event.preventDefault());
+  target.addEventListener("click", () => { if (screen.paused && screen.srcObject) void screen.play().catch(() => {}); });
+
+  target.addEventListener("wheel", (event) => {
+    if (event.ctrlKey || event.metaKey || state.gesture) return;
+    const xy = point(event);
+    if (!xy) return;
+    event.preventDefault();
+    // Thousandths of a mouse notch. Android's positive Y scrolls upwards.
+    const scale = event.deltaMode === 1 ? 1000 / 3 : event.deltaMode === 2 ? 6000 : 10;
+    let dx = event.deltaX, dy = event.deltaY;
+    if (event.shiftKey && !dx) { dx = dy; dy = 0; }
+    const horizontal = clampScroll(dx * scale), vertical = clampScroll(-dy * scale);
+    if (horizontal || vertical) sendInput("scroll", { points: [...xy, horizontal, vertical] });
+  }, { passive: false });
+}
 
 const keys = new Map(Object.entries({
   Escape: "back", Backspace: "delete", Delete: "forward-delete", Enter: "enter", Tab: "tab",
@@ -2191,7 +3188,7 @@ function commitTyping() {
   else insertText(value);
 }
 
-for (const target of [screen, typing]) {
+function bindKeyboard(target) {
   target.addEventListener("keydown", keyboardInput);
   target.addEventListener("paste", (event) => {
     if (!canPoint() || state.composing) return;
@@ -2199,6 +3196,8 @@ for (const target of [screen, typing]) {
     insertText(event.clipboardData?.getData("text/plain"));
   });
 }
+bindSurface(screen);
+bindKeyboard(typing);
 typing.addEventListener("compositionstart", () => { state.composing = true; });
 typing.addEventListener("compositionend", () => {
   state.composing = false;
@@ -2235,7 +3234,7 @@ $("save-profile").addEventListener("click", () => {
   const video = videoDraft();
   const mode = modeDraft();
   const name = $("profile-name").value.trim() ||
-    `${video.size}p ${video.fps}FPS ${mode.renderer === "webcodecs" ? "WC" : "RTC"}`;
+    `${video.size}p ${video.fps}FPS ${mode.transport === "ws" ? "WSS" : mode.renderer === "webcodecs" ? "WC" : "RTC"}`;
   const existing = profiles.find(p => p.name === name);
   const profile = { id: existing?.id ?? randomID(), name, ...video, ...mode };
   if (!validProfile(profile)) {
@@ -2261,7 +3260,7 @@ $("delete-profile").addEventListener("click", () => {
   qualityNotice(`已删除配置「${profile.name}」。`);
 });
 $("export-stats").addEventListener("click", () => state.stats?.download());
-for (const name of ["size", "fps", "auto-bitrate", "bitrate", "rate-mode", "renderer", "latency"]) $(name).addEventListener("input", updateQuality);
+for (const name of ["size", "fps", "auto-bitrate", "bitrate", "rate-mode", "renderer", "latency", "transport"]) $(name).addEventListener("input", updateQuality);
 $("quality").addEventListener("submit", async (event) => {
   event.preventDefault();
   const video = videoDraft();
@@ -2424,6 +3423,7 @@ function loadAdmin() {
 
 $("admin-tab").addEventListener("click", () => {
   if (!state.paired || state.changingOwner || state.view === "admin") return;
+  finishRecording("已离开远控画面，录制结束");
   exitFullscreen();
   state.view = "admin";
   stopToolRequests();
@@ -2532,6 +3532,7 @@ $("companion-open").addEventListener("click", () => {
 });
 for (const button of workspaceButtons) button.addEventListener("click", () => {
   if (state.view === "screen" && state.workspace === button.dataset.ws) return;
+  finishRecording("已切换屏幕，录制结束");
   const fromAdmin = state.view === "admin";
   leaveAdmin();
   state.workspace = button.dataset.ws;
@@ -2588,11 +3589,42 @@ $("tasks-refresh").addEventListener("click", () => {
 });
 $("tasks-clear").addEventListener("click", () => void taskAction("clear"));
 $("scripts-refresh").addEventListener("click", () => void refreshScripts());
+$("script-record").addEventListener("click", () => state.recording ? finishRecording() : startRecording());
+$("record-stop").addEventListener("click", () => finishRecording());
+$("record-undo").addEventListener("click", () => {
+  if (!state.recording) return;
+  state.recording.actions.pop();
+  updateRecording(state.recording);
+});
+$("record-cancel").addEventListener("click", () => {
+  state.recording = null;
+  renderToolTabs();
+  renderToolControls();
+  panelNotice("script-result", "录制已取消，已清空本次步骤。");
+});
 $("script-new").addEventListener("click", () => openScriptEditor());
-$("script-template").addEventListener("click", () => fillScriptJSON(scriptTemplate));
+$("script-json").addEventListener("input", () => {
+  try {
+    const script = readEditorScript();
+    syncScheduleControls(script);
+    showTextHint(script);
+  } catch {
+    // Keep the last valid form while the user is typing JSON.
+  }
+});
+for (const id of ["schedule-enabled", "schedule-preset", "schedule-ws", "schedule-wake"]) {
+  $(id).addEventListener("change", updateSchedule);
+}
+$("schedule-cron").addEventListener("input", updateSchedule);
+$("script-template").addEventListener("click", () => {
+  if (state.recordDraft && !window.confirm("用示例替换当前录制草稿吗？")) return;
+  state.recordDraft = null;
+  $("script-editor-title").textContent = "新建脚本";
+  fillScriptJSON(scriptTemplate);
+});
 $("script-format").addEventListener("click", formatScriptJSON);
 $("script-save").addEventListener("click", saveScript);
-$("script-editor-cancel").addEventListener("click", closeScriptEditor);
+$("script-editor-cancel").addEventListener("click", () => closeScriptEditor());
 $("script-edit").addEventListener("click", () => openScriptEditor(selectedScript()));
 $("script-run").addEventListener("click", runSelectedScript);
 $("script-stop").addEventListener("click", stopScript);
@@ -2636,6 +3668,7 @@ async function startPaired() {
   state.watchFallback = false;
   state.attempts = 0;
   render();
+  if (state.recordDraft) openRecordDraft();
   refreshToolData();
   await refreshStatus();
   if (!state.paired || state.suspended) return;

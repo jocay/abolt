@@ -1,7 +1,41 @@
 // A dedicated receiver worker per stream. Consume the compressed frames here
 // so the browser's native video decoder doesn't decode the same frames again.
 self.onrtctransform = ({ transformer }) => {
-  const { canvas, fps, latency } = transformer.options;
+  const receiver = createReceiver(transformer.options, transformer);
+  if (!receiver) return;
+  self.onmessage = receiver.stats;
+  // Do not forward compressed data to the native decoder in this mode.
+  transformer.readable.pipeTo(new WritableStream({ write: receiver.decode })).catch(receiver.fail);
+};
+
+let direct;
+self.onmessage = ({ data }) => {
+  try {
+    switch (data?.type) {
+      case "init":
+        direct?.close();
+        direct = createReceiver(data);
+        break;
+      case "frame":
+        direct?.decode(data);
+        break;
+      case "close":
+        direct?.close();
+        direct = null;
+        self.postMessage({ closed: true });
+        break;
+      case "stats":
+      case undefined: // stats.js also sends the string "counters".
+        direct?.stats();
+        break;
+    }
+  } catch {
+    if (data?.type === "init") self.postMessage({ error: "无法初始化 WebCodecs 解码器" });
+    else direct?.fail();
+  }
+};
+
+function createReceiver({ canvas, fps, latency }, transformer) {
   const queueLimit = latency === "ultra"
     ? (fps >= 90 ? 6 : fps === 60 ? 5 : 4)
     : latency === "low"
@@ -21,13 +55,17 @@ self.onrtctransform = ({ transformer }) => {
   const pending = new Map();
   const counters = { decoded: 0, drawn: 0, drops: 0, decodeMs: 0, renderMs: 0 };
   let decoder;
-  const fail = () => {
-    if (failed) return;
+  const close = () => {
     failed = true;
     clearTimeout(watchdog);
     clearTimeout(recovery);
     watchdog = null;
+    pending.clear();
     try { decoder?.close(); } catch { /* Already closed or uninitialized. */ }
+  };
+  const fail = () => {
+    if (failed) return;
+    close();
     self.postMessage({ error: "WebCodecs 解码或绘制失败" });
   };
   decoder = new VideoDecoder({
@@ -44,8 +82,10 @@ self.onrtctransform = ({ transformer }) => {
           return;
         }
         if (frame.displayWidth !== canvas.width || frame.displayHeight !== canvas.height) {
-          fail();
-          return;
+          if (transformer) { fail(); return; }
+          canvas.width = frame.displayWidth;
+          canvas.height = frame.displayHeight;
+          self.postMessage({ resized: { width: canvas.width, height: canvas.height } });
         }
         const sent = pending.get(frame.timestamp);
         if (sent === undefined) return;
@@ -73,13 +113,14 @@ self.onrtctransform = ({ transformer }) => {
       finally { frame.close(); }
     },
   });
-  self.onmessage = () => self.postMessage({ counters, at: performance.now() });
+  const stats = () => self.postMessage({ counters, at: performance.now() });
 
   function requestKey() {
     const now = performance.now();
-    if (now - requestAt < 600 || !transformer.sendKeyFrameRequest) return;
+    if (now - requestAt < 600 || (transformer && !transformer.sendKeyFrameRequest)) return;
     requestAt = now;
-    transformer.sendKeyFrameRequest().catch(() => {});
+    if (transformer) transformer.sendKeyFrameRequest().catch(() => {});
+    else self.postMessage({ needKey: true });
   }
 
   function decode(frame) {
@@ -103,7 +144,7 @@ self.onrtctransform = ({ transformer }) => {
       }
       requestKey();
     }
-    const key = frame.type === "key";
+    const key = transformer ? frame.type === "key" : frame.isKey;
     if (waiting && !key) {
       counters.drops++;
       requestKey();
@@ -121,22 +162,25 @@ self.onrtctransform = ({ transformer }) => {
       decoder.configure({ codec, optimizeForLatency: true });
       waiting = false;
     }
-    const rtp = (frame.getMetadata?.()?.rtpTimestamp ?? frame.timestamp) >>> 0;
-    if (lastRTP !== undefined) {
-      const diff = (rtp - lastRTP) | 0;
-      ticks += diff > 0 ? diff : 1;
+    let ptsUs = frame.ptsUs;
+    if (transformer) {
+      const rtp = (frame.getMetadata?.()?.rtpTimestamp ?? frame.timestamp) >>> 0;
+      if (lastRTP !== undefined) {
+        const diff = (rtp - lastRTP) | 0;
+        ticks += diff > 0 ? diff : 1;
+      }
+      lastRTP = rtp;
+      ptsUs = Math.round(ticks * 1e6 / 90000);
     }
-    lastRTP = rtp;
-    const timestamp = Math.max(lastSentTs + 1, Math.round(ticks * 1e6 / 90000));
+    const timestamp = Math.max(lastSentTs + 1, Number.isSafeInteger(ptsUs) ? ptsUs : 0);
     lastSentTs = timestamp;
     if (!watchdog) watchdog = setTimeout(fail, 3500);
     pending.set(timestamp, now);
     decoder.decode(new EncodedVideoChunk({ type: key ? "key" : "delta", timestamp, data }));
   }
 
-  // Do not forward compressed data to the native decoder in this mode.
-  transformer.readable.pipeTo(new WritableStream({ write: decode })).catch(fail);
-};
+  return { decode, stats, fail, close };
+}
 
 // SPS bytes after the NAL header contain profile, constraints and level.
 function avcCodec(data) {

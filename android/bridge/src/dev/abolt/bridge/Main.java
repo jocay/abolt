@@ -22,6 +22,7 @@ import android.os.Build;
 import android.os.HandlerThread;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.ParcelFileDescriptor;
 import android.os.PowerManager;
 import android.os.SystemClock;
 import android.os.UserManager;
@@ -39,6 +40,7 @@ import java.io.BufferedOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.File;
+import java.io.FileDescriptor;
 import java.io.IOException;
 import java.io.InputStream;
 import java.lang.reflect.Method;
@@ -49,6 +51,7 @@ import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
@@ -61,6 +64,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.PriorityQueue;
+import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.Executors;
 import java.util.concurrent.FutureTask;
@@ -69,10 +74,13 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Pattern;
 
 public final class Main {
     private static final String SOCKET = "abolt.bridge";
     private static final String VIDEO_SOCKET = "abolt.video";
+    private static final String AUDIO_SOCKET = "abolt.audio";
+    private static final String FILE_SOCKET = "abolt.file";
     private static final String INPUT_SOCKET = "abolt.input";
     private static final int AGENT_UID = 9999;
     private static final String DEFAULT_WORKSPACE = "human";
@@ -110,7 +118,9 @@ public final class Main {
                 byte[] capability = args.length >= 2 ? Files.readAllBytes(Path.of(args[1])) : new byte[0];
                 if (args.length >= 2 && capability.length != 64) throw new IOException("Invalid agent capability");
                 try (LocalServerSocket server = new LocalServerSocket(SOCKET);
-                     LocalServerSocket video = new LocalServerSocket(VIDEO_SOCKET)) {
+                     LocalServerSocket video = new LocalServerSocket(VIDEO_SOCKET);
+                     LocalServerSocket audio = new LocalServerSocket(AUDIO_SOCKET);
+                     LocalServerSocket files = new LocalServerSocket(FILE_SOCKET)) {
                     prepareBridgeLooper();
                     Class<?> activityThread = Class.forName("android.app.ActivityThread");
                     Object thread = activityThread.getMethod("systemMain").invoke(null);
@@ -136,6 +146,8 @@ public final class Main {
                         Thread stream = new Thread(() -> serveVideo(video, bridge, capability), "abolt-video-rpc");
                         stream.setDaemon(true);
                         stream.start();
+                        startDaemon("abolt-audio-rpc", () -> serveAudio(audio, capability));
+                        startDaemon("abolt-file-rpc", () -> serveFiles(files, capability));
                         Thread input = new Thread(() -> serveInput(bridge, capability), "abolt-input-rpc");
                         input.setDaemon(true);
                         input.start();
@@ -143,6 +155,16 @@ public final class Main {
                         Looper.loop();
                     }
                 }
+                return;
+            }
+            if (args.length == 1 && "audio-helper".equals(args[0])) {
+                Os.setgid(2000);
+                Os.setuid(2000);
+                if (Os.getuid() != 2000 || Os.geteuid() != 2000 || Os.getgid() != 2000 || Os.getegid() != 2000) {
+                    throw new SecurityException("Could not drop audio helper to shell UID");
+                }
+                prepareBridgeLooper();
+                AudioPipeline.run();
                 return;
             }
             if (args.length == 2 && "clipboard-helper".equals(args[0])) {
@@ -458,6 +480,318 @@ public final class Main {
                 }
             } catch (Exception ignored) {
                 // Closing the stream switches the virtual display back to PNG capture.
+            }
+        }
+    }
+
+    private static Thread startDaemon(String name, Runnable task) {
+        Thread thread = new Thread(task, name);
+        thread.setDaemon(true);
+        thread.start();
+        return thread;
+    }
+
+    private static void closeSocket(LocalSocket socket) {
+        synchronized (socket) {
+            try { socket.shutdownInput(); } catch (IOException ignored) { }
+            try { socket.shutdownOutput(); } catch (IOException ignored) { }
+            try { socket.close(); } catch (IOException ignored) { }
+        }
+    }
+
+    private static void serveAudio(LocalServerSocket server, byte[] capability) {
+        LocalSocket active = null;
+        Thread worker = null;
+        while (true) {
+            LocalSocket socket;
+            try {
+                socket = server.accept();
+            } catch (IOException e) {
+                if (active != null) closeSocket(active);
+                return;
+            }
+            try {
+                socket.setSoTimeout(2000);
+                DataInputStream in = new DataInputStream(socket.getInputStream());
+                if (!authenticate(socket, in, capability)) throw new SecurityException("Agent required");
+                if (!"audio/1".equals(in.readUTF())) {
+                    writeReply(new DataOutputStream(socket.getOutputStream()), false,
+                            "audio_unavailable: unsupported protocol".getBytes(StandardCharsets.UTF_8));
+                    closeSocket(socket);
+                    continue;
+                }
+                requireConnected(socket);
+                socket.setSoTimeout(0);
+                // Only an authenticated successor may stop the current route.
+                if (active != null) {
+                    closeSocket(active);
+                    worker.join();
+                }
+                active = socket;
+                worker = startDaemon("abolt-audio", () -> streamAudio(socket, in));
+            } catch (Exception e) {
+                closeSocket(socket);
+            }
+        }
+    }
+
+    private static void killAudio(Process child) {
+        child.destroyForcibly();
+        boolean interrupted = false;
+        while (true) {
+            try {
+                child.waitFor();
+                break;
+            } catch (InterruptedException ignored) {
+                interrupted = true;
+            }
+        }
+        if (interrupted) Thread.currentThread().interrupt();
+    }
+
+    private static void streamAudio(LocalSocket socket, DataInputStream in) {
+        Process process = null;
+        FutureTask<String> errors = null;
+        boolean streaming = false;
+        try {
+            if (Files.isSymbolicLink(Bridge.MODULE_DIR)) throw new IOException("Unsafe module directory");
+            ProcessBuilder pb = new ProcessBuilder("/system/bin/app_process", "/system/bin",
+                    "dev.abolt.bridge.Main", "audio-helper");
+            pb.environment().put("CLASSPATH", Bridge.MODULE_DIR.resolve("bin/core-bridge.jar").toString());
+            Process child = pb.start();
+            process = child;
+            // No more input is legal. EOF must interrupt even a blocked codec
+            // read or a helper which has not produced its magic yet.
+            startDaemon("abolt-audio-disconnect", () -> {
+                try { in.read(); } catch (IOException ignored) { }
+                child.destroyForcibly();
+            });
+            errors = new FutureTask<>(() -> {
+                try (InputStream err = child.getErrorStream()) {
+                    byte[] reason = err.readNBytes(512);
+                    byte[] discard = new byte[4096];
+                    while (err.read(discard) != -1) { }
+                    return new String(reason, StandardCharsets.UTF_8).trim();
+                }
+            });
+            startDaemon("abolt-audio-err", errors);
+            DataInputStream frames = new DataInputStream(child.getInputStream());
+            FutureTask<Integer> magic = new FutureTask<>(frames::readInt);
+            startDaemon("abolt-audio-start", magic);
+            if (magic.get(4, TimeUnit.SECONDS) != AudioPipeline.MAGIC) throw new IOException("Invalid Opus header");
+            DataOutputStream out = new DataOutputStream(socket.getOutputStream());
+            streaming = true;
+            writeReply(out, true, "{\"codec\":\"opus\",\"sample_rate\":48000,\"channels\":2}"
+                    .getBytes(StandardCharsets.UTF_8));
+            frames.transferTo(out);
+        } catch (Exception e) {
+            if (!streaming) {
+                if (process != null) process.destroyForcibly();
+                String reason = e instanceof java.util.concurrent.TimeoutException ? "helper startup timed out" : message(e);
+                if (errors != null) {
+                    try {
+                        String detail = errors.get(200, TimeUnit.MILLISECONDS);
+                        if (!detail.isEmpty()) reason = detail;
+                    } catch (Exception ignored) { }
+                }
+                try {
+                    writeReply(new DataOutputStream(socket.getOutputStream()), false,
+                            ("audio_unavailable: " + reason).getBytes(StandardCharsets.UTF_8));
+                } catch (IOException ignored) { }
+            }
+        } finally {
+            try {
+                if (process != null) killAudio(process);
+            } finally {
+                closeSocket(socket);
+            }
+        }
+    }
+
+    private static final long MAX_UPLOAD = 256L * 1024 * 1024;
+    private static final Pattern FILE_NAME = Pattern.compile("[A-Za-z0-9\u4e00-\u9fff._()+ \\[\\]@-]{1,180}");
+
+    private static boolean validFileName(String name) {
+        return !name.startsWith(".") && !name.contains("..") && FILE_NAME.matcher(name).matches();
+    }
+
+    private static void serveFiles(LocalServerSocket server, byte[] capability) {
+        ThreadPoolExecutor workers = new ThreadPoolExecutor(4, 4, 0L, TimeUnit.MILLISECONDS,
+                new ArrayBlockingQueue<>(4), task -> {
+                    Thread worker = new Thread(task, "abolt-file");
+                    worker.setDaemon(true);
+                    return worker;
+                });
+        try {
+            while (true) {
+                LocalSocket socket = server.accept();
+                try {
+                    workers.execute(() -> handleFile(socket, capability));
+                } catch (RejectedExecutionException busy) {
+                    closeSocket(socket);
+                }
+            }
+        } catch (IOException ignored) {
+            // Server closed.
+        } finally {
+            workers.shutdown();
+        }
+    }
+
+    // Pin the directory for the entire operation. Renaming Download or
+    // substituting a link during a long upload cannot redirect the final move.
+    private static ParcelFileDescriptor openDownloads() throws Exception {
+        Path dir = Bridge.DOWNLOAD_DIR;
+        if (Files.isSymbolicLink(dir) || !Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException("Download directory unavailable");
+        }
+        FileDescriptor fd = Os.open(dir.toString(), OsConstants.O_RDONLY | OsConstants.O_CLOEXEC
+                | OsConstants.O_NOFOLLOW | OsConstants.O_NONBLOCK, 0);
+        try {
+            if (!OsConstants.S_ISDIR(Os.fstat(fd).st_mode)) throw new IOException("Invalid download directory");
+            return ParcelFileDescriptor.dup(fd);
+        } finally {
+            Os.close(fd);
+        }
+    }
+
+    private static BasicFileAttributes regularFile(Path target, boolean allowNew) throws IOException {
+        if (Files.isSymbolicLink(target)) throw new IOException("Symbolic links are not allowed");
+        try {
+            BasicFileAttributes attrs = Files.readAttributes(target, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            if (!attrs.isRegularFile()) throw new IOException("Expected a regular file");
+            return attrs;
+        } catch (NoSuchFileException e) {
+            if (!allowNew) throw e;
+            return null;
+        }
+    }
+
+    private static JSONObject listFiles(Path dir) throws Exception {
+        record Entry(String name, long size, long modified) { }
+        Comparator<Entry> newest = Comparator.comparingLong(Entry::modified).reversed().thenComparing(Entry::name);
+        PriorityQueue<Entry> top = new PriorityQueue<>(newest.reversed());
+        try (var entries = Files.newDirectoryStream(dir)) {
+            for (Path path : entries) {
+                String name = path.getFileName().toString();
+                if (!validFileName(name)) continue;
+                try {
+                    BasicFileAttributes attrs = regularFile(path, false);
+                    top.add(new Entry(name, attrs.size(), attrs.lastModifiedTime().toMillis()));
+                    if (top.size() > 200) top.remove();
+                } catch (IOException ignored) {
+                    // A non-regular entry or a file removed during enumeration.
+                }
+            }
+        }
+        ArrayList<Entry> files = new ArrayList<>(top);
+        files.sort(newest);
+        JSONArray result = new JSONArray();
+        for (Entry entry : files) {
+            result.put(new JSONObject().put("name", entry.name()).put("size", entry.size())
+                    .put("modified_ms", entry.modified())
+                    .put("is_apk", entry.name().toLowerCase(Locale.ROOT).endsWith(".apk")));
+        }
+        return new JSONObject().put("dir", Bridge.DOWNLOAD_DIR.toString()).put("files", result);
+    }
+
+    private static void handleFile(LocalSocket socket, byte[] capability) {
+        try (socket) {
+            socket.setSoTimeout(2000);
+            DataInputStream in = new DataInputStream(socket.getInputStream());
+            if (!authenticate(socket, in, capability)) return;
+            DataOutputStream out = new DataOutputStream(socket.getOutputStream());
+            boolean sendingFile = false;
+            try (ParcelFileDescriptor directory = openDownloads()) {
+                Path dir = Path.of("/proc/self/fd/" + directory.getFd());
+                String op = in.readUTF();
+                if ("list".equals(op)) {
+                    writeReply(out, true, json(listFiles(dir)));
+                    return;
+                }
+                String name = in.readUTF();
+                if (!validFileName(name)) throw new IllegalArgumentException("Invalid filename");
+                Path target = dir.resolve(name);
+                regularFile(target, "upload".equals(op));
+                switch (op) {
+                    case "delete" -> {
+                        requireConnected(socket);
+                        Files.delete(target);
+                        writeReply(out, true, json(new JSONObject().put("deleted", true).put("name", name)));
+                    }
+                    case "upload" -> {
+                        long size = in.readLong();
+                        if (size < 0 || size > MAX_UPLOAD) throw new IllegalArgumentException("Invalid upload size");
+                        socket.setSoTimeout(180000);
+                        uploadFile(socket, in, out, target, size);
+                        writeReply(out, true, json(new JSONObject().put("uploaded", true).put("name", name).put("size", size)));
+                    }
+                    case "download" -> {
+                        socket.setSoTimeout(180000);
+                        FileDescriptor fd = Os.open(target.toString(), OsConstants.O_RDONLY | OsConstants.O_NOFOLLOW
+                                | OsConstants.O_NONBLOCK | OsConstants.O_CLOEXEC, 0);
+                        try {
+                            var stat = Os.fstat(fd);
+                            if (!OsConstants.S_ISREG(stat.st_mode)) throw new IOException("Invalid download file");
+                            long size = stat.st_size;
+                            sendingFile = true;
+                            writeReply(out, true, json(new JSONObject().put("name", name).put("size", size)));
+                            byte[] buffer = new byte[65536];
+                            for (long left = size; left > 0;) {
+                                int n = Os.read(fd, buffer, 0, (int) Math.min(left, buffer.length));
+                                if (n <= 0) throw new IOException("Short download");
+                                out.write(buffer, 0, n);
+                                left -= n;
+                            }
+                            out.flush();
+                        } finally {
+                            Os.close(fd);
+                        }
+                    }
+                    default -> throw new IllegalArgumentException("Unknown file operation");
+                }
+            } catch (Exception e) {
+                // Never mix a framed error into the raw download body.
+                if (!sendingFile) writeReply(out, false, message(e).getBytes(StandardCharsets.UTF_8));
+            }
+        } catch (IOException | SecurityException ignored) {
+            // Invalid credentials or a disconnected peer.
+        }
+    }
+
+    private static void uploadFile(LocalSocket socket, DataInputStream in, DataOutputStream out,
+                                   Path target, long size) throws Exception {
+        Path temp = target.resolveSibling(".abolt-upload-" + UUID.randomUUID() + ".tmp");
+        FileDescriptor fd = Os.open(temp.toString(), OsConstants.O_WRONLY | OsConstants.O_CREAT | OsConstants.O_EXCL
+                | OsConstants.O_NOFOLLOW | OsConstants.O_CLOEXEC, 0600);
+        boolean moved = false;
+        try {
+            writeReply(out, true, "{\"ready\":true}".getBytes(StandardCharsets.UTF_8));
+            byte[] buffer = new byte[65536];
+            for (long left = size; left > 0;) {
+                int n = (int) Math.min(left, buffer.length);
+                in.readFully(buffer, 0, n);
+                for (int offset = 0; offset < n;) {
+                    int written = Os.write(fd, buffer, offset, n - offset);
+                    if (written <= 0) throw new IOException("Short upload write");
+                    offset += written;
+                }
+                left -= n;
+            }
+            var open = Os.fstat(fd);
+            var current = Os.lstat(temp.toString());
+            if (open.st_size != size || !OsConstants.S_ISREG(current.st_mode)
+                    || open.st_dev != current.st_dev || open.st_ino != current.st_ino) {
+                throw new IOException("Upload file changed");
+            }
+            regularFile(target, true);
+            requireConnected(socket);
+            Files.move(temp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            moved = true;
+            try { Os.fchmod(fd, 0664); } catch (android.system.ErrnoException ignored) { }
+        } finally {
+            try { Os.close(fd); } finally {
+                if (!moved) Files.deleteIfExists(temp);
             }
         }
     }
@@ -1476,11 +1810,16 @@ public final class Main {
                     || !fileName.matches("^[A-Za-z0-9._()+\\-\u4e00-\u9fa5 ]{1,176}\\.[Aa][Pp][Kk]$")) {
                 throw new IllegalArgumentException("Invalid APK filename");
             }
-            Path target = DOWNLOAD_DIR.resolve(fileName).normalize();
-            if (!target.getParent().equals(DOWNLOAD_DIR) || Files.isSymbolicLink(target)
-                    || !Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS)) {
-                throw new IllegalArgumentException("Invalid APK file");
+            try (ParcelFileDescriptor directory = openDownloads()) {
+                Path target = Path.of("/proc/self/fd/" + directory.getFd()).resolve(fileName);
+                if (Files.isSymbolicLink(target) || !Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS)) {
+                    throw new IllegalArgumentException("Invalid APK file");
+                }
+                return installApkFile(target, fileName, socket);
             }
+        }
+
+        private static JSONObject installApkFile(Path target, String fileName, LocalSocket socket) throws Exception {
             // Check the size and stream from the same open file, even if the name is replaced.
             try (var apk = Files.newByteChannel(target, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
                 long size = apk.size();
@@ -1868,7 +2207,7 @@ public final class Main {
         private JSONObject baseSystemStatus() throws Exception {
             Display primary = displays.getDisplay(Display.DEFAULT_DISPLAY);
             return new JSONObject()
-                    .put("bridge_version", "p4.5")
+                    .put("bridge_version", "p5.1")
                     .put("health", healthStatus())
                     .put("startup_black", startupPanel.state())
                     .put("unattended", unattended.status())

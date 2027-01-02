@@ -9,11 +9,12 @@
   <script type="module" src="/app.js"></script>
 </head>
 <body>
-  <header class="masthead"><a href="/" class="brand">abolt<span>.</span></a><span class="tag">Android 远控 / P4.5</span></header>
+  <header class="masthead"><a href="/" class="brand">abolt<span>.</span></a><span class="tag">Android 远控 / P5.2</span></header>
   <main>
     <section id="pair" class="card pair" hidden>
       <p class="eyebrow">浏览器登录</p>
       <h1>连接你的手机</h1>
+      <p id="record-pair-note" role="status" hidden>录制草稿已暂存在本页，重新登录后可继续编辑。请勿刷新页面。</p>
       <form id="token-form">
         <p>首次使用请在手机 Root 终端执行 <code>abolt web-token set</code> 或 <code>abolt web-token generate</code> 设置网页密码。</p>
         <label for="web-password">网页密码</label>
@@ -224,6 +225,13 @@
                 <option value="ultra">极低延迟</option>
               </select>
             </label>
+            <label class="transport-field">传输通道
+              <select id="transport">
+                <option value="auto" selected>自动（WebRTC 优先，失败切 TCP）</option>
+                <option value="webrtc">WebRTC (UDP)</option>
+                <option value="ws">WebSocket (TCP 公网)</option>
+              </select>
+            </label>
             <button id="apply-quality" class="primary" type="submit" disabled>应用并重连</button>
           </div>
           <div class="quality-profiles">
@@ -232,9 +240,10 @@
             <button id="delete-profile" type="button" disabled>删除选中配置</button>
           </div>
           <p>默认自动按分辨率与帧率匹配码率（最高 2K · 120 FPS · 30 Mbps），取消勾选「自动」可手动覆盖。动态模式将此值作为上限，丢包时自动降码率。</p>
-          <p id="render-hint">WebCodecs 使用独立线程解码，失败时自动切回原生播放。</p>
+          <p id="render-hint">渲染方式和动态码率适用于 WebRTC。WebSocket 使用 WebCodecs 独立线程解码和固定码率。</p>
         </form>
         <p id="quality-notice" role="status" hidden></p>
+        <p id="stream-notice" role="status" hidden></p>
         <div id="stats" hidden>
           <dl>
             <div><dt id="display-label">显示 FPS</dt><dd id="stat-display">—</dd></div>
@@ -291,6 +300,7 @@
               <button type="button" id="quick-keyboard" class="viewer-action" disabled>键盘</button>
             </div>
             <div class="viewer-bar-group viewer-bar-right">
+              <button type="button" id="audio-toggle" class="viewer-action" aria-pressed="false" disabled>静音</button>
               <button type="button" id="fs-dock-toggle" class="viewer-action" hidden>收起</button>
               <button type="button" id="fullscreen-toggle" class="viewer-action" aria-pressed="false">全屏</button>
             </div>
@@ -339,6 +349,7 @@
                 <div class="row wrap">
                   <button data-key="back" disabled>返回</button><button data-key="enter" disabled>回车</button>
                   <button data-key="delete" disabled>删除</button><button data-key="tab" disabled>Tab</button>
+                  <button type="button" data-key="home" disabled>Home</button>
                 </div>
                 <div class="row wrap"><button data-orient="portrait" disabled>竖屏</button><button data-orient="landscape" disabled>横屏</button></div>
               </section>
@@ -352,7 +363,33 @@
                 <button id="send" type="button" disabled>替换输入框文字</button>
                 <p>插入和整段替换仅支持可读取的非密码编辑框，结果限 1000 个 UTF-16 单元。</p>
               </section>
+              <section id="clipboard-tools">
+                <h2><label for="clipboard-text">手机剪贴板</label></h2>
+                <textarea id="clipboard-text" rows="2" maxlength="4000" placeholder="手机剪贴板内容"></textarea>
+                <div class="row wrap transfer-actions">
+                  <button type="button" id="clipboard-pull">读取手机</button>
+                  <button type="button" id="clipboard-push" disabled>发到手机</button>
+                  <button type="button" id="clipboard-paste-push" disabled>粘贴本机→手机</button>
+                </div>
+                <p id="clipboard-note" class="panel-notice" role="status" hidden></p>
+              </section>
             </div>
+            <details id="files-card" class="files-card">
+              <summary>文件互传 (/Download) <small id="files-badge" class="tool-badge">0</small></summary>
+              <div class="row wrap transfer-actions">
+                <button type="button" id="files-refresh">刷新</button>
+                <button type="button" id="files-pick" class="primary">上传文件</button>
+                <input type="file" id="files-input" hidden>
+              </div>
+              <div id="files-dropzone">拖放单个文件到此处 · 最大 256 MiB</div>
+              <div id="files-progress" hidden>
+                <progress max="100" value="0" aria-label="文件上传进度"></progress>
+                <span>0%</span>
+              </div>
+              <p id="files-notice" class="panel-notice" role="status" hidden></p>
+              <p id="files-empty" class="panel-hint" hidden>下载目录为空。</p>
+              <ul id="files-list" aria-label="手机下载目录"></ul>
+            </details>
           </div>
 
           <div id="panel-tasks" class="tool-panel" role="tabpanel" aria-labelledby="tab-tasks" hidden>
@@ -375,6 +412,18 @@
               <div class="row panel-head-actions">
                 <button id="scripts-refresh" type="button">刷新</button>
                 <button id="script-new" type="button">新建 JSON</button>
+                <button id="script-record" type="button" disabled>开始录制</button>
+              </div>
+            </div>
+            <div id="record-banner" hidden>
+              <div class="row wrap">
+                <strong role="status">录制中 · <span id="record-count">0</span>/30 步</strong>
+                <label class="script-check"><input type="checkbox" id="record-semantic" checked> 智能识别文字按钮</label>
+              </div>
+              <div class="row wrap record-actions">
+                <button id="record-undo" type="button" disabled>撤销上一步</button>
+                <button id="record-cancel" type="button">清空并取消</button>
+                <button id="record-stop" class="danger-btn" type="button">停止并生成 JSON</button>
               </div>
             </div>
             <p id="script-result" class="panel-notice" role="status" hidden></p>
@@ -385,6 +434,35 @@
                 <button id="script-template" type="button">填入示例</button>
               </div>
               <textarea id="script-json" rows="11" spellcheck="false" aria-label="脚本 JSON 配置" placeholder="请输入脚本 JSON 定义"></textarea>
+              <p id="record-text-hint" class="panel-hint" role="status" hidden></p>
+              <details id="script-schedule">
+                <summary>定时调度（可选）</summary>
+                <div class="schedule-fields">
+                  <label class="script-check"><input type="checkbox" id="schedule-enabled"> 启用定时调度</label>
+                  <label class="script-check"><input type="checkbox" id="schedule-wake" checked> 休眠时自动唤醒</label>
+                  <label>常用预设
+                    <select id="schedule-preset">
+                      <option value="">自定义</option>
+                      <option value="30 8 * * *">每天 08:30</option>
+                      <option value="0 9 * * *">每天 09:00</option>
+                      <option value="0 * * * *">每小时整点</option>
+                      <option value="*/30 * * * *">每 30 分钟</option>
+                      <option value="30 8 * * 1-5">工作日 08:30</option>
+                    </select>
+                  </label>
+                  <label>目标屏
+                    <select id="schedule-ws">
+                      <option value="ai">AI 屏（推荐）</option>
+                      <option value="human">人工屏</option>
+                    </select>
+                  </label>
+                  <label class="schedule-expression">Cron 表达式
+                    <input id="schedule-cron" placeholder="分 时 日 月 周，如 30 8 * * *" autocomplete="off" spellcheck="false">
+                  </label>
+                </div>
+                <p class="panel-hint">按手机本地时间调度。目标屏由人工控制时会跳过本次执行。</p>
+              </details>
+              <p id="schedule-notice" class="panel-hint" role="status" hidden></p>
               <p id="script-editor-error" class="panel-notice" data-tone="error" role="alert" hidden></p>
               <div class="row wrap script-actions">
                 <button id="script-save" class="primary" type="button">保存脚本</button>
@@ -402,10 +480,10 @@
                 <span id="script-detail-meta" class="panel-meta"></span>
               </div>
               <p id="script-desc" hidden></p>
+              <p id="script-schedule-info" hidden></p>
               <div id="script-params" class="script-params" hidden></div>
               <div class="row wrap script-actions">
                 <button id="script-run" class="primary" type="button" disabled>一键执行</button>
-                <button id="script-stop" class="danger-btn" type="button" hidden>停止执行</button>
                 <button id="script-edit" type="button" disabled>编辑 JSON</button>
                 <button id="script-delete" type="button" disabled>删除</button>
               </div>
@@ -416,10 +494,16 @@
                 <h3>执行状态与日志</h3>
                 <button id="script-runs-refresh" type="button">刷新日志</button>
               </div>
-              <p id="script-runs-empty">暂无执行记录。手动点击「一键执行」或 AI 调用 run_script 后将在此显示实时步骤与日志。</p>
+              <p id="script-runs-empty">暂无执行记录。人工、AI 和定时任务的执行进度与日志将在这里显示。</p>
               <div id="script-runs-body" hidden>
                 <select id="script-run-select" aria-label="选择执行记录"></select>
                 <div id="script-run-summary" class="script-run-summary"></div>
+                <div id="script-outputs" hidden>
+                  <h3>输出变量</h3>
+                  <div id="script-output-list"></div>
+                  <p id="script-copy-notice" class="panel-hint" role="status" hidden></p>
+                </div>
+                <button id="script-stop" class="danger-btn" type="button" hidden>停止执行</button>
                 <pre id="script-run-log" class="script-steps" tabindex="0"></pre>
               </div>
             </section>
