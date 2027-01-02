@@ -45,6 +45,21 @@ func (b bridge) open(ctx context.Context, name string) (*net.UnixConn, error) {
 type bridgeRejection string
 func (e bridgeRejection) Error() string { return string(e) }
 
+type bridgeTransportError struct{ err error }
+func (e bridgeTransportError) Error() string { return e.err.Error() }
+func (e bridgeTransportError) Unwrap() error { return e.err }
+
+func wrapTransportError(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	var rejected bridgeRejection
+	if errors.As(err, &rejected) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+		return err
+	}
+	return bridgeTransportError{err: err}
+}
+
 func readReply(r io.Reader) ([]byte, error) {
 	var header [5]byte
 	if _, err := io.ReadFull(r, header[:]); err != nil { return nil, err }
@@ -63,13 +78,14 @@ func (b bridge) call(ctx context.Context, args ...string) ([]byte, error) {
 	binary.Write(&message, binary.BigEndian, uint32(len(args)))
 	for _, arg := range args { if err := writeJavaUTF(&message, arg); err != nil { return nil, err } }
 	conn, err := b.open(ctx, "bridge")
-	if err != nil { return nil, err }
+	if err != nil { return nil, wrapTransportError(ctx, err) }
 	defer conn.Close()
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stop()
 	if err := ctx.Err(); err != nil { return nil, err }
-	if _, err := message.WriteTo(conn); err != nil { return nil, err }
-	return readReply(conn)
+	if _, err := message.WriteTo(conn); err != nil { return nil, wrapTransportError(ctx, err) }
+	reply, err := readReply(conn)
+	return reply, wrapTransportError(ctx, err)
 }
 
 // One RPC carries a length-prefixed JSON observation and optional raw PNG.
@@ -121,26 +137,19 @@ type videoSource struct {
 func (b bridge) video(ctx context.Context, ws string, video videoSettings) (*videoSource, error) {
 	var request bytes.Buffer
 	request.Write(b.key)
-	if video.Latency != "stable" {
-		if err := writeJavaUTF(&request, "video/3"); err != nil { return nil, err }
-	} else if video != defaultVideo {
-		if err := writeJavaUTF(&request, "video/2"); err != nil { return nil, err }
-	}
+	// Always use video/3 so every latency profile (including stable) reports per-frame bridge queue timing.
+	if err := writeJavaUTF(&request, "video/3"); err != nil { return nil, err }
 	if err := writeJavaUTF(&request, ws); err != nil { return nil, err }
-	if video != defaultVideo {
-		fields := [3]int32{int32(video.Size), int32(video.FPS), int32(video.Bitrate)}
-		if err := binary.Write(&request, binary.BigEndian, fields); err != nil { return nil, err }
-	}
-	if video.Latency != "stable" {
-		if err := writeJavaUTF(&request, video.Latency); err != nil { return nil, err }
-	}
+	fields := [3]int32{int32(video.Size), int32(video.FPS), int32(video.Bitrate)}
+	if err := binary.Write(&request, binary.BigEndian, fields); err != nil { return nil, err }
+	if err := writeJavaUTF(&request, video.Latency); err != nil { return nil, err }
 	conn, err := b.open(ctx, "video")
 	if err != nil { return nil, err }
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stop()
 	fail := func(err error) (*videoSource, error) { conn.Close(); return nil, err }
 	if _, err := request.WriteTo(conn); err != nil { return fail(err) }
-	source := &videoSource{conn: conn, reader: bufio.NewReader(conn), profiled: video.Latency != "stable"}
+	source := &videoSource{conn: conn, reader: bufio.NewReader(conn), profiled: true}
 	reply, err := readReply(source.reader)
 	if err != nil { return fail(err) }
 	if err := json.Unmarshal(reply, &source.geometry); err != nil { return fail(err) }

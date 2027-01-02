@@ -197,7 +197,8 @@ public final class Main {
                 for (int i = 0; i < count; i++) args[i] = input.readUTF();
                 if (agent && !List.of("status", "apps", "launch-app", "gesture", "pointer",
                         "scroll", "key", "text", "insert", "orient", "video-sync", "video-bitrate",
-                        "ai-observe", "ai-action", "ai-launch", "ai-preview", "ai-reset").contains(args[0])) {
+                        "ai-observe", "ai-action", "ai-launch", "ai-preview", "ai-reset",
+                        "unattended-ensure").contains(args[0])) {
                     throw new SecurityException("Command unavailable");
                 }
                 response = bridge.dispatch(args, socket, agent);
@@ -248,8 +249,8 @@ public final class Main {
                     String id = in.readUTF(), geometry = in.readUTF();
                     Workspace workspace;
                     try {
-                        bridge.requireUnlockedOwner();
                         workspace = bridge.workspace(id);
+                        bridge.requireActionable(workspace, false);
                         workspace.requireLive(geometry);
                     } catch (Exception e) {
                         writeReply(out, false, message(e).getBytes(StandardCharsets.UTF_8));
@@ -266,7 +267,7 @@ public final class Main {
                                 int dy = op == 9 ? in.readShort() : 0;
                                 try {
                                     requireConnected(socket);
-                                    bridge.requireUnlockedOwner();
+                                    bridge.requireActionable(workspace, false);
                                     if (op == 9) {
                                         workspace.scroll(geometry, x, y, dx, dy);
                                     } else {
@@ -324,6 +325,7 @@ public final class Main {
                 if (!authenticate(socket, input, capability)) throw new SecurityException("Agent required");
                 DataOutputStream output = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream()));
                 Workspace.LiveVideo video;
+                Workspace ws;
                 boolean profiled;
                 try {
                     // A bare workspace id is the original 720p30 request.
@@ -335,9 +337,10 @@ public final class Main {
                         settings = new VideoPipeline.Settings(input.readInt(), input.readInt(), input.readInt(),
                                 profiled ? input.readUTF() : "stable");
                     }
-                    bridge.requireUnlockedOwner();
+                    ws = bridge.workspace(id);
+                    bridge.requireActionable(ws, false);
                     requireConnected(socket);
-                    video = bridge.workspace(id).openLiveVideo(settings);
+                    video = ws.openLiveVideo(settings);
                 } catch (Workspace.VideoConfigurationException e) {
                     System.err.println("abolt video configuration failed: " + message(e.getCause()));
                     writeReply(output, false, "video_config_failed".getBytes(StandardCharsets.UTF_8));
@@ -347,13 +350,14 @@ public final class Main {
                     continue;
                 }
                 try (video) {
-                    bridge.requireUnlockedOwner();
+                    bridge.requireActionable(ws, false);
                     writeReply(output, true, json(new JSONObject().put("geometry_id", video.geometryId)
                             .put("width", video.size.width()).put("height", video.size.height())
                             .put("rotation", video.size.rotation())));
                     while (true) {
                         VideoPipeline.AccessUnit unit = video.next();
                         bridge.requireUnlockedOwner();
+                        bridge.requireInteractive();
                         long writeStart = System.nanoTime();
                         if (unit == null) {
                             output.writeInt(0); // heartbeat also detects closed clients on static pages
@@ -432,6 +436,7 @@ public final class Main {
         private final TouchGuard touchGuard;
         private final EmergencyKeyWatcher emergencyKeys;
         private final StartupPanel startupPanel;
+        private final UnattendedController unattended;
         private final Map<String, Workspace> workspaces = new LinkedHashMap<>();
         private final Object closeLock = new Object();
         private boolean closed;
@@ -461,6 +466,7 @@ public final class Main {
             this.emergencyKeys = new EmergencyKeyWatcher(this::emergencyRestore);
             this.startupPanel = new StartupPanel(() -> power.isInteractive() && isUnlockedOwner()
                     && !keyguard.isKeyguardLocked(), wake, touchGuard, emergencyKeys);
+            this.unattended = new UnattendedController(power, this::isUnlockedOwner);
 
             try {
                 for (String id : WORKSPACE_IDS) {
@@ -511,8 +517,63 @@ public final class Main {
         }
 
         private void requireUnlockedOwner() throws Exception {
-            if (!isUnlockedOwner()) {
-                throw new IllegalStateException("The primary user must be active and locally unlocked");
+            if (!users.isUserUnlocked()) {
+                throw new IllegalStateException("bfu_locked: The primary user must complete first unlock locally");
+            }
+            if (user() != 0) {
+                throw new IllegalStateException("wrong_user: The primary user must be active and locally unlocked");
+            }
+            if (keyguard.isDeviceLocked()) {
+                throw new IllegalStateException("device_locked: The primary user must be active and locally unlocked");
+            }
+            if (keyguard.isKeyguardLocked() && !(allowSwipe && !keyguard.isKeyguardSecure())) {
+                throw new IllegalStateException("keyguard_locked: The primary user must be active and locally unlocked");
+            }
+        }
+
+        private void requireInteractive() {
+            if (!power.isInteractive()) {
+                throw new IllegalStateException("device_asleep: Device is asleep; wake the phone or enable unattended mode");
+            }
+        }
+
+        private String workspaceUnavailableReason(Workspace ws) throws Exception {
+            if (!users.isUserUnlocked()) return "bfu_locked";
+            if (user() != 0) return "wrong_user";
+            if (keyguard.isDeviceLocked()) return "device_locked";
+            if (keyguard.isKeyguardLocked() && !(allowSwipe && !keyguard.isKeyguardSecure())) return "keyguard_locked";
+            if (!power.isInteractive()) return "device_asleep";
+            if (!ws.isDisplayValid()) return "display_unavailable";
+            if (!ws.isDisplayOn()) return "display_inactive";
+            return "";
+        }
+
+        private static String describeUnavailable(String reason) {
+            return switch (reason) {
+                case "bfu_locked" -> "bfu_locked: Phone requires first local unlock after boot";
+                case "wrong_user" -> "wrong_user: Switch back to the primary user locally";
+                case "device_locked" -> "device_locked: The primary user must be active and locally unlocked";
+                case "keyguard_locked" -> "keyguard_locked: The primary user must be active and locally unlocked";
+                case "device_asleep" -> "device_asleep: Device is asleep; wake the phone or enable unattended mode";
+                case "display_unavailable" -> "display_unavailable: Target virtual display is unavailable";
+                case "display_inactive" -> "display_inactive: Target virtual display is not active";
+                default -> reason;
+            };
+        }
+
+        private void requireActionable(Workspace ws, boolean allowUnattendedWake) throws Exception {
+            String reason = workspaceUnavailableReason(ws);
+            if (("device_asleep".equals(reason) || "display_inactive".equals(reason))
+                    && allowUnattendedWake && unattended.isEnabled()) {
+                unattended.ensureAwake(ws);
+                reason = workspaceUnavailableReason(ws);
+            }
+            if (!reason.isEmpty()) {
+                ws.invalidateSnapshot();
+                throw new IllegalStateException(describeUnavailable(reason));
+            }
+            if (unattended.isEnabled()) {
+                unattended.touchIfEnabled();
             }
         }
 
@@ -535,6 +596,7 @@ public final class Main {
             if (wake.isHeld()) {
                 try { wake.release(); } catch (Exception ignored) { }
             }
+            if (!unattended.releaseLease()) System.err.println("abolt emergency unattended wake release unconfirmed");
         }
 
         // Fast path for the persistent input socket: pointer/scroll/key only use the
@@ -543,25 +605,27 @@ public final class Main {
         // the single UiAutomation instance and therefore synchronizes on Bridge.
         private byte[] dispatchInput(String[] args, LocalSocket socket, boolean persistent) throws Exception {
             requireConnected(socket);
-            requireUnlockedOwner();
+            if (args.length < 2) throw new IllegalArgumentException("Missing workspace");
+            Workspace ws = workspace(args[1]);
+            requireActionable(ws, false);
             switch (args[0]) {
                 case "pointer" -> {
                     if (args.length != 5) throw new IllegalArgumentException("Invalid pointer");
                     String[] p = args[4].split(",", -1);
                     if (p.length != 2) throw new IllegalArgumentException("Invalid pointer coordinates");
-                    workspace(args[1]).pointer(args[2], args[3], Integer.parseInt(p[0]), Integer.parseInt(p[1]),
+                    ws.pointer(args[2], args[3], Integer.parseInt(p[0]), Integer.parseInt(p[1]),
                             persistent ? socket : null);
                 }
                 case "scroll" -> {
                     if (args.length != 4) throw new IllegalArgumentException("Invalid scroll");
                     String[] p = args[3].split(",", -1);
                     if (p.length != 4) throw new IllegalArgumentException("Invalid scroll coordinates");
-                    workspace(args[1]).scroll(args[2], Integer.parseInt(p[0]), Integer.parseInt(p[1]),
+                    ws.scroll(args[2], Integer.parseInt(p[0]), Integer.parseInt(p[1]),
                             Integer.parseInt(p[2]), Integer.parseInt(p[3]));
                 }
                 case "key" -> {
                     if (args.length != 5) throw new IllegalArgumentException("Invalid key");
-                    workspace(args[1]).key(args[2], Integer.parseInt(args[3]), args[4]);
+                    ws.key(args[2], Integer.parseInt(args[3]), args[4]);
                 }
                 default -> throw new IllegalArgumentException("Unknown input");
             }
@@ -601,6 +665,29 @@ public final class Main {
                             .put("device_locked", keyguard.isDeviceLocked())
                             .put("keyguard_secure", keyguard.isKeyguardSecure())
                             .put("workspace_access", isUnlockedOwner()));
+                case "unattended": {
+                    // Root CLI only. Excluded from the agent command list.
+                    if (args.length != 2) throw new IllegalArgumentException("Usage: unattended reload|status|release");
+                    return switch (args[1]) {
+                        case "reload" -> json(unattended.reload());
+                        case "status" -> json(unattended.status());
+                        case "release" -> {
+                            if (!unattended.releaseLease()) {
+                                throw new IOException("Unattended wake lease release unconfirmed");
+                            }
+                            yield json(unattended.status());
+                        }
+                        default -> throw new IllegalArgumentException("Usage: unattended reload|status|release");
+                    };
+                }
+                case "unattended-ensure": {
+                    if (args.length != 2) throw new IllegalArgumentException("Usage: unattended-ensure WS");
+                    Workspace ws = workspace(args[1]);
+                    if (unattended.isEnabled()) {
+                        unattended.ensureAwake(ws);
+                    }
+                    return json(statusOne(ws));
+                }
                 case "ai-reset": {
                     if (args.length != 2) throw new IllegalArgumentException("Invalid reset");
                     workspace(args[1]).resetAI();
@@ -608,9 +695,10 @@ public final class Main {
                 }
                 case "ai-preview": {
                     if (args.length != 2) throw new IllegalArgumentException("Invalid preview");
-                    requireUnlockedOwner();
-                    byte[] png = workspace(args[1]).frame();
-                    requireUnlockedOwner();
+                    Workspace ws = workspace(args[1]);
+                    requireActionable(ws, false);
+                    byte[] png = ws.frame();
+                    requireActionable(ws, false);
                     return png;
                 }
                 case "ai-observe": {
@@ -618,36 +706,38 @@ public final class Main {
                             || !List.of("true", "false").contains(args[3])) {
                         throw new IllegalArgumentException("Invalid observation");
                     }
-                    requireUnlockedOwner();
                     Workspace ws = workspace(args[1]);
                     boolean readOnly = Boolean.parseBoolean(args[3]);
+                    requireActionable(ws, !readOnly);
                     UiAutomation ui = readOnly || !"image".equals(args[2]) ? automation() : null;
                     String top = ws.topActivity(runningTasks());
                     byte[] result = ws.observe(ui, args[2], top, readOnly);
-                    requireUnlockedOwner();
+                    requireActionable(ws, false);
                     if (!java.util.Objects.equals(top, ws.topActivity(runningTasks()))) {
+                        ws.invalidateSnapshot();
                         throw new IllegalStateException("stale_snapshot");
                     }
                     return result;
                 }
                 case "ai-action": {
                     if (args.length != 6) throw new IllegalArgumentException("Invalid action");
-                    requireUnlockedOwner();
                     Workspace ws = workspace(args[1]);
+                    // Never auto-wake to blindly execute a pre-sleep snapshot; reject and force re-observe.
+                    requireActionable(ws, false);
                     boolean gesture = List.of("tap", "swipe", "key").contains(args[3]);
                     UiAutomation ui = gesture ? null : automation();
                     ws.act(ui, args[2], args[3], args[4], args[5], socket, () -> {
-                        requireUnlockedOwner();
+                        requireActionable(ws, false);
                         return ws.topActivity(runningTasks());
                     });
                     return json(new JSONObject().put("applied", true));
                 }
                 case "ai-launch": {
-                    requireUnlockedOwner();
                     if (args.length != 3 || !launcherComponents().containsKey(args[2])) {
                         throw new SecurityException("Component is not an exported launcher activity");
                     }
                     Workspace ws = workspace(args[1]);
+                    requireActionable(ws, true);
                     ws.prepareLaunch();
                     return json(launch(ws, args[2], socket));
                 }
@@ -659,19 +749,22 @@ public final class Main {
                     requireUnlockedOwner();
                     if (args.length != 1) throw new IllegalArgumentException("Usage: apps");
                     return json(new JSONObject().put("apps", apps()));
-                case "launch-app":
-                    requireUnlockedOwner();
+                case "launch-app": {
                     if (args.length != (agent ? 4 : 3)) throw new IllegalArgumentException("Usage: launch-app WS COMPONENT");
+                    Workspace ws = workspace(args[1]);
+                    requireActionable(ws, false);
                     if (!launcherComponents().containsKey(args[2])) {
                         throw new SecurityException("Component is not an exported launcher activity");
                     }
-                    return json(launch(workspace(args[1]), args[2], agent ? socket : null, agent ? args[3] : null));
+                    return json(launch(ws, args[2], agent ? socket : null, agent ? args[3] : null));
+                }
                 case "gesture": {
-                    requireUnlockedOwner();
                     if (args.length != 4) throw new IllegalArgumentException("Usage: gesture WS GEOMETRY X,Y,X,Y,MS");
+                    Workspace ws = workspace(args[1]);
+                    requireActionable(ws, false);
                     String[] p = args[3].split(",", -1);
                     if (p.length != 5) throw new IllegalArgumentException("Invalid gesture");
-                    workspace(args[1]).gesture(args[2], Integer.parseInt(p[0]), Integer.parseInt(p[1]),
+                    ws.gesture(args[2], Integer.parseInt(p[0]), Integer.parseInt(p[1]),
                             Integer.parseInt(p[2]), Integer.parseInt(p[3]), Integer.parseInt(p[4]), socket);
                     return json(new JSONObject().put("injected", true));
                 }
@@ -679,40 +772,47 @@ public final class Main {
                 case "scroll":
                 case "key":
                     if (!agent && "key".equals(args[0]) && args.length == 3) {
-                        requireUnlockedOwner();
-                        workspace(args[1]).key(args[2], 0, null);
+                        Workspace ws = workspace(args[1]);
+                        requireActionable(ws, false);
+                        ws.key(args[2], 0, null);
                         return json(new JSONObject().put("injected", true));
                     }
                     return dispatchInput(args, socket, false);
                 case "text":
                 case "insert": {
-                    requireUnlockedOwner();
                     boolean insert = "insert".equals(args[0]);
                     if (args.length != (insert || agent ? 4 : 3) || args[2].length() > 1000) {
                         throw new IllegalArgumentException("Invalid text");
                     }
-                    workspace(args[1]).setFocusedText(automation(), args[2], insert, args.length == 4 ? args[3] : null,
-                            () -> { requireUnlockedOwner(); requireConnected(socket); });
+                    Workspace ws = workspace(args[1]);
+                    requireActionable(ws, false);
+                    ws.setFocusedText(automation(), args[2], insert, args.length == 4 ? args[3] : null,
+                            () -> { requireActionable(ws, false); requireConnected(socket); });
                     return json(new JSONObject().put("injected", true));
                 }
-                case "orient":
-                    requireUnlockedOwner();
+                case "orient": {
                     if (args.length != (agent ? 4 : 3)) throw new IllegalArgumentException("Usage: orient WS portrait|landscape");
-                    workspace(args[1]).resize(args[2], agent ? args[3] : null, socket);
-                    return json(statusOne(workspace(args[1])));
-                case "video-bitrate":
+                    Workspace ws = workspace(args[1]);
+                    requireActionable(ws, false);
+                    ws.resize(args[2], agent ? args[3] : null, socket);
+                    return json(statusOne(ws));
+                }
+                case "video-bitrate": {
                     if (args.length != 4) throw new IllegalArgumentException("Invalid rate request");
-                    requireUnlockedOwner();
+                    Workspace ws = workspace(args[1]);
+                    requireActionable(ws, false);
                     requireConnected(socket);
-                    boolean applied = workspace(args[1]).setVideoBitrate(args[2], Integer.parseInt(args[3]));
+                    boolean applied = ws.setVideoBitrate(args[2], Integer.parseInt(args[3]));
                     return json(new JSONObject().put("applied", applied));
-                case "video-sync":
-                    requireUnlockedOwner();
+                }
+                case "video-sync": {
                     if (args.length != 2) throw new IllegalArgumentException("Usage: video-sync WS");
-                    workspace(args[1]).requestVideoSync();
+                    Workspace ws = workspace(args[1]);
+                    requireActionable(ws, false);
+                    ws.requestVideoSync();
                     return json(new JSONObject().put("requested", true));
+                }
                 case "launch": {
-                    requireUnlockedOwner();
                     Workspace ws;
                     String component;
                     if (args.length == 2) {
@@ -724,24 +824,24 @@ public final class Main {
                     } else {
                         throw new IllegalArgumentException("Usage: launch [human|ai] PACKAGE/ACTIVITY");
                     }
+                    requireActionable(ws, false);
                     return json(launch(ws, component));
                 }
                 case "frame": {
-                    requireUnlockedOwner();
                     Workspace ws = resolveOptionalWorkspace(args, 1, "Usage: frame [human|ai]");
+                    requireActionable(ws, false);
                     byte[] png = ws.frame();
-                    requireUnlockedOwner();
+                    requireActionable(ws, false);
                     return png;
                 }
                 case "controls": {
-                    requireUnlockedOwner();
                     Workspace ws = resolveOptionalWorkspace(args, 1, "Usage: controls [human|ai]");
+                    requireActionable(ws, false);
                     JSONObject controls = ws.controls(automation());
-                    requireUnlockedOwner();
+                    requireActionable(ws, false);
                     return json(controls);
                 }
                 case "tap": {
-                    requireUnlockedOwner();
                     Workspace ws;
                     int x, y;
                     if (args.length == 3) {
@@ -755,6 +855,7 @@ public final class Main {
                     } else {
                         throw new IllegalArgumentException("Usage: tap [human|ai] X Y");
                     }
+                    requireActionable(ws, false);
                     ws.tap(x, y);
                     return json(new JSONObject()
                             .put("workspace_id", ws.id())
@@ -762,8 +863,8 @@ public final class Main {
                             .put("injected", true));
                 }
                 case "back": {
-                    requireUnlockedOwner();
                     Workspace ws = resolveOptionalWorkspace(args, 1, "Usage: back [human|ai]");
+                    requireActionable(ws, false);
                     ws.back();
                     return json(new JSONObject()
                             .put("workspace_id", ws.id())
@@ -771,7 +872,6 @@ public final class Main {
                             .put("injected", true));
                 }
                 case "mode": {
-                    requireUnlockedOwner();
                     Workspace ws;
                     String targetMode;
                     if (args.length == 2) {
@@ -783,10 +883,10 @@ public final class Main {
                     } else {
                         throw new IllegalArgumentException("Usage: mode [human|ai] still|video");
                     }
+                    requireActionable(ws, false);
                     return json(ws.setCaptureMode(targetMode));
                 }
                 case "video-sample": {
-                    requireUnlockedOwner();
                     Workspace ws = workspace(DEFAULT_WORKSPACE);
                     int durationMs = 1500;
                     if (args.length == 2) {
@@ -804,8 +904,9 @@ public final class Main {
                     if (durationMs < 200 || durationMs > 5000) {
                         throw new IllegalArgumentException("Sample duration must be 200..5000 ms");
                     }
+                    requireActionable(ws, false);
                     byte[] h264 = ws.videoSample(durationMs, MAX_RESPONSE - 64 * 1024);
-                    requireUnlockedOwner();
+                    requireActionable(ws, false);
                     return h264;
                 }
                 case "touch-guard": {
@@ -838,7 +939,8 @@ public final class Main {
                     if (args.length != 1) throw new IllegalArgumentException("Usage: wake-release");
                     startupPanel.cancel();
                     if (wake.isHeld()) wake.release();
-                    if (wake.isHeld()) throw new IOException("Wake lease release unconfirmed");
+                    boolean unattendedReleased = unattended.releaseLease();
+                    if (wake.isHeld() || !unattendedReleased) throw new IOException("Wake lease release unconfirmed");
                     return json(new JSONObject().put("wake_lease_held", false));
                 }
                 default:
@@ -882,8 +984,9 @@ public final class Main {
         private JSONObject baseSystemStatus() throws Exception {
             Display primary = displays.getDisplay(Display.DEFAULT_DISPLAY);
             return new JSONObject()
-                    .put("bridge_version", "p2.3")
+                    .put("bridge_version", "p2.4")
                     .put("startup_black", startupPanel.state())
+                    .put("unattended", unattended.status())
                     .put("lock_policy", allowSwipe ? "swipe" : "strict")
                     .put("workspace_access", isUnlockedOwner())
                     .put("primary_logical_display_state", primary == null ? JSONObject.NULL : primary.getState())
@@ -892,7 +995,8 @@ public final class Main {
                     .put("credential_storage_unlocked", users.isUserUnlocked())
                     .put("keyguard_locked", keyguard.isKeyguardLocked())
                     .put("device_locked", keyguard.isDeviceLocked())
-                    .put("wake_lease_held", wake.isHeld())
+                    .put("wake_lease_held", wake.isHeld() || unattended.isHeld())
+                    .put("panel_wake_held", wake.isHeld())
                     .put("touch_guard", touchGuard.status())
                     .put("emergency_keys", emergencyKeys.status());
         }
@@ -903,7 +1007,8 @@ public final class Main {
             JSONObject result = baseSystemStatus();
             JSONObject map = new JSONObject();
             for (Workspace ws : workspaces.values()) {
-                map.put(ws.id(), ws.status(running, unlocked));
+                String reason = workspaceUnavailableReason(ws);
+                map.put(ws.id(), ws.status(running, unlocked, reason.isEmpty(), reason));
             }
             result.put("workspaces", map);
             return result;
@@ -913,7 +1018,8 @@ public final class Main {
             boolean unlocked = isUnlockedOwner();
             List<?> running = unlocked ? runningTasks() : null;
             JSONObject result = baseSystemStatus();
-            JSONObject wsStatus = ws.status(running, unlocked);
+            String reason = workspaceUnavailableReason(ws);
+            JSONObject wsStatus = ws.status(running, unlocked, reason.isEmpty(), reason);
             for (java.util.Iterator<String> it = wsStatus.keys(); it.hasNext(); ) {
                 String k = it.next();
                 result.put(k, wsStatus.get(k));
@@ -961,7 +1067,7 @@ public final class Main {
             }
             if (request != null) {
                 if (expected != null) ws.requireLive(expected);
-                requireUnlockedOwner();
+                requireActionable(ws, false);
                 requireConnected(request);
             }
             // Never inherit log file FDs into /system/bin/cmd: Binder transfers fds 0/1/2
@@ -1016,7 +1122,7 @@ public final class Main {
             long deadline = SystemClock.elapsedRealtime() + 3000;
             do {
                 if (request != null) requireConnected(request);
-                requireUnlockedOwner();
+                requireActionable(ws, false);
                 List<?> after = runningTasks();
                 boolean foundOnTarget = false;
                 ComponentName observedTop = null;
@@ -1083,6 +1189,7 @@ public final class Main {
             }
             boolean hadStartupPanel = startupPanel.cancel();
             if (hadStartupPanel) StartupPanel.power("power-reset");
+            unattended.close();
             emergencyKeys.close();
             touchGuard.disableGuard();
             if (automation != null) disconnect(automation);

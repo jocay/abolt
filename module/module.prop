@@ -1,6 +1,6 @@
 id=abolt
 name=abolt
-version=0.3.3-p2.3
-versionCode=7
+version=0.3.4-p2.4
+versionCode=8
 author=abolt contributors
-description=Android 16 dual workspaces, per-screen human / AI handoff, MCP diagnostics and low-latency WebRTC
+description=Android 16 dual workspaces, unattended mode, unified actionability, and low-latency WebRTC

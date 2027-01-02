@@ -34,6 +34,59 @@ restore_command() {
 }
 
 case "${1:-}" in
+  unattended)
+    [ "$#" -le 3 ] || { echo "Usage: abolt unattended [on [IDLE_SECONDS]|off|status]" >&2; exit 2; }
+    case "${2:-status}" in
+      on)
+        timeout=180
+        if [ "$#" -eq 3 ]; then
+          case "$3" in
+            ''|*[!0-9]*|0*|?????*) echo "IDLE_SECONDS must be an integer from 30 to 1800" >&2; exit 2 ;;
+          esac
+          [ "$3" -ge 30 ] && [ "$3" -le 1800 ] || { echo "IDLE_SECONDS must be an integer from 30 to 1800" >&2; exit 2; }
+          timeout=$3
+        fi
+        prepare_config && write_config unattended "1 $timeout" || exit 1
+        if [ -r "$BIN/core-bridge.jar" ]; then
+          export CLASSPATH="$BIN/core-bridge.jar"
+          if restore_command /system/bin/app_process /system/bin dev.abolt.bridge.Main unattended reload 2>/dev/null; then
+            exit 0
+          fi
+        fi
+        printf 'Unattended mode enabled (idle timeout %ss); takes effect when bridge starts.\n' "$timeout"
+        ;;
+      off)
+        [ "$#" -eq 2 ] || { echo "Usage: abolt unattended off" >&2; exit 2; }
+        prepare_config && write_config unattended 0 || exit 1
+        if [ -r "$BIN/core-bridge.jar" ]; then
+          export CLASSPATH="$BIN/core-bridge.jar"
+          if restore_command /system/bin/app_process /system/bin dev.abolt.bridge.Main unattended reload 2>/dev/null; then
+            exit 0
+          fi
+        fi
+        echo "Unattended mode disabled."
+        ;;
+      status)
+        [ "$#" -le 2 ] || { echo "Usage: abolt unattended status" >&2; exit 2; }
+        if [ -r "$BIN/core-bridge.jar" ]; then
+          export CLASSPATH="$BIN/core-bridge.jar"
+          if restore_command /system/bin/app_process /system/bin dev.abolt.bridge.Main unattended status 2>/dev/null; then
+            exit 0
+          fi
+        fi
+        if [ ! -L "$CONFIG/unattended" ] && [ -f "$CONFIG/unattended" ]; then
+          val=$(cat "$CONFIG/unattended" 2>/dev/null)
+          case "$val" in
+            1|1\ *) echo "on ($val, bridge not running)" ;;
+            *) echo "off (bridge not running)" ;;
+          esac
+        else
+          echo "off (bridge not running)"
+        fi
+        ;;
+      *) echo "Usage: abolt unattended [on [IDLE_SECONDS]|off|status]" >&2; exit 2 ;;
+    esac
+    ;;
   startup-black)
     [ "$#" -le 2 ] || { echo "Usage: abolt startup-black [on|off|status]" >&2; exit 2; }
     case "${2:-status}" in
@@ -160,7 +213,8 @@ case "${1:-}" in
     ;;
   *)
     echo "Startup panel setting: abolt startup-black [on|off|status]" >&2
-    echo "Usage: abolt {listen [PHONE_LAN_IPV4]|pair|unpair|web-token set|generate|status|off|lock-policy [strict|swipe]|mcp-token|mcp-revoke|mcp-status|mcp-cert|web-start|web-stop|web-restart|status [WS]|apps|launch [WS] PKG/ACT|frame [WS]|controls [WS]|tap [WS] X Y|back [WS]|mode [WS] still|video|video-sample [WS] [MS]|touch-guard on|off|status|panel-off SECONDS|panel-restore}" >&2
+    echo "Unattended mode: abolt unattended [on [IDLE_SECONDS]|off|status]" >&2
+    echo "Usage: abolt {listen [PHONE_LAN_IPV4]|pair|unpair|web-token set|generate|status|off|lock-policy [strict|swipe]|unattended [on [SECONDS]|off|status]|mcp-token|mcp-revoke|mcp-status|mcp-cert|web-start|web-stop|web-restart|status [WS]|apps|launch [WS] PKG/ACT|frame [WS]|controls [WS]|tap [WS] X Y|back [WS]|mode [WS] still|video|video-sample [WS] [MS]|touch-guard on|off|status|panel-off SECONDS|panel-restore}" >&2
     exit 2
     ;;
 esac

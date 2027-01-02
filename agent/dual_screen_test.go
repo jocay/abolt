@@ -135,3 +135,62 @@ func TestFrameStorageAndPressure(t *testing.T) {
 		t.Fatal("bad congestion expiry")
 	}
 }
+
+func TestWorkspaceStatusEvaluatesSleepConsistently(t *testing.T) {
+	f := false
+	tr := true
+	off := 1
+	on := 2
+	asleep := workspaceStatusPayload{
+		ID: "ai", User: 0, Unlocked: true, Access: true,
+		Interactive: &f, DisplayValid: &tr, VirtualDisplayState: &off,
+	}
+	res := asleep.evaluate(ownership{Mode: "managed"})
+	if res.CanAct || res.Reason != "device_asleep" {
+		t.Fatalf("expected device_asleep, got %+v", res)
+	}
+	blackActive := workspaceStatusPayload{
+		ID: "ai", User: 0, Unlocked: true, Access: true,
+		Interactive: &tr, DisplayValid: &tr, VirtualDisplayState: &on,
+		StartupBlack: "active",
+	}
+	res = blackActive.evaluate(ownership{Mode: "managed"})
+	if !res.CanAct || res.Reason != "" {
+		t.Fatalf("expected actionable during startup-black, got %+v", res)
+	}
+}
+
+func TestWithAIPreservesLocalErrorsAndClassifiesTransportErrors(t *testing.T) {
+	token := strings.Repeat("c", 64)
+	digest := sha256.Sum256([]byte(token))
+	s := &console{screens: &workspaces{
+		digest: digest[:], ai: workspaceState{revision: 1, snapshot: "s1"},
+		human: workspaceState{revision: 1, manual: true},
+	}}
+	req := &mcp.CallToolRequest{Extra: &mcp.RequestExtra{Header: make(http.Header)}}
+	req.Extra.Header.Set("Authorization", "Bearer "+token)
+	req.Extra.Header.Set(admissionHeader("ai"), "1")
+	req.Extra.Header.Set(admissionHeader("human"), "1")
+
+	// Local errStale must pass through unchanged, not be wrapped as write_result_uncertain.
+	_, err := s.withAI(context.Background(), req, "ai", false, func(ctx context.Context) (*mcp.CallToolResult, error) {
+		return nil, errStale
+	})
+	if !errors.Is(err, errStale) {
+		t.Fatalf("expected errStale passthrough, got %v", err)
+	}
+	// Real bridge transport error on write must return write_result_uncertain and clear snapshot.
+	_, err = s.withAI(context.Background(), req, "ai", false, func(ctx context.Context) (*mcp.CallToolResult, error) {
+		return nil, bridgeTransportError{err: errors.New("EOF")}
+	})
+	if err == nil || !strings.Contains(err.Error(), "write_result_uncertain") || s.screens.ai.snapshot != "" {
+		t.Fatalf("expected write_result_uncertain and cleared snapshot, got err=%v snap=%q", err, s.screens.ai.snapshot)
+	}
+	// Real bridge transport error on read-only must return bridge_unreachable.
+	_, err = s.withAI(context.Background(), req, "ai", true, func(ctx context.Context) (*mcp.CallToolResult, error) {
+		return nil, bridgeTransportError{err: errors.New("dial unix: connection refused")}
+	})
+	if err == nil || !strings.Contains(err.Error(), "bridge_unreachable") {
+		t.Fatalf("expected bridge_unreachable, got %v", err)
+	}
+}

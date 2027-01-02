@@ -14,12 +14,8 @@ import (
 	"time"
 
 	"github.com/pion/rtcp"
-	"github.com/pion/rtp"
-	"github.com/pion/rtp/codecs"
 	"github.com/pion/webrtc/v4"
 )
-
-const videoClockRate = 90_000
 
 // Size is the short edge of a 16:9 virtual display, independent of rotation.
 type videoSettings struct {
@@ -78,6 +74,7 @@ type stream struct {
 	expires time.Time // console.mu
 	ctx context.Context
 	cancel context.CancelFunc
+	connectedCh chan struct{}
 	connected atomic.Bool
 	closed atomic.Bool
 	once sync.Once
@@ -150,7 +147,7 @@ func (s *console) offer(w http.ResponseWriter, r *http.Request) {
 	pc, err := s.newVideoPeer(codec)
 	if err != nil { writeError(w,503,"Could not create WebRTC connection"); return }
 	live, stop := context.WithCancel(s.ctx)
-	p := &stream{streamRef:req.streamRef, settings:video, workspace:req.Workspace, revision:req.Revision, pc:pc, ctx:live, cancel:stop}
+	p := &stream{streamRef:req.streamRef, settings:video, workspace:req.Workspace, revision:req.Revision, pc:pc, ctx:live, cancel:stop, connectedCh:make(chan struct{}, 1)}
 	committed := false
 	defer func() { if !committed { p.close() } }()
 	p.track, err = webrtc.NewTrackLocalStaticRTP(codec, "screen", req.Workspace)
@@ -185,8 +182,15 @@ func (s *console) offer(w http.ResponseWriter, r *http.Request) {
 		reportBridgeError(w,err); return
 	}
 	pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
-		p.connected.Store(state == webrtc.PeerConnectionStateConnected)
+		wasConnected := p.connected.Swap(state == webrtc.PeerConnectionStateConnected)
 		if state == webrtc.PeerConnectionStateConnected {
+			if !wasConnected {
+				p.metrics.markConnected(time.Now())
+			}
+			select {
+			case p.connectedCh <- struct{}{}:
+			default:
+			}
 			go p.syncFrame(s.bridge)
 		}
 		if state == webrtc.PeerConnectionStateFailed || state == webrtc.PeerConnectionStateClosed {
@@ -383,77 +387,107 @@ func (p *stream) readFeedback(b bridge, sender *webrtc.RTPSender, ceiling int, a
 	}
 }
 
-func annexBIDR(data []byte) bool {
-	for i := 2; i+1 < len(data); i++ {
-		if data[i-2] == 0 && data[i-1] == 0 && data[i] == 1 && data[i+1]&31 == 5 { return true }
-	}
-	return false
-}
-
-// Pion applies Packetize's sample count after producing the current packets.
-// Advance the clock first so a change of cadence takes effect on this frame.
-type videoPacketizer struct {
-	rtp        rtp.Packetizer
-	frameTicks uint32
-	havePTS    bool
-	lastPTS    int64
-	remainder  int64
-}
-
-func newVideoPacketizer(fps int) *videoPacketizer {
-	return &videoPacketizer{
-		// The STAP-A path may retain slices of parameter sets between calls.
-		// Separate NAL packets own their payload, so the source buffer can be reused.
-		rtp:        rtp.NewPacketizerWithOptions(1200, &codecs.H264Payloader{DisableStapA: true}, rtp.NewRandomSequencer(), videoClockRate),
-		frameTicks: uint32(videoClockRate / fps),
-		remainder:  500_000, // Round the cumulative microsecond conversion to the nearest tick.
-	}
-}
-
-func (v *videoPacketizer) packetize(pts int64, data []byte) []*rtp.Packet {
-	if v.havePTS {
-		ticks := v.frameTicks
-		delta := pts - v.lastPTS
-		if pts > v.lastPTS && delta > 0 && delta <= 150_000 {
-			scaled := delta*videoClockRate + v.remainder
-			ticks = max(1, uint32(scaled/1_000_000))
-			v.remainder = scaled % 1_000_000
-		} else {
-			// A repeated IDR, a reset PTS or a long idle gap starts a new time base.
-			v.remainder = 500_000
-		}
-		v.rtp.SkipSamples(ticks)
-	}
-	v.havePTS, v.lastPTS = true, pts
-	return v.rtp.Packetize(data, 0)
-}
-
 func (p *stream) sendVideo(b bridge, fps int) {
 	defer p.close()
+	type videoFrame struct {
+		pts     int64
+		data    []byte
+		queueUs uint32
+		err     error
+	}
+	frames := make(chan videoFrame, 1)
+	go func() {
+		defer close(frames)
+		for p.ctx.Err() == nil {
+			pts, data, err := p.source.next()
+			var copied []byte
+			if len(data) > 0 {
+				copied = make([]byte, len(data))
+				copy(copied, data)
+			}
+			select {
+			case frames <- videoFrame{pts: pts, data: copied, queueUs: p.source.queueUs, err: err}:
+			case <-p.ctx.Done():
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
 	packetizer := newVideoPacketizer(fps)
 	started := false
 	var lastRequest time.Time
-	for p.ctx.Err() == nil {
-		pts, data, err := p.source.next()
-		if err != nil { return }
-		if !p.connected.Load() { started = false; lastRequest = time.Now(); continue }
-		if !started && !annexBIDR(data) {
-			// Heartbeats also reach this path on a completely static display.
-			if time.Since(lastRequest) >= 600*time.Millisecond {
-				lastRequest = time.Now()
-				go p.syncFrame(b)
-			}
-			continue
-		}
-		if len(data) == 0 { continue }
-		started = true
-		// TrackLocalStaticRTP supplies the negotiated SSRC and payload type.
+	var pendingIDR []byte
+	var pendingPTS int64
+	var pendingQueueUs uint32
+	writeFrame := func(pts int64, data []byte, queueUs uint32, isKey bool) bool {
 		start := time.Now()
 		packets := packetizer.packetize(pts, data)
 		sending := time.Now()
 		for _, packet := range packets {
-			if err := p.track.WriteRTP(packet); err != nil { return }
+			if err := p.track.WriteRTP(packet); err != nil {
+				return false
+			}
 		}
-		p.metrics.sent(sending.Sub(start), time.Since(sending), fps, p.source.queueUs)
+		p.metrics.sent(sending.Sub(start), time.Since(sending), fps, queueUs, isKey,
+			packetizer.gapResets, packetizer.maxGapUs/1000)
+		return true
+	}
+	for p.ctx.Err() == nil {
+		select {
+		case <-p.ctx.Done():
+			return
+		case <-p.connectedCh:
+			// Immediately flush the current cached IDR on ICE Connected without waiting for bridge heartbeat.
+			if p.connected.Load() && !started && len(pendingIDR) > 0 {
+				if !writeFrame(pendingPTS, pendingIDR, pendingQueueUs, true) { return }
+				pendingIDR = nil
+				started = true
+			}
+		case frame, ok := <-frames:
+			if !ok || frame.err != nil { return }
+			pts, data, queueUs := frame.pts, frame.data, frame.queueUs
+			if !p.connected.Load() {
+				started = false
+				lastRequest = time.Time{}
+				// Retain the latest current IDR across ICE handshake so static screens
+				// emit frame #1 immediately once connected without waiting for a sync RPC.
+				if len(data) > 0 {
+					if annexBIDR(data) && len(data) <= 512<<10 {
+						pendingIDR = data
+						pendingPTS = pts
+						pendingQueueUs = queueUs
+					} else {
+						pendingIDR = nil
+					}
+				}
+				continue
+			}
+			if !started && len(pendingIDR) > 0 && len(data) == 0 {
+				if !writeFrame(pendingPTS, pendingIDR, pendingQueueUs, true) { return }
+				pendingIDR = nil
+				started = true
+				continue
+			}
+			isKey := len(data) > 0 && annexBIDR(data)
+			if !started && !isKey {
+				// A newer non-IDR arrived; drop any older pre-connect IDR and ask for a fresh keyframe.
+				if len(data) > 0 {
+					pendingIDR = nil
+				}
+				if lastRequest.IsZero() || time.Since(lastRequest) >= 250*time.Millisecond {
+					lastRequest = time.Now()
+					go p.syncFrame(b)
+				}
+				continue
+			}
+			if len(data) == 0 { continue }
+			pendingIDR = nil
+			started = true
+			// TrackLocalStaticRTP supplies the negotiated SSRC and payload type.
+			if !writeFrame(pts, data, queueUs, isKey) { return }
+		}
 	}
 }

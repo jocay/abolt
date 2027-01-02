@@ -130,10 +130,36 @@ final class Workspace implements AutoCloseable {
         return display.getDisplay().getDisplayId();
     }
 
+    boolean isDisplayValid() {
+        Display target = display.getDisplay();
+        return target.getDisplayId() > Display.DEFAULT_DISPLAY && target.isValid();
+    }
+
+    int displayState() {
+        return display.getDisplay().getState();
+    }
+
+    boolean isDisplayOn() {
+        Display target = display.getDisplay();
+        return target.getDisplayId() > Display.DEFAULT_DISPLAY
+                && target.isValid() && target.getState() == Display.STATE_ON;
+    }
+
+    void invalidateSnapshot() {
+        snapshot.set(null);
+    }
+
+    void recoverDisplayPower() throws IOException {
+        int id = displayId();
+        if (id > Display.DEFAULT_DISPLAY) {
+            runDisplayCmd("power-reset", Integer.toString(id));
+        }
+    }
+
     int liveDisplay() {
         Display target = display.getDisplay();
         if (target.getDisplayId() <= Display.DEFAULT_DISPLAY || !target.isValid()) {
-            throw new IllegalStateException("Virtual display for " + workspaceId + " is unavailable");
+            throw new IllegalStateException("display_unavailable: Virtual display for " + workspaceId + " is unavailable");
         }
         return target.getDisplayId();
     }
@@ -1078,13 +1104,19 @@ final class Workspace implements AutoCloseable {
         return null;
     }
 
-    JSONObject status(List<?> runningTasks, boolean unlocked) throws Exception {
+    JSONObject status(List<?> runningTasks, boolean unlocked, boolean actionable, String unavailableReason) throws Exception {
         Display logical = display.getDisplay();
+        int state = logical.getState();
+        boolean valid = logical.getDisplayId() > Display.DEFAULT_DISPLAY && logical.isValid();
         JSONObject result = new JSONObject()
                 .put("workspace_id", workspaceId)
                 .put("display_id", logical.getDisplayId())
-                .put("display_valid", logical.isValid())
-                .put("virtual_display_state", logical.getState());
+                .put("display_valid", valid)
+                .put("virtual_display_state", state)
+                .put("display_active", valid && state == Display.STATE_ON)
+                .put("actionable", actionable)
+                .put("unavailable_reason",
+                        unavailableReason == null || unavailableReason.isEmpty() ? JSONObject.NULL : unavailableReason);
         synchronized (modeLock) {
             Geometry size = geometry();
             result.put("width", size.width).put("height", size.height).put("dpi", settings.dpi())

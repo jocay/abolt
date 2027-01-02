@@ -13,7 +13,7 @@ self.onrtctransform = ({ transformer }) => {
   let failed = false, waiting = true, requestAt = -Infinity, watchdog, recovery;
   let lastRTP, ticks = 0, lastDrawNotice = -Infinity;
   const pending = new Map();
-  const counters = { decoded: 0, drawn: 0, drops: 0, decodeMs: 0 };
+  const counters = { decoded: 0, drawn: 0, drops: 0, decodeMs: 0, renderMs: 0 };
   let decoder;
   const fail = () => {
     if (failed) return;
@@ -36,16 +36,18 @@ self.onrtctransform = ({ transformer }) => {
         const sent = pending.get(frame.timestamp);
         if (sent === undefined) return;
         pending.delete(frame.timestamp);
-        counters.decodeMs += performance.now() - sent;
+        const decodedAt = performance.now();
+        counters.decodeMs += decodedAt - sent;
         counters.decoded++;
         context.drawImage(frame, 0, 0);
+        const now = performance.now();
+        counters.renderMs += now - sent;
         counters.drawn++;
         if (recovery) {
           clearTimeout(recovery);
           recovery = null;
           lastDrawNotice = -Infinity; // Notify the page even during the normal one-second throttle.
         }
-        const now = performance.now();
         if (now - lastDrawNotice >= 1000) {
           lastDrawNotice = now;
           self.postMessage({ drawn: true });

@@ -9,7 +9,7 @@
   <script type="module" src="/app.js"></script>
 </head>
 <body>
-  <header class="masthead"><a href="/" class="brand">abolt<span>.</span></a><span class="tag">Android 远控 / P2.3</span></header>
+  <header class="masthead"><a href="/" class="brand">abolt<span>.</span></a><span class="tag">Android 远控 / P2.4</span></header>
   <main>
     <section id="pair" class="card pair" hidden>
       <p class="eyebrow">浏览器登录</p>
@@ -117,15 +117,20 @@
             <div><dt>输入确认</dt><dd id="stat-input">—</dd></div>
             <div><dt>抖动缓冲</dt><dd id="stat-buffer">—</dd></div>
             <div><dt>单帧解码</dt><dd id="stat-decode-time">—</dd></div>
+            <div><dt>浏览器呈现</dt><dd id="stat-render-delay">—</dd></div>
             <div><dt>累计丢帧</dt><dd id="stat-drops">—</dd></div>
             <div><dt>连接首帧</dt><dd id="stat-first">—</dd></div>
+            <div><dt>服务端首帧</dt><dd id="stat-server-first">—</dd></div>
+            <div><dt>最大帧间隔</dt><dd id="stat-rtp-gap">—</dd></div>
             <div><dt>队列帧数</dt><dd id="stat-queue-depth">—</dd></div>
             <div><dt>队列上限</dt><dd id="stat-queue-capacity">—</dd></div>
             <div><dt>队列峰值</dt><dd id="stat-queue-peak">—</dd></div>
             <div><dt>溢出次数</dt><dd id="stat-queue-overflows">—</dd></div>
             <div><dt>IDR 请求</dt><dd id="stat-sync-requests">—</dd></div>
+            <div><dt>IDR 响应</dt><dd id="stat-idr-recovery">—</dd></div>
             <div><dt>已编关键帧</dt><dd id="stat-keyframes">—</dd></div>
             <div><dt>帧排队</dt><dd id="stat-queue-wait">—</dd></div>
+            <div><dt>排队 P95</dt><dd id="stat-bridge-queue-p95">—</dd></div>
             <div><dt>队列丢帧</dt><dd id="stat-queue-drops">—</dd></div>
             <div><dt>桥接写入</dt><dd id="stat-socket">—</dd></div>
             <div><dt>分包 P95</dt><dd id="stat-packetize">—</dd></div>

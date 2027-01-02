@@ -23,7 +23,7 @@ const savedModes = { human: loadMode("human"), ai: loadMode("ai") };
 const state = {
   paired: false, suspended: document.hidden, workspace: "human", tab: "",
   generation: 0, peer: null, ref: null, abort: null, geometry: null,
-  connected: false, connecting: false, frame: false, busy: false, status: null, statusFresh: false,
+  connected: false, connecting: false, frame: false, busy: false, status: null, statusFresh: false, statusError: null,
   retry: null, attempts: 0, blocked: false, lease: null, deadline: null,
   firstDeadline: null, waitingForApp: false,
   statusTimer: null, statusRequest: null, appsRequest: null, appsLoaded: false, gesture: null,
@@ -150,8 +150,65 @@ function showMessage(message = "") {
   $("message").hidden = !message;
 }
 
+function classifyTransportError(error) {
+  if (navigator.onLine === false && !(error instanceof APIError && error.status > 0)) return "offline";
+  if (error instanceof APIError) {
+    if (error.status === 401) return "auth";
+    if (error.status === 503 && error.message === "Android bridge unavailable") return "bridge_offline";
+    if (error.status === 0) return navigator.onLine === false ? "offline" : "https_unreachable";
+    return "http";
+  }
+  if (error instanceof TypeError || error?.name === "TypeError" || error?.name === "AbortError") {
+    return navigator.onLine === false ? "offline" : "https_unreachable";
+  }
+  return navigator.onLine === false ? "offline" : "unknown";
+}
+
+function statusUnavailableInfo() {
+  const kind = navigator.onLine === false ? "offline" : state.statusError?.kind;
+  switch (kind) {
+    case "offline":
+      return {
+        kind: "offline",
+        conn: "浏览器离线",
+        device: "浏览器已离线",
+        note: "当前浏览器已离线，请检查本机网络连接，恢复联网后会自动重连。",
+      };
+    case "bridge_offline":
+      return {
+        kind: "bridge_offline",
+        conn: "桥接离线",
+        device: "Android 桥接离线",
+        note: "Android 桥接暂时离线（HTTPS 正常），恢复后会自动重连。",
+      };
+    case "https_unreachable":
+      return {
+        kind: "https_unreachable",
+        conn: "HTTPS 不可达",
+        device: "无法连接手机 HTTPS 服务",
+        note: "无法连接到手机 HTTPS 服务，请检查局域网、手机地址、证书或服务状态。",
+      };
+    case "http":
+      return {
+        kind: "http",
+        conn: "状态读取失败",
+        device: "状态读取失败",
+        note: friendly(state.statusError.error),
+      };
+    default:
+      return {
+        kind: "loading",
+        conn: "正在读取状态",
+        device: "正在读取设备状态",
+        note: "正在读取设备状态",
+      };
+  }
+}
+
 function friendly(error) {
-  const message = error.message || "请求失败";
+  const kind = classifyTransportError(error);
+  if (kind === "offline") return "当前浏览器已离线，请检查本机网络连接。恢复联网后会自动重连。";
+  const message = error?.message || "请求失败";
   const messages = {
     "Pair this browser first": "会话已失效，请使用配对码或固定密码重新登录。",
     "Invalid password or token login disabled": "固定密码不正确，或手机尚未启用 Token 登录。",
@@ -159,7 +216,7 @@ function friendly(error) {
     "Login state changed": "登录状态已更改，请重新登录。",
     "Generate a fresh pairing code on the phone": "配对码已过期或尝试次数过多，请在手机上重新生成。",
     "Incorrect pairing code": "配对码不正确。",
-    "Android bridge unavailable": "Android 桥接暂时离线，恢复后会自动重连。",
+    "Android bridge unavailable": "Android 桥接暂时离线（HTTPS 正常），恢复后会自动重连。",
     "Another tab is controlling the phone; close it first": "另一个标签页正在控制手机。关闭它后，点击重连。",
     "Stream ended; reconnect to continue": "推流已结束，正在重新连接。",
     "Invalid video settings": "画质参数超出可用范围，请重新选择。",
@@ -168,6 +225,12 @@ function friendly(error) {
     "AI control paused; check ownership before retrying": "切换未完成，AI 操作已暂停。请确认手机状态后重试。",
   };
   if (messages[message]) return messages[message];
+  if (message.includes("device_asleep")) return "手机已进入普通休眠，虚拟屏已暂停。请在手机上唤醒，或开启无人值守模式。";
+  if (message.includes("display_inactive")) return "目标虚拟屏处于非活动状态，请唤醒手机后重试。";
+  if (message.includes("display_unavailable")) return "目标虚拟屏暂不可用，等待桥接恢复。";
+  if (message.includes("bfu_locked")) return "手机重启后等待首次本地解锁（BFU）。";
+  if (message.includes("wrong_user")) return "请在手机上切回主用户。";
+  if (message.includes("device_locked") || message.includes("keyguard_locked")) return "系统已锁屏，请在手机上本地解锁。";
   if (/Virtual display (resize timed out|changed during resize)/.test(message)) {
     return "虚拟屏未能切换到目标方向，请确认应用是否锁定了方向后重试。";
   }
@@ -175,8 +238,8 @@ function friendly(error) {
   if (message.includes("Unsupported key")) return "手机不支持这个按键，可尝试整段替换。";
   if (message.includes("No supported focused text field")) return "请先点选当前屏的可编辑输入框；密码框和未暴露无障碍编辑能力的输入框暂不支持。";
   if (/geometry|rotated during gesture/i.test(message)) return "画面方向已变化，正在重新连接。请在新画面出现后重新操作。";
-  if (error instanceof TypeError) return "网络请求失败，请确认手机地址、HTTPS 证书和局域网连接。";
-  if (error.name === "AbortError") return "请求超时，请重试。";
+  if (error?.name === "AbortError") return "连接手机 HTTPS 服务超时，请检查网络或服务状态后重试。";
+  if (kind === "https_unreachable" || error instanceof TypeError || error?.name === "TypeError") return "无法连接到手机 HTTPS 服务，请确认手机地址、HTTPS 证书、服务状态和局域网连接。";
   return message;
 }
 
@@ -211,14 +274,38 @@ function randomID() {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-function deviceRestriction() {
+function deviceRestrictionInfo(workspace = state.workspace) {
   const status = state.status;
-  if (!status) return "正在读取设备状态";
-  if (!status.credential_storage_unlocked) return "手机重启后等待首次本地解锁（BFU）";
-  if (status.user_id !== 0) return "请在手机上切回主用户";
+  if (!status) return { kind: "loading", message: "正在读取设备状态", conn: "正在读取状态" };
+  if (!status.credential_storage_unlocked) {
+    return { kind: "bfu_locked", message: "手机重启后等待首次本地解锁（BFU）", conn: "等待本地解锁" };
+  }
+  if (status.user_id !== 0) {
+    return { kind: "wrong_user", message: "请在手机上切回主用户", conn: "等待本地解锁" };
+  }
   if (status.device_locked || status.workspace_access === false ||
-      (status.keyguard_locked && status.workspace_access !== true)) return "系统已锁屏，请在手机上本地解锁";
-  return "";
+      (status.keyguard_locked && status.workspace_access !== true)) {
+    return { kind: "locked", message: "系统已锁屏，请在手机上本地解锁", conn: "等待本地解锁" };
+  }
+  if (status.interactive === false) {
+    return {
+      kind: "asleep",
+      message: "手机已进入普通休眠，虚拟屏已暂停。请在手机上唤醒，或开启无人值守模式。",
+      conn: "手机已休眠",
+    };
+  }
+  const ws = status.workspaces?.[workspace];
+  if (ws && ws.display_valid === false) {
+    return { kind: "display_unavailable", message: "当前虚拟屏暂不可用，等待 Android 桥接恢复。", conn: "虚拟屏不可用" };
+  }
+  if (ws && Number.isInteger(ws.virtual_display_state) && ws.virtual_display_state !== 2) {
+    return { kind: "display_inactive", message: "当前虚拟屏处于非活动状态，请唤醒手机后重试。", conn: "虚拟屏暂停" };
+  }
+  return null;
+}
+
+function deviceRestriction(workspace = state.workspace) {
+  return deviceRestrictionInfo(workspace)?.message || "";
 }
 
 const screenName = ws => ws === "ai" ? "AI 屏" : "人工屏";
@@ -384,20 +471,29 @@ function render() {
   $("refresh").disabled = !state.paired || !!state.appsRequest;
   screen.setAttribute("aria-disabled", String(!canPoint()));
   const ws = state.status?.workspaces?.[state.workspace];
-  const restriction = state.statusFresh ? deviceRestriction() : "设备离线或状态读取中";
+  const unavailable = !state.statusFresh ? statusUnavailableInfo() : null;
+  const restrictionInfo = state.statusFresh ? deviceRestrictionInfo() : null;
+  const restriction = unavailable ? unavailable.device : (restrictionInfo?.message || "");
   const device = state.status?.keyguard_locked ? "主屏滑动锁屏" : "设备已解锁";
+  const unattended = state.status?.unattended;
+  const unattendedLabel = unattended?.enabled
+    ? (unattended.active ? ` · 无人值守保活中（约 ${unattended.remaining_sec}s）` : " · 无人值守待命")
+    : "";
   $("device").textContent = restriction || device + (state.status.startup_black === "active" ? " · 实体屏已关闭" : "") + (state.status.touch_guard?.active
-    ? " · 物理触控防护开启" : " · 物理触控防护未开启");
+    ? " · 物理触控防护开启" : " · 物理触控防护未开启") + unattendedLabel;
   $("activity").textContent = restriction || (ws?.visible_top_activity
     ? ws.visible_top_activity : "当前屏为空栈，请启动一个应用。");
   $("preview-activity").textContent = restriction || ws?.visible_top_activity || "当前屏没有运行中的应用";
   $("resolution").textContent = state.geometry
     ? `${state.geometry.width} × ${state.geometry.height} · ${state.workspace}` :
-      observing() && ws ? `${ws.width} × ${ws.height} · ai` : "—";
-  let note = restriction;
+      observing() && ws ? `${ws.width} × ${ws.height} · ${state.workspace}` : "—";
+  let note = unavailable ? unavailable.note : (restrictionInfo?.message || "");
   if (!note && observing()) {
-    note = ws?.visible_top_activity === null ? "当前屏暂无应用，接管后可手动启动。" :
-      state.previewURL ? "" : "等待读取 AI 屏";
+    const owner = ownerOf();
+    note = owner?.mode === "switching" ? "正在交接控制权，请稍候。" :
+      owner?.help ? "AI 正在等待你接管协助。" :
+      ws?.visible_top_activity === null ? "当前屏暂无应用，接管后可手动启动。" :
+      state.previewURL ? "" : `等待读取${screenName(state.workspace)}`;
     $("screen-note").textContent = note;
     $("screen-note").hidden = !note;
     return;
@@ -476,6 +572,7 @@ function requirePairing() {
   state.paired = false;
   state.status = null;
   state.statusFresh = false;
+  state.statusError = null;
   state.appsLoaded = false;
   state.statusRequest?.abort();
   state.appsRequest?.abort();
@@ -490,6 +587,11 @@ function retryConnection(error, generation) {
   if (error.status === 401) { requirePairing(); showMessage(friendly(error)); return; }
   if (state.rotating) { void connect(); return; }
   if (error.status === 422 && fallbackVideo("当前画质无法启用")) return;
+  const kind = classifyTransportError(error);
+  if (kind === "offline" || kind === "https_unreachable" || kind === "bridge_offline") {
+    state.statusFresh = false;
+    state.statusError = { kind, error };
+  }
   void disconnect();
   showMessage(friendly(error));
   if (error.status === 409 && /Another tab/.test(error.message)) {
@@ -502,9 +604,18 @@ function retryConnection(error, generation) {
     $("conn").textContent = "连接未建立";
     return;
   }
-  if (!state.paired || state.suspended || (state.statusFresh && deviceRestriction())) return;
+  if (!state.paired || state.suspended) return;
+  if (kind === "offline") {
+    $("conn").textContent = "浏览器离线";
+    return;
+  }
+  if (state.statusFresh && deviceRestrictionInfo()) {
+    $("conn").textContent = deviceRestrictionInfo().conn;
+    return;
+  }
   const delay = Math.min(15000, 1000 * 2 ** Math.min(state.attempts++, 4));
-  $("conn").textContent = `${delay / 1000} 秒后重连`;
+  const prefix = kind === "bridge_offline" ? "桥接离线 · " : kind === "https_unreachable" ? "HTTPS 不可达 · " : "";
+  $("conn").textContent = `${prefix}${delay / 1000} 秒后重连`;
   state.retry = setTimeout(() => { state.retry = null; void connect(); }, delay);
 }
 
@@ -666,12 +777,18 @@ async function connect({ httpsOnly = false } = {}) {
   try {
     await stopped;
     if (generation !== state.generation) return;
+    if (navigator.onLine === false) throw new TypeError("Browser offline");
     if (!state.statusFresh) await refreshStatus();
     if (generation !== state.generation) return;
-    if (!state.statusFresh) throw new APIError("Android bridge unavailable", 503);
-    if (deviceRestriction()) { $("conn").textContent = "等待本地解锁"; render(); return; }
+    if (!state.statusFresh) {
+      throw state.statusError?.error || new APIError("无法连接到手机 HTTPS 服务", 0);
+    }
+    const restricted = deviceRestrictionInfo();
+    if (restricted) { $("conn").textContent = restricted.conn; render(); return; }
     if (observing()) {
-      $("conn").textContent = ownerOf()?.mode === "managed" ? "只读旁观" : "等待控制权";
+      const owner = ownerOf();
+      $("conn").textContent = owner?.mode === "switching" ? "正在交接" :
+        owner?.help ? "等待人工协助" : owner?.mode === "managed" ? "只读旁观" : "等待控制权";
       render();
       void refreshPreview();
       return;
@@ -823,12 +940,16 @@ async function refreshStatus() {
       if (request.signal.aborted || !state.paired) return;
       const oldOwner = ownerOf();
       const wasFresh = state.statusFresh;
+      const hadError = !!state.statusError;
       state.status = status;
       state.statusFresh = true;
-      if (deviceRestriction()) {
+      state.statusError = null;
+      if (hadError && !state.blocked) showMessage();
+      const restricted = deviceRestrictionInfo();
+      if (restricted) {
         clearPreview();
         if (state.ref || state.peer) void disconnect();
-        $("conn").textContent = "等待本地解锁";
+        $("conn").textContent = restricted.conn;
       } else {
         if (!state.appsLoaded) void refreshApps();
         if (oldOwner && (oldOwner.revision !== ownerOf()?.revision || oldOwner.mode !== ownerOf()?.mode)) {
@@ -836,6 +957,11 @@ async function refreshStatus() {
           if (!state.connecting || state.peer) void connect();
         }
         if (!state.connecting) void refreshPreview();
+        if (observing() && !state.connecting) {
+          const owner = ownerOf();
+          $("conn").textContent = owner?.mode === "switching" ? "正在交接" :
+            owner?.help ? "等待人工协助" : "只读旁观";
+        }
         const ws = status.workspaces?.[state.workspace];
         if (generation === state.generation && geometryID && ws?.geometry_id === geometryID) {
           state.stats?.encoder(ws.video, status.transport?.geometry_id === geometryID ? status.transport : null);
@@ -862,12 +988,19 @@ async function refreshStatus() {
       render();
     } catch (error) {
       if (request.signal.aborted || (generation !== state.generation && error.status !== 401)) return;
+      const kind = classifyTransportError(error);
       state.statusFresh = false;
+      state.statusError = { kind, error };
       clearPreview();
       clearGesture();
       if (error.status === 401) { requirePairing(); showMessage(friendly(error)); }
       else if (state.input?.sent.length) retryConnection(error, state.generation);
-      else { $("device").textContent = "设备离线或桥接不可用"; render(); }
+      else {
+        const info = statusUnavailableInfo();
+        if (!state.connected) $("conn").textContent = info.conn;
+        showMessage(friendly(error));
+        render();
+      }
     } finally {
       if (state.statusRequest === request) {
         state.statusRequest = null;
@@ -974,7 +1107,7 @@ function acknowledge(pipe, error) {
   inputTimeout(pipe);
   if (error) {
     if (event.action === "pointer" || error.status !== 409 ||
-        /geometry|Connect to this workspace|Stream ended|bridge unavailable|locally unlocked/i.test(error.message)) {
+        /geometry|Connect to this workspace|Stream ended|bridge unavailable|locally unlocked|device_asleep|display_inactive|display_unavailable|device_locked|keyguard_locked|bfu_locked/i.test(error.message)) {
       retryConnection(error, pipe.generation);
       return;
     }
@@ -1393,6 +1526,7 @@ for (const method of loginMethods) {
 function suspend() {
   state.suspended = true;
   state.statusFresh = false;
+  state.statusError = null;
   state.statusRequest?.abort();
   clearTimeout(state.statusTimer);
   void disconnect(true);
@@ -1409,7 +1543,29 @@ function resume() {
 document.addEventListener("visibilitychange", () => { document.hidden ? suspend() : resume(); });
 window.addEventListener("pagehide", suspend);
 window.addEventListener("pageshow", resume);
-window.addEventListener("online", () => { if (state.paired && !state.suspended && !state.blocked) void connect(); });
+window.addEventListener("offline", () => {
+  if (!state.paired || state.suspended) return;
+  clearTimeout(state.retry);
+  state.retry = null;
+  state.statusFresh = false;
+  state.statusError = { kind: "offline", error: new TypeError("Browser offline") };
+  clearPreview();
+  clearGesture();
+  if (!state.connected) $("conn").textContent = "浏览器离线";
+  showMessage("当前浏览器已离线，请检查本机网络连接。恢复联网后会自动重连。");
+  render();
+});
+window.addEventListener("online", () => {
+  if (!state.paired || state.suspended || state.blocked) return;
+  state.attempts = 0;
+  state.statusError = null;
+  showMessage();
+  void refreshStatus().then(() => {
+    if (state.paired && !state.suspended && !state.blocked && !state.connecting && !state.peer && !state.ref && !state.retry) {
+      void connect();
+    }
+  });
+});
 
 async function boot() {
   try {

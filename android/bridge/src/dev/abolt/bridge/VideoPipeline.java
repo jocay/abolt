@@ -75,7 +75,10 @@ final class VideoPipeline implements AutoCloseable {
 
     private SampleCollector activeCollector;
     private LiveReader liveReader;
-    private long lastSync, frameInterval, lastWriteUs, maxWriteUs;
+    private long lastSync, frameInterval, maxFrameInterval, lastWriteUs, maxWriteUs;
+    private long pendingSyncStartElapsed = -1;
+    private long lastIdrRecoveryMs = -1;
+    private long cachedKeyResends;
     private boolean realtimeHint;
 
     VideoPipeline(String workspaceId, int width, int height, Settings settings) throws IOException {
@@ -167,11 +170,17 @@ final class VideoPipeline implements AutoCloseable {
     }
 
     void requestSyncFrame() {
+        requestSyncFrame(false);
+    }
+
+    void requestSyncFrame(boolean force) {
         synchronized (stateLock) {
             long now = SystemClock.elapsedRealtime();
-            if (closed || (lastSync != 0 && now - lastSync < 200)) return;
+            long cooldown = force ? 100 : 200;
+            if (closed || (lastSync != 0 && now - lastSync < cooldown)) return;
             lastSync = now;
             syncFrameRequests++;
+            if (pendingSyncStartElapsed < 0) pendingSyncStartElapsed = now;
         }
         try {
             Bundle params = new Bundle();
@@ -182,18 +191,31 @@ final class VideoPipeline implements AutoCloseable {
     }
 
     void requestLiveSync() {
+        boolean needFresh = false;
         synchronized (stateLock) {
             if (closed || liveReader == null) return;
             // A static surface may have stopped producing buffers by the time
-            // ICE connects. Only resend a cached IDR if it is still current.
-            if (latestKeyFrame != null && codecConfig != null && latestKeyNumber == framesEncoded
-                    && liveReader.queue.isEmpty()) {
+            // ICE connects. If the cached IDR is still current, push it directly.
+            // If a few interframes already followed (e.g. repeat frames during ICE),
+            // emit the cached IDR immediately for instant first paint, mark needsKey
+            // so intermediate P-frames cannot corrupt references, and request a fresh IDR.
+            if (latestKeyFrame != null && codecConfig != null && liveReader.queue.isEmpty()) {
                 liveReader.push(latestKeyTimeUs, latestKeyFrame, true, codecConfig);
+                cachedKeyResends++;
+                if (latestKeyNumber == framesEncoded) {
+                    lastIdrRecoveryMs = 0;
+                    pendingSyncStartElapsed = -1;
+                } else {
+                    liveReader.needsKey = true;
+                    needFresh = true;
+                }
                 stateLock.notifyAll();
-                return;
+                if (!needFresh) return;
+            } else {
+                needFresh = true;
             }
         }
-        requestSyncFrame();
+        if (needFresh) requestSyncFrame(true);
     }
 
     boolean awaitFirstFrame(long timeoutMs) {
@@ -231,16 +253,21 @@ final class VideoPipeline implements AutoCloseable {
     }
 
     LiveReader openLiveReader() throws IOException {
+        boolean needInitialKey;
         synchronized (stateLock) {
             if (lastError != null) throw new IOException(lastError);
             if (closed || liveReader != null) throw new IOException("Video already has a live reader");
             liveReader = new LiveReader();
             if (codecConfig != null && latestKeyFrame != null) {
-                // The cached IDR is usable independently. Skip interframes until the next live IDR.
+                // The cached IDR is usable independently. Avoid burning the sync cooldown
+                // before WebRTC ICE connects so the connected sync request runs immediately.
                 liveReader.enqueue(new AccessUnit(latestKeyTimeUs, latestKeyFrame, codecConfig, System.nanoTime()));
+                needInitialKey = false;
+            } else {
+                needInitialKey = true;
             }
         }
-        requestSyncFrame();
+        if (needInitialKey) requestSyncFrame(true);
         synchronized (stateLock) { return liveReader; }
     }
 
@@ -264,7 +291,7 @@ final class VideoPipeline implements AutoCloseable {
         private boolean needsKey = true;
 
         AccessUnit next() throws IOException, InterruptedException {
-            long until = SystemClock.elapsedRealtime() + 400;
+            long until = SystemClock.elapsedRealtime() + 150;
             synchronized (stateLock) {
                 while (!closed && liveReader == this && lastError == null && queue.isEmpty()) {
                     long remain = until - SystemClock.elapsedRealtime();
@@ -379,6 +406,9 @@ final class VideoPipeline implements AutoCloseable {
                     .put("latency", settings.latency())
                     .put("encoder_hint", realtimeHint)
                     .put("frame_interval_ms", frameInterval)
+                    .put("max_frame_interval_ms", maxFrameInterval)
+                    .put("idr_recovery_ms", lastIdrRecoveryMs < 0 ? JSONObject.NULL : lastIdrRecoveryMs)
+                    .put("cached_key_resends", cachedKeyResends)
                     .put("socket_write_us", lastWriteUs)
                     .put("socket_write_peak_us", maxWriteUs)
                     .put("elapsed_ms", SystemClock.elapsedRealtime() - startedElapsed)
@@ -454,9 +484,16 @@ final class VideoPipeline implements AutoCloseable {
                 latestKeyFrame = data;
                 latestKeyTimeUs = timeUs;
                 latestKeyNumber = framesEncoded;
+                if (pendingSyncStartElapsed >= 0) {
+                    lastIdrRecoveryMs = Math.max(0L, now - pendingSyncStartElapsed);
+                    pendingSyncStartElapsed = -1;
+                }
             }
             if (firstFrameElapsed < 0) firstFrameElapsed = now;
-            if (lastFrameElapsed >= 0) frameInterval = now - lastFrameElapsed;
+            if (lastFrameElapsed >= 0) {
+                frameInterval = now - lastFrameElapsed;
+                if (frameInterval > maxFrameInterval) maxFrameInterval = frameInterval;
+            }
             lastFrameElapsed = now;
             if (activeCollector != null) {
                 activeCollector.accept(data, isKey, codecConfig);
@@ -464,7 +501,7 @@ final class VideoPipeline implements AutoCloseable {
             resync = liveReader != null && liveReader.push(timeUs, data, isKey, codecConfig);
             stateLock.notifyAll();
         }
-        if (resync) requestSyncFrame();
+        if (resync) requestSyncFrame(true);
     }
 
     @Override

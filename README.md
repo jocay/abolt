@@ -2,7 +2,7 @@
 
 把闲置 Android 手机变成 AI 可以操作的工作设备。你在浏览器里用一块虚拟屏，外部 AI 客户端通过 MCP 在另一块屏查看画面、读控件、操作应用。你可以旁观 AI 的进度，接管它的屏幕处理一步，再交还给它。
 
-**小米 11 已完成 P2.1 至 P2.3 核心实测，最终保留 P2.3（`0.3.3-p2.3`）。** 双屏协作、人工求助和交还已跑通。普通休眠会让虚拟屏停止工作，MCP 仍可能报告可操作。下一阶段为 P2.4 无人值守与稳定性优化，LG G8 仍待验证。
+**小米 11 已完成 P2.1 至 P2.4 核心实测，最终保留 P2.4（`0.3.4-p2.4`）。** 双屏协作、人工求助交还、普通休眠可操作性一致、可选无人值守自动唤醒（`abolt unattended`）、静态页低延迟点击和网页故障区分均已验证通过。下一阶段为 P2.5 指令执行与人工协助，LG G8 仍待验证。
 
 [真机自主调试手册](./docs/device-debug.md) · [开发计划](./开发计划v2.md) · [项目进度与实测包](./docs/progress.md) · [验收表](./docs/progress.md#本轮验收表) · [已知问题](./docs/progress.md#已知问题)
 
@@ -23,13 +23,13 @@
 
 目标设备为小米 11（内核 5.4）和 LG G8（4.14），系统为 LineageOS 23.2（Android 16 / SDK 36）、arm64、主用户 0、KernelSU Next 3.4.0。
 
-1. **手机**用 KernelSU Next 安装 `abolt-p2.3.zip`，重启后确认主用户已解锁，若系统要求认证则在手机上完成。自行构建见[构建说明](./docs/p1-browser-control.md#构建与安装)。
+1. **手机**用 KernelSU Next 安装 `abolt-p2.4.zip`，重启后确认主用户已解锁，若系统要求认证则在手机上完成。自行构建见[构建说明](./docs/p1-browser-control.md#构建与安装)。
 2. **浏览器**按[监听与配对说明](./docs/p2-mcp.md#刷入和浏览器配对)连接。HTTPS 默认仅监听本机，需要局域网访问时显式指定手机 IPv4。默认使用一次性配对码，也可在手机 Root 终端执行 `/data/adb/modules/abolt/bin/abolt web-token set` 设置[网页固定密码](./docs/p2-mcp.md#网页固定密码)。
 3. **AI 客户端**按[双屏指南](./docs/p2.3-dual-screen.md#接入-ai)选择 HTTPS 直连，或在 Windows x64 通过 `abolt-mcp.exe` 接入本地 stdio。MCP 默认关闭，使用独立的 Bearer 令牌。已启用 MCP 的设备升级后，原令牌也能旁观人工屏，写操作仍以每屏归属为准。
 
 ## 黑屏与锁屏
 
-**普通休眠会影响虚拟屏。** 本轮小米 11 取消锁屏密码后重启可自动进入已解锁状态，但普通休眠后仍会停帧。排查时按[休眠与启动黑屏对照步骤](./docs/device-debug.md#普通休眠与启动黑屏)检查系统交互状态、目标虚拟屏和控件。
+**普通休眠与无人值守。** 未开启无人值守时，系统普通休眠会暂停虚拟屏，`get_workspace` 与 `get_diagnostics` 均报告 `can_act=false`（`device_asleep`）并拒绝写入。需要手机空闲后继续接单时，可在手机 Root 终端执行 `/data/adb/modules/abolt/bin/abolt unattended on`（默认关闭，空闲 180 秒自动释放，与 `startup-black` 独立，详见[P2.4 说明](./docs/p2.4-unattended-stability.md)）。排查休眠与黑屏步骤见[调试手册](./docs/device-debug.md#普通休眠与启动黑屏)。
 
 [启动黑屏](./docs/p2.2-performance.md#实体屏黑屏)默认关闭。确认音量组合键能恢复后，可在手机 Root 终端执行 `/data/adb/modules/abolt/bin/abolt startup-black on`。下次模块服务启动并满足本机解锁等条件后，才尝试关闭实体面板并防止误触。**黑屏期间手机可能保持解锁。** 同时按住音量上、下键至少 0.5 秒可紧急恢复，`startup-black off` 可关闭设置并请求恢复。
 

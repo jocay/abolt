@@ -49,18 +49,42 @@ func (w *timingWindow) snapshot() *timings {
 }
 
 type streamMetrics struct {
-	packetize, send, input, waiting timingWindow
-	mu                              sync.Mutex
-	slow, highRTT                   int
-	lastRTT, minRTT                 int
-	lastSample, blockedUntil        time.Time
+	bridgeQueue, packetize, send, input, waiting timingWindow
+	mu                                           sync.Mutex
+	slow, highRTT                                int
+	lastRTT, minRTT                              int
+	lastSample, blockedUntil                     time.Time
+	connectedAt                                  time.Time
+	connectFirstMs                               int64
+	hasFirstFrame                                bool
+	keyframesSent                                uint64
+	rtpGapResets                                 uint64
+	rtpMaxGapMs                                  int64
 }
 
-func (m *streamMetrics) sent(packetize, send time.Duration, fps int, queueUs uint32) {
+func (m *streamMetrics) markConnected(now time.Time) {
+	m.mu.Lock()
+	m.connectedAt = now
+	m.hasFirstFrame = false
+	m.connectFirstMs = 0
+	m.mu.Unlock()
+}
+
+func (m *streamMetrics) sent(packetize, send time.Duration, fps int, queueUs uint32, isKey bool, gapResets uint64, maxGapMs int64) {
+	m.bridgeQueue.add(time.Duration(queueUs) * time.Microsecond)
 	m.packetize.add(packetize)
 	m.send.add(send)
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if isKey {
+		m.keyframesSent++
+	}
+	if !m.hasFirstFrame && !m.connectedAt.IsZero() {
+		m.hasFirstFrame = true
+		m.connectFirstMs = max(int64(0), time.Since(m.connectedAt).Milliseconds())
+	}
+	m.rtpGapResets = gapResets
+	m.rtpMaxGapMs = maxGapMs
 	if send > time.Second/time.Duration(fps) || queueUs > 35_000 {
 		m.slow++
 		if m.slow >= 3 {
@@ -96,6 +120,7 @@ func (p *stream) diagnostics() map[string]any {
 	m := &p.metrics
 	out := map[string]any{
 		"geometry_id": p.source.ID, "connected": p.connected.Load(), "latency": p.settings.Latency,
+		"bridge_queue": m.bridgeQueue.snapshot(),
 		"packetize": m.packetize.snapshot(), "send": m.send.snapshot(), "input": m.input.snapshot(),
 		"input_queue": m.waiting.snapshot(), "congested": m.congested(time.Now()),
 		"input_connections": p.input.connections.Load(), "confirmed": p.input.confirmed.Load(),
@@ -105,6 +130,12 @@ func (p *stream) diagnostics() map[string]any {
 	if time.Since(m.lastSample) < 10*time.Second {
 		out["rtt_ms"] = m.lastRTT
 	}
+	if m.hasFirstFrame {
+		out["connect_first_frame_ms"] = m.connectFirstMs
+	}
+	out["keyframes_sent"] = m.keyframesSent
+	out["rtp_gap_resets"] = m.rtpGapResets
+	out["rtp_max_gap_ms"] = m.rtpMaxGapMs
 	m.mu.Unlock()
 	return out
 }
@@ -112,36 +143,66 @@ func (p *stream) diagnostics() map[string]any {
 func (s *console) diagnosticsTool(ctx context.Context, in WorkspaceArgs) (*mcp.CallToolResult, error) {
 	ws := in.target()
 	var report struct {
-		Workspace    string         `json:"workspace_id"`
-		Bridge       string         `json:"bridge_version"`
-		Geometry     string         `json:"geometry_id"`
-		Access       bool           `json:"workspace_access"`
-		DisplayValid bool           `json:"display_valid"`
-		Mode         string         `json:"capture_mode"`
-		Panel        string         `json:"startup_black"`
-		Age          *int64         `json:"frame_age_ms"`
-		Video        map[string]any `json:"video"`
+		Workspace           string            `json:"workspace_id"`
+		Bridge              string            `json:"bridge_version"`
+		Geometry            string            `json:"geometry_id"`
+		User                int               `json:"user_id"`
+		Unlocked            bool              `json:"credential_storage_unlocked"`
+		Keyguard            bool              `json:"keyguard_locked"`
+		Locked              bool              `json:"device_locked"`
+		Access              bool              `json:"workspace_access"`
+		Interactive         *bool             `json:"interactive,omitempty"`
+		DisplayValid        *bool             `json:"display_valid,omitempty"`
+		VirtualDisplayState *int              `json:"virtual_display_state,omitempty"`
+		DisplayActive       *bool             `json:"display_active,omitempty"`
+		BridgeActionable    *bool             `json:"actionable,omitempty"`
+		BridgeReason        string            `json:"unavailable_reason,omitempty"`
+		Mode                string            `json:"capture_mode"`
+		Panel               string            `json:"startup_black"`
+		Unattended          *unattendedStatus `json:"unattended,omitempty"`
+		Age                 *int64            `json:"frame_age_ms"`
+		Video               map[string]any    `json:"video"`
 	}
 	data, err := s.bridge.call(ctx, "status", ws)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		return mcpText(map[string]any{"workspace_id": ws, "bridge_reachable": false,
-			"hint": "Check the local bridge and module service. Do not replay pending actions."})
+		return mcpText(map[string]any{
+			"workspace_id": ws, "bridge_reachable": false,
+			"can_act": false, "can_act_reason": "bridge_unreachable",
+			"unavailable_reasons": []string{"bridge_unreachable"},
+			"hints":               []string{"bridge_unreachable"},
+			"hint":                "Check the local bridge and module service. Do not replay pending actions.",
+		})
 	}
 	if json.Unmarshal(data, &report) != nil || report.Workspace != ws {
 		return nil, errors.New("invalid workspace diagnostics")
 	}
 	delete(report.Video, "last_error")
 	s.mu.Lock()
-	mode := s.owner(ws).Mode
-	help := s.screen(ws).help != ""
+	owner := s.owner(ws)
+	mode := owner.Mode
+	help := owner.Help != ""
 	p := s.stream
 	if p != nil && (p.workspace != ws || !s.owns(p.streamRef) || p.source.ID != report.Geometry) {
 		p = nil
 	}
 	s.mu.Unlock()
+	readiness := evaluateReadiness(readinessInput{
+		UserID:              report.User,
+		CredentialUnlocked:  report.Unlocked,
+		DeviceLocked:        report.Locked,
+		KeyguardLocked:      report.Keyguard,
+		WorkspaceAccess:     report.Access,
+		Interactive:         report.Interactive,
+		DisplayValid:        report.DisplayValid,
+		VirtualDisplayState: report.VirtualDisplayState,
+		BridgeActionable:    report.BridgeActionable,
+		BridgeReason:        report.BridgeReason,
+		ControlMode:         mode,
+		HelpRequested:       help,
+	})
 	samples := []metrics.Sample{{Name: "/gc/cycles/total:gc-cycles"}, {Name: "/memory/classes/heap/objects:bytes"}, {Name: "/gc/heap/allocs:bytes"}}
 	metrics.Read(samples)
 	runtime := map[string]uint64{}
@@ -150,18 +211,10 @@ func (s *console) diagnosticsTool(ctx context.Context, in WorkspaceArgs) (*mcp.C
 			runtime[sample.Name] = sample.Value.Uint64()
 		}
 	}
-	hints := []string{}
-	if !report.Access {
-		hints = append(hints, "unlock_locally")
-	}
-	if !report.DisplayValid {
-		hints = append(hints, "display_unavailable")
-	}
-	if mode != "managed" {
-		hints = append(hints, "observe_only_until_handback")
-	}
-	if help {
-		hints = append(hints, "awaiting_human")
+	hints := append([]string{}, readiness.Hints...)
+	if (readiness.Reason == "device_asleep" || readiness.Reason == "display_inactive") &&
+		report.Unattended != nil && report.Unattended.Enabled && report.Access && mode == "managed" && !help {
+		hints = append(hints, "unattended_standby_will_wake_on_task")
 	}
 	var transport map[string]any
 	if p != nil {
@@ -179,10 +232,15 @@ func (s *console) diagnosticsTool(ctx context.Context, in WorkspaceArgs) (*mcp.C
 	if report.Video["bitrate_rejected"] == true {
 		hints = append(hints, "encoder_rejected_bitrate_change")
 	}
-	return mcpText(map[string]any{
+	resp := map[string]any{
 		"bridge_reachable": true, "workspace_id": ws, "control_mode": mode,
-		"can_act":   mode == "managed" && !help && report.Access && report.DisplayValid,
+		"can_act":   readiness.CanAct,
 		"workspace": report, "transport": transport, "process": runtime, "hints": hints,
 		"timing_window": "up to 128 most recent operations per stage, in microseconds, not end-to-end",
-	})
+	}
+	if readiness.Reason != "" {
+		resp["can_act_reason"] = readiness.Reason
+		resp["unavailable_reasons"] = readiness.Reasons
+	}
+	return mcpText(resp)
 }

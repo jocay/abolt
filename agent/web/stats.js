@@ -46,6 +46,7 @@ function updateNetwork(report, previous, decoder) {
 function showEncoderCounters(video) {
   show("queue-wait", video?.queue_wait_us / 1000, 1, " ms");
   show("socket", video?.socket_write_us / 1000, 1, " ms");
+  show("idr-recovery", video?.idr_recovery_ms, 0, " ms");
   show("queue-drops", video?.queue_drops);
   show("queue-depth", video?.queue_depth);
   show("queue-capacity", video?.queue_capacity);
@@ -84,11 +85,20 @@ export function startStats(peer, screen, decoder) {
     }
   };
   let inputCount = 0, inputTime = 0, lastInput = -Infinity, lastEncoder = -Infinity;
+  let renderDelaySum = 0, renderDelayCount = 0, lastRender = -Infinity;
   const sent = new WeakMap();
 
   function frame(now, metadata) {
     if (stopped) return;
     presented = metadata.presentedFrames;
+    if (Number.isFinite(metadata.receiveTime) && Number.isFinite(metadata.presentationTime)) {
+      const delay = metadata.presentationTime - metadata.receiveTime;
+      if (delay >= 0 && delay <= 5000) {
+        renderDelaySum += delay;
+        renderDelayCount++;
+        lastRender = now;
+      }
+    }
     if (lastCount === undefined) {
       lastCount = presented;
       lastTime = now;
@@ -111,6 +121,12 @@ export function startStats(peer, screen, decoder) {
         presented = quality?.totalVideoFrames - quality?.droppedVideoFrames;
       }
       show("display", presented >= lastCount ? (presented - lastCount) * 1000 / (now - lastTime) : NaN, 1);
+      if (renderDelayCount) {
+        show("render-delay", renderDelaySum / renderDelayCount, 1, " ms");
+        renderDelaySum = renderDelayCount = 0;
+      } else if (now - lastRender > 4000) {
+        show("render-delay", NaN);
+      }
       lastCount = presented;
       lastTime = now;
     }
@@ -137,9 +153,11 @@ export function startStats(peer, screen, decoder) {
       if (stopped || !decoder) return;
       const seconds = (at - lastTime) / 1000;
       const count = delta(counters, lastDecoded, "decoded");
-      show("display", delta(counters, lastDecoded, "drawn") / seconds, 1);
+      const drawn = delta(counters, lastDecoded, "drawn");
+      show("display", drawn / seconds, 1);
       show("decode", count / seconds, 1);
       show("decode-time", delta(counters, lastDecoded, "decodeMs") / count, 1, " ms");
+      show("render-delay", delta(counters, lastDecoded, "renderMs") / drawn, 1, " ms");
       show("drops", counters.drops);
       lastDecoded = counters;
       lastTime = at;
@@ -153,9 +171,12 @@ export function startStats(peer, screen, decoder) {
       setTimeout(() => URL.revokeObjectURL(link.href), 1000);
     },
     encoder(video, transport) {
+      show("bridge-queue-p95", transport?.bridge_queue?.p95_us / 1000, 2, " ms");
       show("packetize", transport?.packetize?.p95_us / 1000, 2, " ms");
       show("send", transport?.send?.p95_us / 1000, 2, " ms");
       show("input-queue", transport?.input_queue?.p95_us / 1000, 2, " ms");
+      show("server-first", transport?.connect_first_frame_ms, 0, " ms");
+      show("rtp-gap", transport?.rtp_max_gap_ms, 0, " ms");
       if (!Number.isFinite(video?.elapsed_ms) || !Number.isFinite(video?.frames_encoded) ||
           video.elapsed_ms < 0 || video.frames_encoded < 0 || video.elapsed_ms === encoder?.elapsed_ms) return;
       const now = performance.now();

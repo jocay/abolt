@@ -1,28 +1,35 @@
-//go:build linux
-
 package main
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestVideoPacketizerTimestamps(t *testing.T) {
 	for _, fps := range []int{30, 60} {
-		v := newVideoPacketizer(fps)
+		now := time.Unix(1000, 0)
+		v := newVideoPacketizerWithClock(fps, func() time.Time { return now })
 		step := uint32(videoClockRate / fps)
 		var previous uint32
 		for i, sample := range []struct {
-			pts  int64
-			want uint32
+			advance time.Duration
+			pts     int64
+			want    uint32
 		}{
-			{0, 0},
-			{100_000, 9_000}, // static screen
-			{116_667, 1_500}, // the first interactive frame must already use the new cadence
-			{133_333, 1_500},
-			{283_333, 13_500},
-			{283_333, step}, // cached IDR
-			{50_000, step},  // encoder clock reset
-			{200_001, step}, // long pause
-			{233_334, 3_000},
+			{0, 0, 0},
+			{100 * time.Millisecond, 100_000, 9_000},               // short static screen
+			{16667 * time.Microsecond, 116_667, 1_500},             // interactive 60fps step
+			{16666 * time.Microsecond, 133_333, 1_500},             // interactive 60fps step
+			{150 * time.Millisecond, 283_333, 13_500},              // 150ms gap
+			{1100 * time.Millisecond, 1_383_333, 99_000},           // 1.1s static calculator click preserves real RTP interval
+			{5000 * time.Millisecond, 6_383_333, 450_000},          // 5s static gap preserves real RTP interval
+			{300 * time.Millisecond, 6_383_333, 27_000},            // cached IDR resend uses wall-clock delta (300ms)
+			{0, 50_000, step},                                      // immediate encoder clock reset clamps to min frame step
+			{200 * time.Millisecond, 50_000, 18_000},               // another cached IDR after 200ms wall-clock
+			{33333 * time.Microsecond, 83_333, 3_000},              // back to normal PTS delta
+			{100 * time.Millisecond, 70_083_333, 9_000},            // >60s outlier PTS jump falls back to wall-clock (100ms)
 		} {
+			now = now.Add(sample.advance)
 			packets := v.packetize(sample.pts, []byte{0, 0, 0, 1, 0x65, 1})
 			if len(packets) != 1 {
 				t.Fatalf("expected one packet, got %d", len(packets))
@@ -32,6 +39,12 @@ func TestVideoPacketizerTimestamps(t *testing.T) {
 				t.Errorf("%d FPS, frame %d: got %d ticks, want %d", fps, i, got, sample.want)
 			}
 			previous = ts
+		}
+		if v.gapResets != 4 {
+			t.Errorf("%d FPS: got %d gapResets, want 4", fps, v.gapResets)
+		}
+		if v.maxGapUs != 5_000_000 {
+			t.Errorf("%d FPS: got maxGapUs=%d, want 5000000", fps, v.maxGapUs)
 		}
 	}
 }
