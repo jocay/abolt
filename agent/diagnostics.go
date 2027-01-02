@@ -142,6 +142,23 @@ func (p *stream) diagnostics() map[string]any {
 
 func (s *console) diagnosticsTool(ctx context.Context, in WorkspaceArgs) (*mcp.CallToolResult, error) {
 	ws := in.target()
+	data, err := s.bridge.call(ctx, "status", ws)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return mcpText(map[string]any{
+			"workspace_id": ws, "bridge_reachable": false,
+			"can_act": false, "can_act_reason": "bridge_unreachable",
+			"unavailable_reasons": []string{"bridge_unreachable"},
+			"hints":               []string{"bridge_unreachable"},
+			"hint":                "Check the local bridge and module service. Do not replay pending actions.",
+		})
+	}
+	return s.diagnosticsReport(ws, data)
+}
+
+func (s *console) diagnosticsReport(ws string, data []byte) (*mcp.CallToolResult, error) {
 	var report struct {
 		Workspace           string            `json:"workspace_id"`
 		Bridge              string            `json:"bridge_version"`
@@ -162,19 +179,7 @@ func (s *console) diagnosticsTool(ctx context.Context, in WorkspaceArgs) (*mcp.C
 		Unattended          *unattendedStatus `json:"unattended,omitempty"`
 		Age                 *int64            `json:"frame_age_ms"`
 		Video               map[string]any    `json:"video"`
-	}
-	data, err := s.bridge.call(ctx, "status", ws)
-	if err != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		return mcpText(map[string]any{
-			"workspace_id": ws, "bridge_reachable": false,
-			"can_act": false, "can_act_reason": "bridge_unreachable",
-			"unavailable_reasons": []string{"bridge_unreachable"},
-			"hints":               []string{"bridge_unreachable"},
-			"hint":                "Check the local bridge and module service. Do not replay pending actions.",
-		})
+		Health              map[string]any    `json:"health,omitempty"`
 	}
 	if json.Unmarshal(data, &report) != nil || report.Workspace != ws {
 		return nil, errors.New("invalid workspace diagnostics")
@@ -231,6 +236,9 @@ func (s *console) diagnosticsTool(ctx context.Context, in WorkspaceArgs) (*mcp.C
 	}
 	if report.Video["bitrate_rejected"] == true {
 		hints = append(hints, "encoder_rejected_bitrate_change")
+	}
+	if temp, ok := report.Health["battery_temp_c"].(float64); ok && temp >= 45.0 {
+		hints = append(hints, "battery_temperature_high")
 	}
 	resp := map[string]any{
 		"bridge_reachable": true, "workspace_id": ws, "control_mode": mode,

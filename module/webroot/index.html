@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'">
+  <title>abolt 本地管理</title>
+  <link rel="stylesheet" href="app.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <header class="bar row">
+    <h1>
+      <svg class="logo" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2 4 14h7l-1 8 10-12h-7z"/></svg>
+      <strong>abolt</strong> 本地管理
+    </h1>
+    <span id="version" class="tag">—</span>
+    <button id="refresh" class="primary">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 10a8 8 0 1 0-1 6M20 4v6h-6"/></svg>刷新
+    </button>
+  </header>
+
+  <aside id="guide" class="card" hidden>
+    <h2>请在手机上的 KernelSU Next 管理器中打开 abolt 模块的 WebUI</h2>
+    <p>也可在本机 Root 终端执行以下命令</p>
+    <dl>
+      <div class="row"><dt>检查设备</dt><dd><code>abolt doctor</code></dd></div>
+      <div class="row"><dt>查看监听地址</dt><dd><code>abolt listen</code></dd></div>
+      <div class="row"><dt>生成配对码</dt><dd><code>abolt pair</code></dd></div>
+      <div class="row"><dt>恢复实体屏</dt><dd><code>abolt panel-restore</code></dd></div>
+    </dl>
+  </aside>
+
+  <main>
+    <section class="card overview">
+      <div class="row">
+        <h2>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h5l3-9 4 18 3-9h5"/></svg>
+          设备就绪总览
+        </h2>
+        <span class="indicator" id="bridge">桥接未知</span>
+      </div>
+      <dl>
+        <div class="row summary"><dt>当前监听地址</dt><dd id="listen" class="mono">—</dd></div>
+      </dl>
+      <dl class="metrics">
+        <div><dt>电池温度</dt><dd id="temperature">—</dd></div>
+        <div><dt>电量</dt><dd id="battery">—</dd></div>
+        <div><dt>日志总大小</dt><dd id="log-size">—</dd></div>
+        <div><dt>Bridge 内存</dt><dd id="bridge-memory">—</dd></div>
+        <div><dt>Agent 内存</dt><dd id="agent-memory">—</dd></div>
+        <div><dt>面板恢复</dt><dd id="recoveries">—</dd></div>
+      </dl>
+      <dl>
+        <div class="row summary">
+          <dt>异常重启</dt>
+          <dd>桥接 <span id="bridge-restarts">—</span><span class="separator">/</span>Web <span id="web-restarts">—</span></dd>
+        </div>
+      </dl>
+      <div class="group workspace">
+        <div class="row">
+          <h3><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="7" r="4"/><path d="M4 21v-2a6 6 0 0 1 6-6h4a6 6 0 0 1 6 6v2"/></svg>human</h3>
+          <span id="human-mode" class="tag">—</span>
+          <span id="human-access" class="indicator">未知</span>
+        </div>
+        <p>前台应用 <span class="mono" id="human-app">—</span></p>
+      </div>
+      <div class="group workspace">
+        <div class="row">
+          <h3><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="6" width="16" height="14" rx="4"/><path d="M12 2v4M9 12v2m6-2v2M2 11v4m20-4v4"/></svg>ai</h3>
+          <span id="ai-mode" class="tag">—</span>
+          <span id="ai-access" class="indicator">未知</span>
+        </div>
+        <p>前台应用 <span class="mono" id="ai-app">—</span></p>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h3m6 0h9M3 17h9m6 0h3"/><circle cx="9" cy="7" r="3"/><circle cx="15" cy="17" r="3"/></svg>
+        网络与核心开关
+      </h2>
+      <div class="group">
+        <label for="address">监听地址</label>
+        <div class="actions address">
+          <select id="address" class="mono"><option value="">暂无地址</option></select>
+          <button id="change-address" class="accent" disabled>切换监听地址</button>
+        </div>
+      </div>
+      <div class="group">
+        <div class="row"><h3>无人值守模式</h3><span id="unattended">—</span></div>
+        <div class="actions idle">
+          <select id="timeout" aria-label="空闲超时">
+            <option value="60">60 秒</option>
+            <option value="180" selected>180 秒</option>
+            <option value="300">300 秒</option>
+            <option value="600">600 秒</option>
+          </select>
+          <button id="idle-on" aria-label="开启无人值守模式">开启</button>
+          <button id="idle-off" aria-label="关闭无人值守模式">关闭</button>
+        </div>
+      </div>
+      <div class="group">
+        <div class="row"><h3>启动黑屏</h3><span id="startup-black">—</span></div>
+        <div class="actions startup">
+          <button id="black-on" aria-label="开启启动黑屏">开启</button>
+          <button id="black-off">关闭并恢复面板</button>
+        </div>
+        <p class="hint">黑屏期间同时按住<strong>音量上+下键 0.5 秒</strong>可紧急恢复。</p>
+      </div>
+      <div class="group">
+        <div class="row"><h3>锁屏策略</h3><span class="mono" id="policy">—</span></div>
+        <div class="actions">
+          <button id="strict">严格 · strict</button>
+          <button id="swipe">滑动 · swipe</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="15" r="5"/><path d="m12 11 9-9m-5 5 3 3m0-6 3 3"/></svg>
+        网页登录与 MCP 接入
+      </h2>
+      <div class="group">
+        <h3>网页配对</h3>
+        <div class="actions credentials">
+          <button id="pair" class="accent">生成一次性配对码</button>
+          <button id="unpair">撤销网页配对</button>
+        </div>
+      </div>
+      <div class="group">
+        <div class="row"><h3>网页固定密码</h3><span id="web-status">—</span></div>
+        <div class="actions credentials">
+          <button id="web-generate" class="accent">生成固定密码</button>
+          <button id="web-off">关闭固定密码</button>
+        </div>
+      </div>
+      <div class="group">
+        <div class="row"><h3>MCP 接入</h3><span id="mcp-status">—</span></div>
+        <p>工作区归属 <span id="owners">—</span></p>
+        <div class="actions credentials">
+          <button id="mcp-token" class="accent">生成/轮换 MCP 令牌</button>
+          <button id="mcp-revoke">撤销 MCP 令牌</button>
+        </div>
+      </div>
+      <div id="result" hidden>
+        <h3 id="result-title"></h3>
+        <pre id="secret" tabindex="0"></pre>
+        <div class="actions">
+          <button id="copy" class="primary">复制</button>
+          <button id="clear">清空隐藏</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="m6 9 3 3-3 3m7 0h4"/></svg>
+        运维、紧急恢复与日志
+      </h2>
+      <div class="group">
+        <button id="restore" class="emergency">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 2 21h20zM12 9v5m0 3v.2"/></svg>
+          紧急恢复实体屏与触控
+        </button>
+        <div class="actions">
+          <button id="restart">重启网页服务</button>
+          <button id="doctor">运行 abolt doctor</button>
+        </div>
+      </div>
+      <div class="group">
+        <div class="actions">
+          <label>日志源
+            <select id="target">
+              <option value="all">all</option>
+              <option value="bridge">bridge</option>
+              <option value="agent">agent</option>
+              <option value="panel">panel</option>
+            </select>
+          </label>
+          <label>行数
+            <select id="lines">
+              <option value="50">50 行</option>
+              <option value="120">120 行</option>
+              <option value="300">300 行</option>
+            </select>
+          </label>
+        </div>
+        <div class="actions">
+          <button id="logs" class="accent">查看日志</button>
+          <button id="rotate">手动轮转日志</button>
+        </div>
+        <pre id="output" aria-label="诊断与日志输出" tabindex="0" hidden></pre>
+      </div>
+    </section>
+  </main>
+  <div id="notice" role="status" aria-live="polite" hidden></div>
+</body>
+</html>

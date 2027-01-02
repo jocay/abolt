@@ -493,8 +493,13 @@ function render() {
   const unattendedLabel = unattended?.enabled
     ? (unattended.active ? ` · 无人值守保活中（约 ${unattended.remaining_sec}s）` : " · 无人值守待命")
     : "";
+  const temp = state.status?.health?.battery_temp_c;
+  const level = state.status?.health?.battery_level;
+  const healthLabel = Number.isFinite(temp)
+    ? ` · ${temp.toFixed(1)}°C` + (Number.isFinite(level) ? ` · ${level}%` : "")
+    : "";
   $("device").textContent = restriction || device + (state.status.startup_black === "active" ? " · 实体屏已关闭" : "") + (state.status.touch_guard?.active
-    ? " · 物理触控防护开启" : " · 物理触控防护未开启") + unattendedLabel;
+    ? " · 物理触控防护开启" : " · 物理触控防护未开启") + unattendedLabel + healthLabel;
   $("activity").textContent = restriction || (ws?.visible_top_activity
     ? ws.visible_top_activity : "当前屏为空栈，请启动一个应用。");
   $("preview-activity").textContent = restriction || ws?.visible_top_activity || "当前屏没有运行中的应用";

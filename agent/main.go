@@ -172,7 +172,7 @@ func serve(dir, keyFile string) error {
 		IdleTimeout: 35*time.Second, MaxHeaderBytes: 16<<10,
 	}
 	go func() { <-ctx.Done(); _ = server.Close(); _ = local.Close(); s.close() }()
-	log.Printf("P2.5 listening at https://%s", address)
+	log.Printf("P4 listening at https://%s", address)
 	err = server.ServeTLS(ln, "", "")
 	s.close()
 	if errors.Is(err, http.ErrServerClosed) { return nil }

@@ -8,8 +8,10 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -277,6 +279,52 @@ func TestWorkspaceStatusEvaluatesSleepConsistently(t *testing.T) {
 	res = blackActive.evaluate(ownership{Mode: "managed"})
 	if !res.CanAct || res.Reason != "" {
 		t.Fatalf("expected actionable during startup-black, got %+v", res)
+	}
+}
+
+func TestDiagnosticsToolHealth(t *testing.T) {
+	s := &console{screens: &workspaces{}}
+	for _, tc := range []struct {
+		name string
+		temp any
+		high bool
+	}{
+		{"normal", 34.2, false},
+		{"below threshold", 44.9, false},
+		{"threshold", 45.0, true},
+		{"hot", 47.1, true},
+		{"unavailable", nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			health := map[string]any{
+				"uptime_ms": 12345.0, "battery_temp_c": tc.temp, "battery_level": 82.0,
+				"rss_kb": 54321.0, "panel_recoveries": 2.0,
+			}
+			data, err := json.Marshal(map[string]any{
+				"workspace_id": "ai", "credential_storage_unlocked": true, "workspace_access": true,
+				"health": health,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, err := s.diagnosticsReport("ai", data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got struct {
+				Workspace struct{ Health map[string]any }
+				Hints     []string
+			}
+			if err := json.Unmarshal([]byte(res.Content[0].(*mcp.TextContent).Text), &got); err != nil {
+				t.Fatal(err)
+			}
+			if !maps.Equal(got.Workspace.Health, health) {
+				t.Fatalf("workspace.health = %v, want %v", got.Workspace.Health, health)
+			}
+			if slices.Contains(got.Hints, "battery_temperature_high") != tc.high {
+				t.Fatalf("unexpected hints for battery_temp_c=%v: %v", tc.temp, got.Hints)
+			}
+		})
 	}
 }
 

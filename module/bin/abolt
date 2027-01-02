@@ -34,21 +34,195 @@ restore_command() {
 }
 
 doctor_config() {
-  [ ! -L "$CONFIG/$1" ] && [ -f "$CONFIG/$1" ] && cat "$CONFIG/$1" 2>/dev/null
+  [ ! -L "$CONFIG" ] && [ ! -L "$CONFIG/$1" ] && [ -f "$CONFIG/$1" ] && cat "$CONFIG/$1" 2>/dev/null
+}
+
+runtime_file() {
+  [ ! -L "$RUNDIR" ] && [ ! -L "$1" ] && [ -f "$1" ]
+}
+
+logs_usage() {
+  echo "Usage: abolt logs [bridge|agent|panel|all] [LINES] | abolt logs rotate" >&2
+  exit 2
+}
+
+show_logs() {
+  target=all
+  case "${1:-}" in
+    rotate)
+      [ "$#" -eq 1 ] || logs_usage
+      exec /system/bin/sh "$BIN/../service.sh" --rotate-logs
+      ;;
+    bridge|agent|panel|all) target=$1; shift ;;
+  esac
+  [ "$#" -le 1 ] || logs_usage
+  lines=${1-50}
+  case "$lines" in ''|*[!0-9]*|0*|????*) logs_usage ;; esac
+  [ "$lines" -le 500 ] || logs_usage
+  for log in bridge agent panel; do
+    [ "$target" = all ] || [ "$target" = "$log" ] || continue
+    file="$RUNDIR/$log.log"
+    printf '=== %s.log ===\n' "$log"
+    if runtime_file "$file" && [ -s "$file" ]; then
+      tail -n "$lines" "$file" || return 1
+    else
+      echo "(empty)"
+    fi
+  done
+}
+
+# Only canonical unsigned integers can be inserted as unquoted JSON values.
+uint_or() {
+  case "$1" in ''|*[!0-9]*|0?*) printf '%s' "$2" ;; *) printf '%s' "$1" ;; esac
+}
+
+log_bytes() {
+  if runtime_file "$1"; then
+    uint_or "$("$BB" stat -c %s "$1" 2>/dev/null)" 0
+  else
+    printf 0
+  fi
+}
+
+read_metrics() {
+  version=$(sed -n 's/^version=//p' "$BIN/../module.prop" 2>/dev/null)
+  code=$(sed -n 's/^versionCode=//p' "$BIN/../module.prop" 2>/dev/null)
+  listen=$(doctor_config listen)
+  case "$listen" in ''|*[!0-9.]*) listen=127.0.0.1 ;; esac
+  startup=off
+  [ "$(doctor_config startup-black)" = 1 ] && startup=on
+
+  boot_started_at=0 bridge_restarts=0 bridge_last_exit=0 bridge_last_exit_at=0
+  web_restarts=0 web_last_exit=0 web_last_exit_at=0 panel_recoveries=0 last_log_rotate_at=0
+  if runtime_file "$RUNDIR/supervisor.state"; then
+    # Read one snapshot as data. Never source shell commands from the state file.
+    while IFS='=' read -r key value; do
+      case "$value" in ''|*[!0-9]*|0?*) continue ;; esac
+      case "$key" in
+        boot_started_at) boot_started_at=$value ;;
+        bridge_restarts) bridge_restarts=$value ;;
+        bridge_last_exit) bridge_last_exit=$value ;;
+        bridge_last_exit_at) bridge_last_exit_at=$value ;;
+        web_restarts) web_restarts=$value ;;
+        web_last_exit) web_last_exit=$value ;;
+        web_last_exit_at) web_last_exit_at=$value ;;
+        panel_recoveries) panel_recoveries=$value ;;
+        last_log_rotate_at) last_log_rotate_at=$value ;;
+      esac
+    done <"$RUNDIR/supervisor.state"
+  fi
+  bridge_bytes=$(log_bytes "$RUNDIR/bridge.log")
+  agent_bytes=$(log_bytes "$RUNDIR/agent.log")
+  panel_bytes=$(log_bytes "$RUNDIR/panel.log")
+  temp=$(LC_ALL=C "$BB" awk 'NR == 1 && /^-?[0-9]+$/ { printf "%.1f", $1 / 10 }' \
+    /sys/class/power_supply/battery/temp 2>/dev/null)
+  level=$(uint_or "$(cat /sys/class/power_supply/battery/capacity 2>/dev/null)" null)
+}
+
+read_processes() {
+  bridge_pid=null bridge_rss=null agent_pid=null agent_rss=null
+  for cmdline in /proc/[0-9]*/cmdline; do
+    # Read NUL-delimited argv. Ignore short-lived agent management commands.
+    {
+      IFS= read -r -d '' exe || continue
+      case "${exe##*/}" in
+        abolt-bridge) ;;
+        abolt-agent) IFS= read -r -d '' action && [ "$action" = serve ] || continue ;;
+        *) continue ;;
+      esac
+    } 2>/dev/null <"$cmdline" || continue
+    proc=${cmdline%/*}
+    rss=$(uint_or "$("$BB" awk '/^VmRSS:/ { print $2; exit }' "$proc/status" 2>/dev/null)" null)
+    case "${exe##*/}" in
+      abolt-bridge) bridge_pid=${proc##*/}; bridge_rss=$rss ;;
+      abolt-agent) agent_pid=${proc##*/}; agent_rss=$rss ;;
+    esac
+    [ "$bridge_pid" = null ] || [ "$agent_pid" = null ] || break
+  done
+}
+
+# BusyBox has no JSON parser. Tokenize first, then reduce complete arrays and
+# objects. Only a single valid object can enter the outer JSON unquoted.
+bridge_object() {
+  LC_ALL=C "$BB" awk '
+    {
+      while (length($0)) {
+        sub(/^[ \t\r]+/, "")
+        if (!length($0)) break
+        if (match($0, /^"([^"\\[:cntrl:]]|\\(["\\\/bfnrt]|u[[:xdigit:]][[:xdigit:]][[:xdigit:]][[:xdigit:]]))*"/))
+          kind = "s"
+        else if (match($0, /^(true|false|null|-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?)/))
+          kind = "v"
+        else if (match($0, /^[][{}:,]/))
+          kind = substr($0, 1, 1)
+        else { bad = 1; exit }
+        shape = shape kind
+        json = json substr($0, 1, RLENGTH)
+        $0 = substr($0, RLENGTH + 1)
+      }
+    }
+    END {
+      if (bad || substr(shape, 1, 1) != "{") exit 1
+      do {
+        count = gsub(/\[([sv](,[sv])*)?\]/, "v", shape)
+        count += gsub(/\{(s:[sv](,s:[sv])*)?\}/, "v", shape)
+      } while (count)
+      if (shape != "v") exit 1
+      print json
+    }'
+}
+
+health() {
+  read_metrics
+  read_processes
+  case "$version" in ''|*[!a-zA-Z0-9._+-]*) version=unknown ;; esac
+  code=$(uint_or "$code" null)
+  policy=strict
+  [ "$(doctor_config lock-policy)" = swipe ] && policy=swipe
+  read -r uptime rest 2>/dev/null </proc/uptime || uptime=
+  uptime=$(uint_or "${uptime%%.*}" null)
+  export CLASSPATH="$BIN/core-bridge.jar"
+  # A health probe must remain bounded even without the BusyBox timeout applet.
+  if "$BB" --list 2>/dev/null | grep -qx timeout; then
+    set -- "$BB" timeout 5
+  else
+    set -- /system/bin/timeout 5
+  fi
+  if status=$("$@" /system/bin/app_process /system/bin dev.abolt.bridge.Main status \
+      </dev/null 2>/dev/null) && bridge=$(printf '%s\n' "$status" | bridge_object); then
+    reachable=true
+  else
+    reachable=false
+    bridge=null
+  fi
+  printf '{"timestamp":%s,"module":{"version":"%s","version_code":%s},' "$(uint_or "$(date +%s)" 0)" "$version" "$code"
+  printf '"listen":"%s","startup_black":"%s","lock_policy":"%s",' "$listen" "$startup" "$policy"
+  printf '"system":{"uptime_sec":%s,"battery_temp_c":%s,"battery_level":%s},' "$uptime" "${temp:-null}" "$level"
+  printf '"processes":{"bridge_pid":%s,"bridge_rss_kb":%s,"agent_pid":%s,"agent_rss_kb":%s},' \
+    "$bridge_pid" "$bridge_rss" "$agent_pid" "$agent_rss"
+  printf '"supervisor":{"boot_started_at":%s,"bridge_restarts":%s,"bridge_last_exit":%s,"bridge_last_exit_at":%s,' \
+    "$boot_started_at" "$bridge_restarts" "$bridge_last_exit" "$bridge_last_exit_at"
+  printf '"web_restarts":%s,"web_last_exit":%s,"web_last_exit_at":%s,"panel_recoveries":%s,"last_log_rotate_at":%s},' \
+    "$web_restarts" "$web_last_exit" "$web_last_exit_at" "$panel_recoveries" "$last_log_rotate_at"
+  printf '"logs":{"bridge_bytes":%s,"agent_bytes":%s,"panel_bytes":%s},' "$bridge_bytes" "$agent_bytes" "$panel_bytes"
+  printf '"bridge_reachable":%s,"bridge":%s}\n' "$reachable" "$bridge"
 }
 
 case "${1:-}" in
+  logs)
+    shift
+    show_logs "$@"
+    ;;
+  health)
+    [ "$#" -eq 1 ] || { echo "Usage: abolt health" >&2; exit 2; }
+    health
+    ;;
   doctor)
     [ "$#" -eq 1 ] || { echo "Usage: abolt doctor" >&2; exit 2; }
     echo "=== abolt doctor ==="
-    version=$(sed -n 's/^version=//p' "$BIN/../module.prop" 2>/dev/null)
-    code=$(sed -n 's/^versionCode=//p' "$BIN/../module.prop" 2>/dev/null)
+    read_metrics
     printf 'module: version=%s versionCode=%s\n' "${version:-unknown}" "${code:-unknown}"
-    listen=$(doctor_config listen)
-    case "$listen" in ''|*[!0-9.]*) listen=127.0.0.1 ;; esac
     printf 'listen: %s\n' "$listen"
-    startup=off
-    [ "$(doctor_config startup-black)" = 1 ] && startup=on
     printf 'startup-black: %s\n' "$startup"
 
     export CLASSPATH="$BIN/core-bridge.jar"
@@ -71,6 +245,12 @@ case "${1:-}" in
     printf 'mcp: %s\n' "$mcp"
     web=$(restore_command "$BIN/abolt-agent" web-token status 2>/dev/null) || web="agent unreachable"
     printf 'web-token: %s\n' "$web"
+    printf 'supervisor: bridge_restarts=%s web_restarts=%s panel_recoveries=%s boot_started_at=%s\n' \
+      "$bridge_restarts" "$web_restarts" "$panel_recoveries" "$boot_started_at"
+    printf 'logs: bridge=%sB agent=%sB panel=%sB\n' "$bridge_bytes" "$agent_bytes" "$panel_bytes"
+    if [ -n "$temp" ]; then temp="${temp}C"; else temp=unavailable; fi
+    if [ "$level" != null ]; then level="${level}%"; else level=unavailable; fi
+    printf 'battery: temp=%s level=%s\n' "$temp" "$level"
     bridge=$(restore_command /system/bin/app_process /system/bin dev.abolt.bridge.Main status 2>/dev/null) || bridge=unreachable
     printf 'bridge: %s\n' "$bridge"
     ;;
@@ -254,7 +434,7 @@ case "${1:-}" in
   *)
     echo "Startup panel setting: abolt startup-black [on|off|status]" >&2
     echo "Unattended mode: abolt unattended [on [IDLE_SECONDS]|off|status]" >&2
-    echo "Usage: abolt {doctor|listen [PHONE_LAN_IPV4]|pair|unpair|web-token set|generate|status|off|lock-policy [strict|swipe]|unattended [on [SECONDS]|off|status]|mcp-token|mcp-revoke|mcp-status|mcp-cert|web-start|web-stop|web-restart|status [WS]|apps|launch [WS] PKG/ACT|frame [WS]|controls [WS]|tap [WS] X Y|back [WS]|mode [WS] still|video|video-sample [WS] [MS]|touch-guard on|off|status|panel-off SECONDS|panel-restore}" >&2
+    echo "Usage: abolt {doctor|health|logs [bridge|agent|panel|all] [LINES]|logs rotate|listen [PHONE_LAN_IPV4]|pair|unpair|web-token set|generate|status|off|lock-policy [strict|swipe]|unattended [on [SECONDS]|off|status]|mcp-token|mcp-revoke|mcp-status|mcp-cert|web-start|web-stop|web-restart|status [WS]|apps|launch [WS] PKG/ACT|frame [WS]|controls [WS]|tap [WS] X Y|back [WS]|mode [WS] still|video|video-sample [WS] [MS]|touch-guard on|off|status|panel-off SECONDS|panel-restore}" >&2
     exit 2
     ;;
 esac

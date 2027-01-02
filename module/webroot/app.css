@@ -1,0 +1,226 @@
+:root {
+  color-scheme: dark;
+  --ink: #f0f4ef;
+  --muted: #a4b3ac;
+  --line: #303c37;
+  --card: #18211e;
+  --inset: #101815;
+  --accent: #b8ed9d;
+  --warning: #ffcd8f;
+  --error: #ffaba4;
+  background: #0d1311;
+  color: var(--ink);
+  font: 14px/1.5 system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body {
+  max-width: 504px;
+  margin: auto;
+  padding: env(safe-area-inset-top, 0px) 12px calc(84px + env(safe-area-inset-bottom, 0px));
+  overflow-wrap: anywhere;
+}
+h1, h2, h3, p, dl, dd, pre { margin: 0; }
+h1, h2, h3, button, .indicator, .row { display: flex; align-items: center; gap: 7px; }
+.row { justify-content: space-between; }
+h2 { font-size: 16px; }
+h3, label { font-size: 14px; font-weight: 600; }
+p, dt, .row > span { font-size: 13px; color: var(--muted); }
+p { margin-top: 6px; }
+svg {
+  width: 18px;
+  height: 18px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.9;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+h2 svg, h3 svg { color: var(--accent); }
+.mono, pre, code, .tag { font-family: ui-monospace, monospace; }
+
+/* 顶栏与本机命令提示 */
+.bar { padding: 12px 2px; }
+h1 { gap: 5px; font-size: 17px; white-space: nowrap; }
+h1 strong { font-size: 23px; letter-spacing: -1px; }
+.logo {
+  width: 30px;
+  height: 30px;
+  padding: 3px;
+  margin-right: 2px;
+  fill: var(--inset);
+  stroke: none;
+  background: var(--accent);
+  border-radius: 9px;
+}
+.row .tag {
+  padding: 2px 7px;
+  font-size: 12px;
+  line-height: 1.4;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: #202a26;
+}
+#refresh { margin-left: auto; flex: none; padding-inline: 13px; }
+#guide { background: #29241b; border-color: #59482f; }
+#guide h2 { color: var(--warning); font-size: 15px; }
+#guide dl { margin-top: 10px; }
+#guide .row { padding: 3px 0; }
+#guide dt { color: #c8bdab; }
+
+/* 数据概览 */
+.card {
+  margin-bottom: 12px;
+  padding: 15px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--card);
+}
+.overview {
+  border-color: #394c40;
+  background: linear-gradient(155deg, #223429, var(--card) 50%);
+}
+.indicator { margin-left: auto; text-align: right; }
+.indicator::before, #notice::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  flex: none;
+  border-radius: 50%;
+  background: currentColor;
+}
+#bridge { border-radius: 20px; padding: 4px 10px; background: #101815; }
+.summary { margin: 11px 0; }
+.summary dd { font-weight: 550; }
+.separator { margin: 0 10px; color: #76847c; }
+.metrics {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  row-gap: 14px;
+  padding: 12px 0;
+  background: var(--inset);
+  border-radius: 11px;
+}
+.metrics div { padding: 0 6px 0 12px; }
+.metrics div:not(:nth-child(3n + 1)) { border-left: 1px solid var(--line); }
+.metrics dt { font-size: 12px; }
+.metrics dd { margin-top: 3px; font-size: 16px; font-weight: 650; line-height: 1.3; }
+.metrics small { font-weight: 450; font-size: 12px; color: var(--muted); }
+.workspace h3 { font-size: 15px; }
+.workspace p { display: flex; gap: 9px; font-size: 12px; }
+.workspace .mono { flex: 1; color: #cfdbd4; }
+.workspace:last-child svg { color: #a8caff; }
+
+/* 分组控件 */
+.group { padding-top: 13px; margin-top: 13px; border-top: 1px solid var(--line); }
+.card > h2 + .group { border: 0; padding-top: 0; }
+.overview .group { padding-top: 11px; margin-top: 11px; }
+.group .row > span:last-child { text-align: right; }
+.actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.actions:not(:first-child), label select { margin-top: 8px; }
+.address { grid-template-columns: minmax(0, 1fr) auto; }
+.idle { grid-template-columns: 1.35fr 1fr 1fr; }
+.startup { grid-template-columns: 1fr 2fr; }
+.credentials { grid-template-columns: 1.24fr 1fr; }
+button, select {
+  min-width: 0;
+  min-height: 44px;
+  border: 1px solid #3a4942;
+  border-radius: 10px;
+  background: #26322d;
+  color: var(--ink);
+  font: inherit;
+  touch-action: manipulation;
+}
+button {
+  justify-content: center;
+  font-weight: 600;
+  padding: 8px;
+  cursor: pointer;
+}
+select { width: 100%; display: block; padding: 0 9px; background: var(--inset); }
+button.primary { background: var(--accent); border-color: transparent; color: #142611; }
+button.accent, button[aria-pressed="true"] {
+  color: var(--accent);
+  border-color: #476349;
+  background: #273e2c;
+}
+.hint { line-height: 1.7; font-size: 12px; }
+.hint strong { color: var(--warning); font-weight: 550; }
+#owners { margin-left: 5px; color: var(--ink); }
+.emergency {
+  width: 100%;
+  min-height: 48px;
+  font-size: 15px;
+  background: #4a2726;
+  border-color: #94504a;
+  color: #ffb7ad;
+}
+button:active:not(:disabled) { filter: brightness(1.25); }
+:disabled { cursor: default; opacity: .55; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* 临时凭据、诊断输出与命令反馈 */
+#result {
+  background: var(--inset);
+  margin-top: 14px;
+  padding: 12px;
+  border: 1px solid #506a4c;
+  border-radius: 12px;
+  scroll-margin-block: 12px 84px;
+}
+#result h3 { color: var(--accent); }
+pre {
+  margin-top: 10px;
+  white-space: pre-wrap;
+  font-size: 13px;
+  line-height: 1.6;
+  user-select: text;
+}
+#output {
+  padding: 12px;
+  border-radius: 10px;
+  max-height: 46vh;
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: #0a100d;
+  color: #d2e0d7;
+  scroll-margin-bottom: 84px;
+}
+#notice {
+  position: fixed;
+  left: 12px;
+  right: 12px;
+  bottom: calc(10px + env(safe-area-inset-bottom, 0px));
+  max-width: 480px;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin: auto;
+  padding: 11px 14px;
+  font-size: 13px;
+  border-radius: 12px;
+  background: #25332e;
+  border: 1px solid #44564d;
+  box-shadow: 0 4px 20px #0006;
+  pointer-events: none;
+}
+.row [data-tone="ok"], #notice[data-tone="ok"] { color: var(--accent); }
+.row [data-tone="warn"], #notice[data-tone="warn"] { color: var(--warning); }
+.row [data-tone="error"], #notice[data-tone="error"] { color: var(--error); }
+
+@media (max-width: 380px) {
+  .card { padding: 13px; }
+  .metrics div { padding-left: 9px; }
+  .metrics dd { font-size: 15px; }
+  button, select { font-size: 13px; }
+  #refresh { padding-inline: 10px; }
+  .bar { gap: 5px; }
+}

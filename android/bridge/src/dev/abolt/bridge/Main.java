@@ -7,12 +7,14 @@ import android.app.UiAutomation;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.hardware.display.DisplayManager;
 import android.net.LocalServerSocket;
 import android.net.LocalSocket;
 import android.net.LocalSocketAddress;
+import android.os.BatteryManager;
 import android.os.Build;
 import android.os.HandlerThread;
 import android.os.Looper;
@@ -45,9 +47,12 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public final class Main {
     private static final String SOCKET = "abolt.bridge";
@@ -423,6 +428,16 @@ public final class Main {
     }
 
     private static final class Bridge implements AutoCloseable {
+        private final Context context;
+        private final long startedAtMs = SystemClock.elapsedRealtime();
+        private final AtomicInteger panelRecoveries = new AtomicInteger(0);
+        private record HealthSample(Object temperature, Object level, Object rssKb) { }
+        private volatile HealthSample healthSample = new HealthSample(JSONObject.NULL, JSONObject.NULL, JSONObject.NULL);
+        private final ScheduledExecutorService healthSampler = Executors.newSingleThreadScheduledExecutor(task -> {
+            Thread thread = new Thread(task, "abolt-health");
+            thread.setDaemon(true);
+            return thread;
+        });
         private final DisplayManager displays;
         private final PackageManager packages;
         private final KeyguardManager keyguard;
@@ -446,6 +461,7 @@ public final class Main {
         private UiAutomation automation;
 
         Bridge(Context context) throws Exception {
+            this.context = context;
             this.displays = context.getSystemService(DisplayManager.class);
             this.packages = context.getPackageManager();
             this.keyguard = context.getSystemService(KeyguardManager.class);
@@ -477,6 +493,8 @@ public final class Main {
                     workspaces.put(id, new Workspace(id, displays));
                 }
                 emergencyKeys.start();
+                // Keep battery service calls and kernel file reads off the RPC workers.
+                healthSampler.scheduleWithFixedDelay(this::sampleHealth, 0, 5, TimeUnit.SECONDS);
             } catch (Exception e) {
                 close();
                 throw e;
@@ -607,6 +625,7 @@ public final class Main {
         }
 
         private void emergencyRestore() {
+            panelRecoveries.incrementAndGet();
             startupPanel.cancel();
             if (!StartupPanel.power("power-reset")) System.err.println("abolt emergency panel power-reset failed");
             if (!touchGuard.disableGuard()) System.err.println("abolt emergency touch recovery unconfirmed");
@@ -935,7 +954,7 @@ public final class Main {
                             return json(touchGuard.enableGuard());
                         case "off":
                             // Always allow disabling touch-guard, even if locked or BFU, for safe recovery.
-                            startupPanel.cancel();
+                            if (startupPanel.cancel()) panelRecoveries.incrementAndGet();
                             if (!touchGuard.disableGuard()) throw new IOException("Physical touch recovery unconfirmed");
                             return json(touchGuard.status());
                         case "status":
@@ -999,10 +1018,61 @@ public final class Main {
             throw new IllegalArgumentException(usage);
         }
 
+        private static int readBatteryValue(String name, int fallback) {
+            try {
+                return Integer.parseInt(Files.readString(Path.of("/sys/class/power_supply/battery", name)).trim());
+            } catch (IOException | RuntimeException ignored) {
+                return fallback;
+            }
+        }
+
+        private static Object readRssKb() {
+            try (var reader = Files.newBufferedReader(Path.of("/proc/self/status"))) {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    if (line.startsWith("VmRSS:")) {
+                        long kb = Long.parseLong(line.substring(6).trim().split("\\s+", 2)[0]);
+                        return kb >= 0 ? kb : JSONObject.NULL;
+                    }
+                }
+            } catch (IOException | RuntimeException ignored) { }
+            return JSONObject.NULL;
+        }
+
+        private void sampleHealth() {
+            int temp = -1000, level = -1, scale = -1;
+            try {
+                Intent battery = context.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+                if (battery != null) {
+                    temp = battery.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -1000);
+                    level = battery.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
+                    scale = battery.getIntExtra(BatteryManager.EXTRA_SCALE, -1);
+                }
+            } catch (RuntimeException ignored) { }
+            if (temp <= -1000) temp = readBatteryValue("temp", -1000);
+            int percent = scale > 0 && level >= 0 && level <= scale
+                    ? (int) Math.round(level * 100.0 / scale) : readBatteryValue("capacity", -1);
+            healthSample = new HealthSample(
+                    temp > -1000 ? Math.round(temp) / 10.0 : JSONObject.NULL,
+                    percent >= 0 && percent <= 100 ? percent : JSONObject.NULL,
+                    readRssKb());
+        }
+
+        private JSONObject healthStatus() throws org.json.JSONException {
+            HealthSample sample = healthSample;
+            return new JSONObject()
+                    .put("uptime_ms", Math.max(0L, SystemClock.elapsedRealtime() - startedAtMs))
+                    .put("battery_temp_c", sample.temperature())
+                    .put("battery_level", sample.level())
+                    .put("rss_kb", sample.rssKb())
+                    .put("panel_recoveries", panelRecoveries.get());
+        }
+
         private JSONObject baseSystemStatus() throws Exception {
             Display primary = displays.getDisplay(Display.DEFAULT_DISPLAY);
             return new JSONObject()
-                    .put("bridge_version", "p2.5")
+                    .put("bridge_version", "p4")
+                    .put("health", healthStatus())
                     .put("startup_black", startupPanel.state())
                     .put("unattended", unattended.status())
                     .put("lock_policy", allowSwipe ? "swipe" : "strict")
@@ -1206,6 +1276,7 @@ public final class Main {
                 closed = true;
             }
             boolean hadStartupPanel = startupPanel.cancel();
+            healthSampler.shutdownNow();
             if (hadStartupPanel) StartupPanel.power("power-reset");
             unattended.close();
             emergencyKeys.close();

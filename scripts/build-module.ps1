@@ -41,19 +41,24 @@ if ($JavaHome) {
 
 # A fresh output directory avoids touching previous packages or intermediate files.
 $goCommand = (Get-Command $Go -CommandType Application -ErrorAction Stop).Source
-$output = Join-Path $root ('dist\p2.5-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' +
+$output = Join-Path $root ('dist\p4-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' +
     ([Guid]::NewGuid().ToString('N').Substring(0, 8)))
 $classes = Join-Path $output 'classes'
 $stage = Join-Path $output 'module'
 New-Item -ItemType Directory -Path $classes, $stage | Out-Null
 $moduleSource = Join-Path $root 'module'
-$files = @('module.prop', 'service.sh', 'customize.sh', 'action.sh', 'bin\abolt', 'bin\panel-lease.sh')
-New-Item -ItemType Directory -Path (Join-Path $stage 'bin') | Out-Null
+$files = @('module.prop', 'service.sh', 'customize.sh', 'uninstall.sh', 'action.sh', 'bin\abolt', 'bin\panel-lease.sh')
+$webroot = Join-Path $moduleSource 'webroot'
+if (Test-Path -LiteralPath $webroot -PathType Container) {
+    $files += @(Get-ChildItem -LiteralPath $webroot -Recurse -File -Force |
+        ForEach-Object { $_.FullName.Substring($moduleSource.Length + 1) })
+}
 $utf8 = [System.Text.UTF8Encoding]::new($false)
 foreach ($file in $files) {
     $source = Join-Path $moduleSource $file
     $destination = Join-Path $stage $file
-    $content = [System.IO.File]::ReadAllText($source).Replace(([string][char]13 + [char]10), [string][char]10)
+    [System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($destination)) | Out-Null
+    $content = [System.IO.File]::ReadAllText($source) -replace '\r\n?', "`n"
     [System.IO.File]::WriteAllText($destination, $content, $utf8)
 }
 
@@ -108,7 +113,7 @@ try {
 
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-$zip = Join-Path $output 'abolt-p2.5.zip'
+$zip = Join-Path $output 'abolt-p4.zip'
 $archive = [System.IO.Compression.ZipFile]::Open($zip, [System.IO.Compression.ZipArchiveMode]::Create)
 try {
     foreach ($file in ($files + 'bin\core-bridge.jar' + 'bin\abolt-agent')) {

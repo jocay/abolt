@@ -2,9 +2,9 @@
 
 把闲置 Android 手机变成 AI 可以操作的工作设备。你在浏览器里用一块虚拟屏，外部 AI 客户端通过 MCP 在另一块屏查看画面、读控件、操作应用。你可以旁观 AI 的进度，接管它的屏幕处理一步，再交还给它。
 
-**小米 11 已完成 P2.1 至 P2.5 核心实测，最终保留 P2.5（`0.3.5-p2.5`）。** 双屏协作、网页只读实时旁观 AI 屏、人工求助与 `wait_for_handback` 自动续做、普通休眠可操作性一致、可选无人值守自动唤醒（`abolt unattended`）、静态页低延迟点击、`abolt doctor` 一键体检与网页故障区分均已验证通过。下一阶段为 P4 长期运行与双机交付，LG G8 仍待验证。
+**小米 11 已完成 P2.1 至 P2.5 及 P4 长期运行与运维能力核心实测，最终保留 P4（`0.4.0-p4`，`versionCode=10`）。** 双屏协作、网页只读实时旁观 AI 屏、`wait_for_handback` 自动续做、可选无人值守自动唤醒、升级迁移、1 MiB 日志轮转、崩溃退避与看门狗恢复、紧急停用与卸载清理、手机端 KernelSU Next 本地管理页（`module/webroot/`）及健康遥测采样均已验证通过。整夜过夜压测、实体按键手按复测、真实 Wi-Fi 断网与 LG G8（内核 4.14）仍待补测。
 
-[真机自主调试手册](./docs/device-debug.md) · [开发计划](./开发计划v2.md) · [项目进度与实测包](./docs/progress.md) · [验收表](./docs/progress.md#本轮验收表) · [已知问题](./docs/progress.md#已知问题)
+[安装与恢复手册](./docs/p4-operations-manual.md) · [真机自主调试手册](./docs/device-debug.md) · [开发计划](./开发计划v2.md) · [项目进度与实测包](./docs/progress.md) · [验收表](./docs/progress.md#本轮验收表) · [已知问题](./docs/progress.md#已知问题)
 
 ## 两块屏怎么用
 
@@ -23,7 +23,7 @@
 
 目标设备为小米 11（内核 5.4）和 LG G8（4.14），系统为 LineageOS 23.2（Android 16 / SDK 36）、arm64、主用户 0、KernelSU Next 3.4.0。
 
-1. **手机**用 KernelSU Next 安装 `abolt-p2.5.zip`，重启后确认主用户已解锁，若系统要求认证则在手机上完成；可在 Root 终端运行 `/data/adb/modules/abolt/bin/abolt doctor` 一键检查就绪状态。自行构建见[构建说明](./docs/p1-browser-control.md#构建与安装)。
+1. **手机**用 KernelSU Next 安装 `abolt-p4.zip`，重启后确认主用户已解锁，若系统要求认证则在手机上完成；可直接打开 KernelSU Next 模块 **WebUI** 进行图形化本地管理，或在 Root 终端运行 `/data/adb/modules/abolt/bin/abolt doctor` 一键检查就绪状态。完整安装、升级、过夜监测与恢复步骤见[P4 安装运维与恢复手册](./docs/p4-operations-manual.md)，自行构建见[构建说明](./docs/p1-browser-control.md#构建与安装)。
 2. **浏览器**按[监听与配对说明](./docs/p2-mcp.md#刷入和浏览器配对)连接。HTTPS 默认仅监听本机，需要局域网访问时显式指定手机 IPv4。默认使用一次性配对码，也可在手机 Root 终端执行 `/data/adb/modules/abolt/bin/abolt web-token set` 设置[网页固定密码](./docs/p2-mcp.md#网页固定密码)。
 3. **AI 客户端**按[双屏指南](./docs/p2.3-dual-screen.md#接入-ai)选择 HTTPS 直连，或在 Windows x64 通过 `abolt-mcp.exe` 接入本地 stdio。MCP 默认关闭，使用独立的 Bearer 令牌。已启用 MCP 的设备升级后，原令牌也能旁观人工屏，写操作仍以每屏归属为准。
 
@@ -39,7 +39,8 @@
 
 | 路径 | 职责与入口 |
 | --- | --- |
-| [module/](./module/) | KernelSU Next 模块、服务监督、配置与面板恢复 |
+| [module/](./module/) | KernelSU Next 模块、服务监督、日志轮转、升级迁移、卸载清理与[本地管理页](./module/webroot/) |
+| [scripts/soak-monitor.ps1](./scripts/soak-monitor.ps1) | Windows 端 ADB 长稳监测脚本（记录温度、内存、空闲编码、重启与恢复次数） |
 | [android/bridge/](./android/bridge/README.md) | Java 桥接、虚拟屏、画面采集、控件树和定向输入 |
 | [agent/](./agent/) | Go HTTPS 服务、配对、[MCP](./docs/p2-mcp.md)、每屏控制权和 WebRTC |
 | [agent/web/](./agent/web/) | 嵌入 Go 服务的浏览器控制台，无需单独部署。参见[画质与性能](./docs/p2.2-performance.md#画质与性能)和[延迟与诊断](./docs/p2.3-dual-screen.md#延迟与诊断) |
