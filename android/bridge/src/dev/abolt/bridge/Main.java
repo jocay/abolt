@@ -331,16 +331,18 @@ public final class Main {
                     // A bare workspace id is the original 720p30 request.
                     String id = input.readUTF();
                     VideoPipeline.Settings settings = VideoPipeline.Settings.DEFAULT;
-                    profiled = "video/3".equals(id);
+                    boolean v4 = "video/4".equals(id);
+                    profiled = v4 || "video/3".equals(id);
                     if (profiled || "video/2".equals(id)) {
                         id = input.readUTF();
                         settings = new VideoPipeline.Settings(input.readInt(), input.readInt(), input.readInt(),
                                 profiled ? input.readUTF() : "stable");
                     }
+                    boolean readOnly = v4 && input.readBoolean();
                     ws = bridge.workspace(id);
                     bridge.requireActionable(ws, false);
                     requireConnected(socket);
-                    video = ws.openLiveVideo(settings);
+                    video = ws.openLiveVideo(settings, readOnly);
                 } catch (Workspace.VideoConfigurationException e) {
                     System.err.println("abolt video configuration failed: " + message(e.getCause()));
                     writeReply(output, false, "video_config_failed".getBytes(StandardCharsets.UTF_8));
@@ -431,6 +433,7 @@ public final class Main {
         private final Method currentUser;
         private final Object tasks;
         private final Method getTasks;
+        private final Method removeTask;
         private final Method canLaunch;
         private final HandlerThread automationThread;
         private final TouchGuard touchGuard;
@@ -455,6 +458,7 @@ public final class Main {
             this.tasks = Class.forName("android.app.ActivityTaskManager").getMethod("getService").invoke(null);
             Class<?> taskManager = Class.forName("android.app.IActivityTaskManager");
             this.getTasks = taskManager.getMethod("getTasks", int.class, boolean.class, boolean.class, int.class);
+            this.removeTask = taskManager.getMethod("removeTask", int.class);
             this.canLaunch = taskManager.getMethod("isActivityStartAllowedOnDisplay",
                     int.class, Intent.class, String.class, int.class);
 
@@ -579,6 +583,19 @@ public final class Main {
 
         private List<?> runningTasks() throws Exception {
             return (List<?>) getTasks.invoke(tasks, 128, false, false, Display.INVALID_DISPLAY);
+        }
+
+        private void clearVisibleTasks(Workspace ws) throws Exception {
+            int target = ws.liveDisplay();
+            if (target <= Display.DEFAULT_DISPLAY) {
+                throw new IllegalStateException("Home requires a virtual display");
+            }
+            for (Object task : runningTasks()) {
+                if (taskDisplay(task) == target && (boolean) task.getClass().getField("isVisible").get(task)) {
+                    ActivityManager.RunningTaskInfo info = (ActivityManager.RunningTaskInfo) task;
+                    removeTask.invoke(tasks, info.taskId);
+                }
+            }
         }
 
         private String describeDisplay(int displayId) {
@@ -709,7 +726,8 @@ public final class Main {
                     Workspace ws = workspace(args[1]);
                     boolean readOnly = Boolean.parseBoolean(args[3]);
                     requireActionable(ws, !readOnly);
-                    UiAutomation ui = readOnly || !"image".equals(args[2]) ? automation() : null;
+                    UiAutomation ui = readOnly || !"image".equals(args[2]) || !"still".equals(ws.captureMode())
+                            ? automation() : null;
                     String top = ws.topActivity(runningTasks());
                     byte[] result = ws.observe(ui, args[2], top, readOnly);
                     requireActionable(ws, false);
@@ -729,7 +747,7 @@ public final class Main {
                     ws.act(ui, args[2], args[3], args[4], args[5], socket, () -> {
                         requireActionable(ws, false);
                         return ws.topActivity(runningTasks());
-                    });
+                    }, () -> clearVisibleTasks(ws));
                     return json(new JSONObject().put("applied", true));
                 }
                 case "ai-launch": {
@@ -984,7 +1002,7 @@ public final class Main {
         private JSONObject baseSystemStatus() throws Exception {
             Display primary = displays.getDisplay(Display.DEFAULT_DISPLAY);
             return new JSONObject()
-                    .put("bridge_version", "p2.4")
+                    .put("bridge_version", "p2.5")
                     .put("startup_black", startupPanel.state())
                     .put("unattended", unattended.status())
                     .put("lock_policy", allowSwipe ? "swipe" : "strict")

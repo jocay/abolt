@@ -120,7 +120,7 @@ func TestAuthFailureDoesNotRetry(t *testing.T) {
 }
 
 func TestToolClassification(t *testing.T) {
-	for _, name := range []string{"get_workspace", "get_diagnostics", "list_apps", "observe"} {
+	for _, name := range []string{"get_workspace", "get_diagnostics", "list_apps", "observe", "wait_for_handback"} {
 		if !isReadOnlyTool(name) {
 			t.Errorf("expected %s to be read-only", name)
 		}

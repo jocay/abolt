@@ -33,7 +33,47 @@ restore_command() {
   fi
 }
 
+doctor_config() {
+  [ ! -L "$CONFIG/$1" ] && [ -f "$CONFIG/$1" ] && cat "$CONFIG/$1" 2>/dev/null
+}
+
 case "${1:-}" in
+  doctor)
+    [ "$#" -eq 1 ] || { echo "Usage: abolt doctor" >&2; exit 2; }
+    echo "=== abolt doctor ==="
+    version=$(sed -n 's/^version=//p' "$BIN/../module.prop" 2>/dev/null)
+    code=$(sed -n 's/^versionCode=//p' "$BIN/../module.prop" 2>/dev/null)
+    printf 'module: version=%s versionCode=%s\n' "${version:-unknown}" "${code:-unknown}"
+    listen=$(doctor_config listen)
+    case "$listen" in ''|*[!0-9.]*) listen=127.0.0.1 ;; esac
+    printf 'listen: %s\n' "$listen"
+    startup=off
+    [ "$(doctor_config startup-black)" = 1 ] && startup=on
+    printf 'startup-black: %s\n' "$startup"
+
+    export CLASSPATH="$BIN/core-bridge.jar"
+    if ! unattended=$(restore_command /system/bin/app_process /system/bin dev.abolt.bridge.Main unattended status 2>/dev/null); then
+      case "$(doctor_config unattended)" in
+        1|1\ *) unattended="on (config)" ;;
+        *) unattended="off (config)" ;;
+      esac
+    fi
+    printf 'unattended: %s\n' "$unattended"
+    if ! policy=$(restore_command /system/bin/app_process /system/bin dev.abolt.bridge.Main lock-policy 2>/dev/null); then
+      case "$(doctor_config lock-policy)" in
+        swipe) policy="swipe (config)" ;;
+        *) policy="strict (config)" ;;
+      esac
+    fi
+    printf 'lock-policy: %s\n' "$policy"
+
+    mcp=$(restore_command "$BIN/abolt-agent" mcp-status 2>/dev/null) || mcp="agent unreachable"
+    printf 'mcp: %s\n' "$mcp"
+    web=$(restore_command "$BIN/abolt-agent" web-token status 2>/dev/null) || web="agent unreachable"
+    printf 'web-token: %s\n' "$web"
+    bridge=$(restore_command /system/bin/app_process /system/bin dev.abolt.bridge.Main status 2>/dev/null) || bridge=unreachable
+    printf 'bridge: %s\n' "$bridge"
+    ;;
   unattended)
     [ "$#" -le 3 ] || { echo "Usage: abolt unattended [on [IDLE_SECONDS]|off|status]" >&2; exit 2; }
     case "${2:-status}" in
@@ -214,7 +254,7 @@ case "${1:-}" in
   *)
     echo "Startup panel setting: abolt startup-black [on|off|status]" >&2
     echo "Unattended mode: abolt unattended [on [IDLE_SECONDS]|off|status]" >&2
-    echo "Usage: abolt {listen [PHONE_LAN_IPV4]|pair|unpair|web-token set|generate|status|off|lock-policy [strict|swipe]|unattended [on [SECONDS]|off|status]|mcp-token|mcp-revoke|mcp-status|mcp-cert|web-start|web-stop|web-restart|status [WS]|apps|launch [WS] PKG/ACT|frame [WS]|controls [WS]|tap [WS] X Y|back [WS]|mode [WS] still|video|video-sample [WS] [MS]|touch-guard on|off|status|panel-off SECONDS|panel-restore}" >&2
+    echo "Usage: abolt {doctor|listen [PHONE_LAN_IPV4]|pair|unpair|web-token set|generate|status|off|lock-policy [strict|swipe]|unattended [on [SECONDS]|off|status]|mcp-token|mcp-revoke|mcp-status|mcp-cert|web-start|web-stop|web-restart|status [WS]|apps|launch [WS] PKG/ACT|frame [WS]|controls [WS]|tap [WS] X Y|back [WS]|mode [WS] still|video|video-sample [WS] [MS]|touch-guard on|off|status|panel-off SECONDS|panel-restore}" >&2
     exit 2
     ;;
 esac

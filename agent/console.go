@@ -293,7 +293,8 @@ type streamRef struct { Tab string `json:"tab"`; ID string `json:"stream_id"` }
 
 func (s *console) owns(ref streamRef) bool {
 	return s.stream != nil && s.stream.streamRef == ref && !s.stream.closed.Load() &&
-		s.mayStream(s.stream.workspace, s.stream.revision) && time.Now().Before(s.stream.expires)
+		s.mayStream(s.stream.workspace, s.stream.revision) &&
+		s.stream.readOnly == !s.screen(s.stream.workspace).manual && time.Now().Before(s.stream.expires)
 }
 
 func (s *console) lease(w http.ResponseWriter, r *http.Request) {
@@ -358,7 +359,14 @@ func (s *console) expireStreams(ctx context.Context) {
 	}
 }
 
-func (s *console) close() { s.mu.Lock(); defer s.mu.Unlock(); s.cancelOfferLocked(); s.stopStreamLocked() }
+func (s *console) close() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.screens.ai.notifyLocked()
+	s.screens.human.notifyLocked()
+	s.cancelOfferLocked()
+	s.stopStreamLocked()
+}
 func (s *console) stopStreamLocked() {
 	if s.stream != nil { s.stream.close(); s.stream = nil }
 }
@@ -449,6 +457,11 @@ func (s *console) control(w http.ResponseWriter, r *http.Request) {
 	if !s.owns(req.streamRef) || s.stream.workspace != req.Workspace {
 		s.mu.Unlock()
 		writeError(w,409,"Connect to this workspace to control it"); return
+	}
+	if s.stream.readOnly {
+		s.mu.Unlock()
+		writeError(w, 409, "Read-only stream; take over this screen to control it")
+		return
 	}
 	activeStream := s.stream
 	var args []string

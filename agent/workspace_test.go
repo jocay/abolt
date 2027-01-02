@@ -68,7 +68,7 @@ func TestOwnershipAndCredentialPersistence(t *testing.T) {
 func TestManualOwnershipFences(t *testing.T) {
 	s := &console{screens: &workspaces{ai: workspaceState{revision: 1, snapshot: "first"}, human: workspaceState{revision: 1, manual: true}}}
 	a := &s.screens.ai
-	if s.mayStream("ai", 1) || !s.mayStream("human", 1) || s.mayStream("human", 0) {
+	if !s.mayStream("ai", 1) || !s.mayStream("human", 1) || s.mayStream("human", 0) {
 		t.Fatal("wrong default access")
 	}
 	if s.consumeSnapshot("ai", "first") != nil || !errors.Is(s.consumeSnapshot("ai", "first"), errStale) {
@@ -156,7 +156,7 @@ func TestMCPTransportAndScope(t *testing.T) {
 		names = append(names, tool.Name)
 	}
 	slices.Sort(names)
-	if !slices.Equal(names, []string{"act_on_control", "get_diagnostics", "get_workspace", "inject_gesture", "launch_app", "list_apps", "observe", "request_help"}) {
+	if !slices.Equal(names, []string{"act_on_control", "get_diagnostics", "get_workspace", "inject_gesture", "launch_app", "list_apps", "observe", "request_help", "wait_for_handback"}) {
 		t.Fatalf("unexpected MCP surface: %v", names)
 	}
 	s.screens.ai.manual = true

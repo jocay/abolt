@@ -120,7 +120,7 @@ func (p *stream) diagnostics() map[string]any {
 	m := &p.metrics
 	out := map[string]any{
 		"geometry_id": p.source.ID, "connected": p.connected.Load(), "latency": p.settings.Latency,
-		"bridge_queue": m.bridgeQueue.snapshot(),
+		"read_only": p.readOnly, "bridge_queue": m.bridgeQueue.snapshot(),
 		"packetize": m.packetize.snapshot(), "send": m.send.snapshot(), "input": m.input.snapshot(),
 		"input_queue": m.waiting.snapshot(), "congested": m.congested(time.Now()),
 		"input_connections": p.input.connections.Load(), "confirmed": p.input.confirmed.Load(),

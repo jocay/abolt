@@ -65,6 +65,7 @@ type stream struct {
 	streamRef
 	workspace string
 	revision uint64
+	readOnly bool
 	pc *webrtc.PeerConnection
 	track *webrtc.TrackLocalStaticRTP
 	source *videoSource
@@ -133,6 +134,7 @@ func (s *console) offer(w http.ResponseWriter, r *http.Request) {
 		writeError(w,409,"Another tab is controlling the phone; close it first")
 		return
 	}
+	readOnly := !s.screen(req.Workspace).manual
 	s.cancelOfferLocked()
 	s.stopStreamLocked()
 	s.pending = ticket
@@ -147,14 +149,19 @@ func (s *console) offer(w http.ResponseWriter, r *http.Request) {
 	pc, err := s.newVideoPeer(codec)
 	if err != nil { writeError(w,503,"Could not create WebRTC connection"); return }
 	live, stop := context.WithCancel(s.ctx)
-	p := &stream{streamRef:req.streamRef, settings:video, workspace:req.Workspace, revision:req.Revision, pc:pc, ctx:live, cancel:stop, connectedCh:make(chan struct{}, 1)}
+	p := &stream{streamRef: req.streamRef, settings: video, workspace: req.Workspace, revision: req.Revision,
+		readOnly: readOnly, pc: pc, ctx: live, cancel: stop, connectedCh: make(chan struct{}, 1)}
 	committed := false
 	defer func() { if !committed { p.close() } }()
 	p.track, err = webrtc.NewTrackLocalStaticRTP(codec, "screen", req.Workspace)
 	if err != nil { writeError(w,503,"Could not create H.264 track"); return }
 	sender, err := pc.AddTrack(p.track)
 	if err != nil { writeError(w,503,"Could not attach H.264 track"); return }
-	s.acceptInput(p)
+	if p.readOnly {
+		pc.OnDataChannel(func(dc *webrtc.DataChannel) { go dc.Close() })
+	} else {
+		s.acceptInput(p)
+	}
 	if err := pc.SetRemoteDescription(webrtc.SessionDescription{Type:webrtc.SDPTypeOffer, SDP:req.SDP}); err != nil {
 		writeError(w,400,"Invalid WebRTC offer"); return
 	}
@@ -174,7 +181,7 @@ func (s *console) offer(w http.ResponseWriter, r *http.Request) {
 	a.webOps.Lock()
 	defer a.webOps.Unlock()
 	if ctx.Err() != nil { writeError(w,409,"Workspace ownership changed"); return }
-	p.source, err = s.bridge.video(ctx, p.workspace, video)
+	p.source, err = s.bridge.video(ctx, p.workspace, video, p.readOnly)
 	if err != nil {
 		if errors.Is(err, bridgeRejection("video_config_failed")) {
 			writeError(w,422,"Video configuration failed"); return
@@ -211,11 +218,19 @@ func (s *console) offer(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 	go p.sendVideo(s.bridge, video.FPS)
 	go p.readFeedback(s.bridge, sender, video.Bitrate, req.Adaptive)
-	writeJSON(w,200,struct {
-		Answer *webrtc.SessionDescription `json:"answer"`
-		Video videoSettings `json:"video"`
+	actualVideo := video
+	if p.readOnly {
+		actualVideo.Size = min(p.source.Width, p.source.Height)
+		if !actualVideo.valid() {
+			actualVideo.Size = video.Size
+		}
+	}
+	writeJSON(w, 200, struct {
+		Answer   *webrtc.SessionDescription `json:"answer"`
+		Video    videoSettings              `json:"video"`
+		ReadOnly bool                       `json:"read_only"`
 		geometry
-	}{local,video,p.source.geometry})
+	}{local, actualVideo, p.readOnly, p.source.geometry})
 }
 
 func videoOffer(sdp string) bool {
@@ -300,7 +315,7 @@ func (s *console) applyInput(p *stream, event inputEvent, queuedAt time.Time) st
 	lock.Lock()
 	defer lock.Unlock()
 	s.mu.Lock()
-	valid := s.stream == p && s.owns(p.streamRef) && s.token != "" && time.Now().Before(s.tokenExpiry)
+	valid := !p.readOnly && s.stream == p && s.owns(p.streamRef) && s.token != "" && time.Now().Before(s.tokenExpiry)
 	s.mu.Unlock()
 	if !valid || !p.connected.Load() { return "Stream ended; reconnect to continue" }
 	p.metrics.waiting.add(time.Since(queuedAt))

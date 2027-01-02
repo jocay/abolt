@@ -1,6 +1,6 @@
 # abolt 开发进度
 
-**2027-01-01 · 小米 11 已完成 P2.4（`0.3.4-p2.4`）全部核心真机实测并保留 P2.4。** 普通休眠状态一致性、无人值守模式自动唤醒与空闲释放、静态页间隔点击延迟和重连首帧优化、AI 跨 `web-restart` 自动退避重连及网页端浏览器离线/休眠故障区分均已通过真机验证。下一阶段为 [P2.5 让 AI 完成整条任务](../开发计划v2.md#p25-让-ai-完成整条任务)，LG G8 仍待补测。参见 [P2.4 说明](./p2.4-unattended-stability.md)。
+**2027-01-02 · 小米 11 已完成 P2.5（`0.3.5-p2.5`）全部核心真机实测并保留 P2.5。** 网页只读实时 WebRTC 旁观 AI 屏（含防写入隔离与 PNG 回退）、9 个 MCP 工具（新增 `wait_for_handback` 与增强 `request_help`）、AI 写操作 `frame_changed` 核对、虚拟屏 `home` 键、`abolt doctor` 一键就绪总览及跨 `web-restart` 自动恢复均已通过真机端到端验收。下一阶段为 [P4 长期运行与双机交付](../开发计划v2.md#p3-与-p4--兼容性和交付)，LG G8 仍待补测。参见 [P2.5 说明](./p2.5-live-watch-handback.md)。
 
 [本轮验收表](#本轮验收表) · [性能记录](#性能记录) · [已知问题](#已知问题) · [真机自主调试手册](./device-debug.md) · [双屏接入指南](./p2.3-dual-screen.md)
 
@@ -16,10 +16,11 @@
 | [P2.2](./p2.2-performance.md) | 启动黑屏、持久输入、动态码率、WebCodecs | 两个构建分项通过，实体按键待复测 | 待测 |
 | [P2.3](./p2.3-dual-screen.md) | 双向旁观、按屏交接、八个 MCP 工具、Windows 客户端、三档延迟 | 协作通过，休眠失败，性能和提示待优化 | 待测 |
 | [P2.4](./p2.4-unattended-stability.md) | 无人值守模式、统一可操作判定、静态页 RTP/首帧优化、AI 退避恢复与错误区分 | **核心全部通过**（休眠一致、无人值守、点击延迟、离线提示、重连） | 待测 |
+| [P2.5](./p2.5-live-watch-handback.md) | 网页只读实时旁观 AI 屏、`wait_for_handback` 交还闭环、`home` 键、操作核对与 `abolt doctor` | **核心全部通过**（只读直播 76 帧、42→43 交还 261ms 唤醒、`home` 清屏、重启恢复） | 待测 |
 
-**实测环境**　2027-01-01 09:47 至 10:14（UTC+8），小米 11 `M2011K2C` / `venus`，LineageOS `23.2-20261111-NIGHTLY-venus`，SDK 36，内核 `5.4.302-qgki-g7ede20c8692e`，主用户 0，KernelSU Next。电脑为 Windows，本机 Node.js 命令行版本为 24.22.1。自动化使用 Playwright Core 1.56.1 和独立的无头 Chrome 159.0.8154.113。手机已由用户移除锁屏凭据，测试经局域网 ADB、HTTPS、WebRTC 与 MCP 完成。
+**实测环境**　2027-01-02（UTC+8），小米 11 `M2011K2C` / `venus`，LineageOS `23.2-20261111-NIGHTLY-venus`，SDK 36，内核 `5.4.302-qgki-g7ede20c8692e`，主用户 0，KernelSU Next。电脑为 Windows，本机 Node.js 命令行版本为 24.22.1。自动化使用 Playwright Core 1.56.1、独立无头 Chrome 159.0.8154.113 与 `abolt-mcp.exe`。手机已由用户移除锁屏凭据，测试经局域网 ADB、HTTPS、WebRTC 与 MCP 完成。
 
-**收尾现场**　手机运行 `0.3.4-p2.4`（`versionCode=8`），监听地址 `192.168.2.11:8443`，`human` 归人工、`ai` 归 AI，两屏空闲且均为 `still`。测试配对和令牌已撤销，网页固定密码、MCP、无人值守（`unattended`）与启动黑屏均关闭。`lock-policy=strict`，实体触控已启用，唤醒锁已释放（`wake_lease_held=false`、`panel_wake_held=false`），手机回到普通休眠。下次调试以实时查询为准。
+**收尾现场**　手机运行 `0.3.5-p2.5`（`versionCode=9`），监听地址 `192.168.2.11:8443`，`human` 归人工、`ai` 归 AI，两屏空闲且均为 `still`。测试配对和令牌已撤销，网页固定密码、MCP、无人值守（`unattended`）与启动黑屏均关闭。`lock-policy=strict`，实体触控已启用，唤醒锁已释放（`wake_lease_held=false`、`panel_wake_held=false`），手机回到普通休眠。下次调试以实时查询为准。
 
 ## 候选构建
 
@@ -32,8 +33,10 @@
 | `p2.2-20270101-071402-d87f33be` | `abolt-p2.2.zip` · 更新恢复逻辑后的构建 | 4,880,484 | `cb113fc2edaea69014326f9af43ee3ac526c50fe05a2a80bdea5d0d57983f420` |
 | `p2.3-20270101-081509-9d57a468` | `abolt-p2.3.zip` · 最终在机版本 | 4,917,158 | `b128d22b404844f2ec2b480e7553e0245772ed5c387e8563533cf319b607d598` |
 | `p2.3-20270101-081509-9d57a468` | `abolt-mcp.exe` · Windows x64 本地 stdio 客户端 | 9,238,528 | `97ec35f65c4354594a3a4cba033b23efa27b0989f277b10e3763b4950da3a6ad` |
-| `p2.4-20270101-112248-83c8b8f4` | `abolt-p2.4.zip` · P2.4 最终在机验收版本 | 4,812,089 | `39788725099851f472a4dcf8fb5088211a0af3214708d4f020eca4980a2209b0` |
+| `p2.4-20270101-112248-83c8b8f4` | `abolt-p2.4.zip` · P2.4 验收版本 | 4,812,089 | `39788725099851f472a4dcf8fb5088211a0af3214708d4f020eca4980a2209b0` |
 | `p2.4-20270101-112248-83c8b8f4` | `abolt-mcp.exe` · P2.4 Windows x64 客户端（带退避重连） | 9,250,304 | `bc19792bdcba90de93d35149eb5e9a05a593854992a87ce3f5e1b7b66e3c880c` |
+| `p2.5-20270102-140341-ed20bc7d` | `abolt-p2.5.zip` · P2.5 最终在机验收版本 | 4,821,914 | `246c4aaa4dbb87d4077acfed5984b9889f38d555930a9a90c5e8030c976ed6a7` |
+| `p2.5-20270102-140341-ed20bc7d` | `abolt-mcp.exe` · P2.5 Windows x64 客户端（9 工具 + 75s 等待超时） | 9,250,304 | `681145dd8f9110886c3a0f86d41c80b0b828c0ab8d3c60f4bd78f222c4c96141` |
 
 P2.3 两项哈希与同目录 `SHA256SUMS.txt` 一致。ZIP 内共 8 项，含 `core-bridge.jar`（55,064 字节）、`abolt-agent`（12,452,000 字节）及 6 个与源码一致的 LF 脚本和配置文件。Windows 客户端单独存放。
 
@@ -52,6 +55,9 @@ P2.3 两项哈希与同目录 `SHA256SUMS.txt` 一致。ZIP 内共 8 项，含 `
 | 09 普通系统休眠 | **通过（P2.4 已修复）** | P2.4 在 `unattended=off` 普通休眠下，`get_workspace` 与 `get_diagnostics` 一致返回 `can_act=false` / `device_asleep`；旧快照动作返回 `stale_snapshot`，`observe` 与 `launch_app` 均被 `device_asleep` 拒绝且不发可写快照 |
 | 10 无人值守模式 | **通过（P2.4 新增）** | 网页关闭、普通休眠下开启 `abolt unattended on 35`：`get_diagnostics` 保持只读不唤醒并提示待命；`get_workspace` 自动唤醒手机，AI 完成 `18 + 24 = 42`；空闲 39 秒后自动释放唤醒锁（`wake_lease_held=false`），`observe` 直唤与 `unattended off` 立即释放通过，实体触控全程正常；限时黑屏（`panel-off 12`）下两接口均返回 `can_act=true` 并正常观察与恢复 |
 | 11 断网区分与 AI 恢复 | **通过（P2.4 新增）** | 浏览器离线 10 秒准确显示「浏览器离线」，不再误报桥接故障，同刻独立 `-doctor` 确认 `bridge_reachable=true`，恢复联网后原设置页与分工保留；手机休眠准确显示「手机已休眠」；`abolt-mcp.exe` 跨越 `abolt web-restart` 自动退避重连，保留原分工并拒绝重启前旧快照；横竖屏往返（1280×720 ↔ 720×1280）与 WebCodecs 原生回退正常 |
+| 12 网页只读实时旁观 AI 屏 | **通过（P2.5 新增）** | 浏览器切到 `ai` 屏自动建立只读 WebRTC（`实时旁观 · WebRTC`、`720 × 1280 · ai · 只读`、`live_read_only=true`、`capture_mode="video"`）；越权调用 `/api/control` 被 `409` 拒绝；直播期间 AI 调用 `observe(mode="both")`（返回 58,302 字节 PNG 与控件）完成 `18 + 24 = 42`（每次点击 `frame_changed=true`），浏览器流畅播放 76 帧实时视频 |
+| 13 求助与 `wait_for_handback` 续做 | **通过（P2.5 新增）** | `request_help` 返回 `web_console_url="https://192.168.2.11:8443"` 与协助状态；`wait_for_handback(2s)` 正确超时返回 `awaiting_takeover`；并发挂起 `wait_for_handback(30s)` 不阻塞网页接管；人工改为 `18 + 25 =` 并交还后 `wait_for_handback` 在 **261 ms** 内唤醒，网页自动恢复只读 WebRTC，AI 重新观察直接读出 `43` |
+| 14 虚拟屏 `home` 与 `abolt doctor` | **通过（P2.5 新增）** | `inject_gesture(key="home")` 清理 `ai` 屏前台计算器（`visible_top_activity: null`、`frame_changed: true`），`human` 屏系统设置不受影响；`abolt doctor` 准确汇报版本、配置与桥接 JSON 且零秘钥泄露；跨 `web-restart` 自动重连、保留分工与旧快照拒登通过 |
 
 ## 性能记录
 

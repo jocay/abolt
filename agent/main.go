@@ -168,11 +168,11 @@ func serve(dir, keyFile string) error {
 	go s.expireStreams(ctx)
 	server := &http.Server{
 		Handler: s.routes(), TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}},
-		ReadHeaderTimeout: 4*time.Second, ReadTimeout: 8*time.Second, WriteTimeout: 22*time.Second,
+		ReadHeaderTimeout: 4*time.Second, ReadTimeout: 8*time.Second, WriteTimeout: 75*time.Second,
 		IdleTimeout: 35*time.Second, MaxHeaderBytes: 16<<10,
 	}
 	go func() { <-ctx.Done(); _ = server.Close(); _ = local.Close(); s.close() }()
-	log.Printf("P2.4 listening at https://%s", address)
+	log.Printf("P2.5 listening at https://%s", address)
 	err = server.ServeTLS(ln, "", "")
 	s.close()
 	if errors.Is(err, http.ErrServerClosed) { return nil }

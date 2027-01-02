@@ -108,7 +108,7 @@ func (b bridge) observe(ctx context.Context, ws, mode string, readOnly bool) ([]
 	if json.Unmarshal(meta, &obs) != nil || obs.Workspace != ws || obs.ReadOnly != readOnly || (obs.Snapshot == "") != readOnly || obs.ID == "" {
 		return nil, "", nil, bad
 	}
-	if mode == "controls" || (mode == "both" && readOnly && obs.ImageError != "") {
+	if mode == "controls" || (mode == "both" && obs.ImageError != "") {
 		if len(png) != 0 { return nil, "", nil, bad }
 	} else if len(png) < 24 || !bytes.HasPrefix(png, []byte("\x89PNG\r\n\x1a\n")) ||
 		int(binary.BigEndian.Uint32(png[16:20])) != obs.Width || int(binary.BigEndian.Uint32(png[20:24])) != obs.Height {
@@ -134,15 +134,19 @@ type videoSource struct {
 	geometry
 }
 
-func (b bridge) video(ctx context.Context, ws string, video videoSettings) (*videoSource, error) {
+func (b bridge) video(ctx context.Context, ws string, video videoSettings, readOnly bool) (*videoSource, error) {
 	var request bytes.Buffer
 	request.Write(b.key)
-	// Always use video/3 so every latency profile (including stable) reports per-frame bridge queue timing.
-	if err := writeJavaUTF(&request, "video/3"); err != nil { return nil, err }
+	if err := writeJavaUTF(&request, "video/4"); err != nil { return nil, err }
 	if err := writeJavaUTF(&request, ws); err != nil { return nil, err }
 	fields := [3]int32{int32(video.Size), int32(video.FPS), int32(video.Bitrate)}
 	if err := binary.Write(&request, binary.BigEndian, fields); err != nil { return nil, err }
 	if err := writeJavaUTF(&request, video.Latency); err != nil { return nil, err }
+	if readOnly {
+		request.WriteByte(1)
+	} else {
+		request.WriteByte(0)
+	}
 	conn, err := b.open(ctx, "video")
 	if err != nil { return nil, err }
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
@@ -153,8 +157,13 @@ func (b bridge) video(ctx context.Context, ws string, video videoSettings) (*vid
 	reply, err := readReply(source.reader)
 	if err != nil { return fail(err) }
 	if err := json.Unmarshal(reply, &source.geometry); err != nil { return fail(err) }
-	short, long := video.Size, video.Size*16/9
-	if source.ID == "" || !((source.Width == short && source.Height == long) || (source.Width == long && source.Height == short)) {
+	short, long := min(source.Width, source.Height), max(source.Width, source.Height)
+	valid := short == video.Size && long == video.Size*16/9
+	if readOnly {
+		// Spectators follow the existing display without resizing it.
+		valid = short > 0 && long <= 1920
+	}
+	if source.ID == "" || !valid {
 		return fail(errors.New("bridge returned invalid geometry"))
 	}
 	return source, nil

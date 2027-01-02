@@ -43,6 +43,9 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
+@FunctionalInterface
+interface HomeAction { void run() throws Exception; }
+
 /**
  * Owns one persistent VirtualDisplay ("human" or "ai") and manages its mutually-exclusive
  * capture pipeline ("still" lossless ImageReader vs "video" H.264 MediaCodec Surface).
@@ -77,6 +80,7 @@ final class Workspace implements AutoCloseable {
     private String captureMode = "still";
     private VideoPipeline video;
     private Object liveOwner;
+    private boolean liveReadOnly;
     private long lastModeSwitchMs = -1;
     private long lastFirstFrameAfterSwitchMs = -1;
 
@@ -437,10 +441,13 @@ final class Workspace implements AutoCloseable {
             packets.close();
             synchronized (modeLock) {
                 if (liveOwner != owner) return;
-                endInput();
+                if (!liveReadOnly) endInput();
                 try { switchMode("still"); } catch (Exception e) {
                     System.err.printf("abolt video[%s] cleanup failed: %s%n", workspaceId, e.getMessage());
-                } finally { liveOwner = null; }
+                } finally {
+                    liveOwner = null;
+                    liveReadOnly = false;
+                }
             }
         }
     }
@@ -450,32 +457,51 @@ final class Workspace implements AutoCloseable {
     }
 
     LiveVideo openLiveVideo(VideoPipeline.Settings next) throws Exception {
+        return openLiveVideo(next, false);
+    }
+
+    LiveVideo openLiveVideo(VideoPipeline.Settings next, boolean readOnly) throws Exception {
         synchronized (modeLock) {
             if (liveOwner != null) throw new IOException("Workspace already has a browser stream");
-            snapshot.set(null);
+            if (!readOnly) snapshot.set(null);
             Object owner = new Object();
             VideoPipeline.Settings previous = settings;
+            VideoPipeline.Settings effective = next;
             boolean swap = naturalWidth > naturalHeight;
             try {
-                if (video != null && !next.equals(previous)) switchMode("still");
-                resizeDisplay(next, swap, ResizeIntent.QUALITY);
+                if (readOnly) {
+                    // A spectator follows the current display without invalidating AI snapshots.
+                    syncGeometry();
+                    int currentShort = Math.min(surfaceGeometry.width, surfaceGeometry.height);
+                    if (currentShort != 540 && currentShort != 720 && currentShort != 1080) {
+                        currentShort = previous.size();
+                    }
+                    effective = new VideoPipeline.Settings(currentShort, next.fps(), next.bitrate(), next.latency());
+                }
+                if (video != null && !effective.equals(previous)) switchMode("still");
+                if (readOnly) {
+                    settings = effective;
+                } else {
+                    resizeDisplay(next, swap, ResizeIntent.QUALITY);
+                }
                 switchMode("video");
-                // A delayed event from a closed stream must not match a new
-                // owner, even when there was no change in resolution.
-                generation++;
+                // Delayed input from a closed stream must not match a new writable owner.
+                if (!readOnly) generation++;
                 LiveVideo live = new LiveVideo(owner, video, video.openLiveReader());
                 liveOwner = owner;
-                synchronized (inputLock) { inputGeometry = live.geometryId; }
+                liveReadOnly = readOnly;
+                if (!readOnly) {
+                    synchronized (inputLock) { inputGeometry = live.geometryId; }
+                }
                 return live;
             } catch (Exception e) {
                 try { switchMode("still"); } catch (Exception ignored) { }
-                if (next.size() != previous.size()) {
+                if (!readOnly && next.size() != previous.size()) {
                     restoreDisplay(previous, swap, e);
                 } else {
-                    // A bitrate/FPS-only failure never needs a display resize.
                     settings = previous;
                 }
-                if (!next.equals(VideoPipeline.Settings.DEFAULT)) {
+                if (!effective.equals(VideoPipeline.Settings.DEFAULT)) {
                     throw new VideoConfigurationException(e);
                 }
                 throw e;
@@ -485,16 +511,22 @@ final class Workspace implements AutoCloseable {
 
     void requireLive(String expected) {
         synchronized (modeLock) {
-            if (liveOwner == null || video == null || !geometryToken().equals(expected)
-                    || !surfaceGeometry.equals(geometry())) {
-                throw new IllegalStateException("Video geometry changed; wait for a new frame");
-            }
+            if (liveReadOnly) throw new IllegalStateException("Workspace video is read-only");
+            requireLiveStream(expected);
+        }
+    }
+
+    // Called under modeLock for both writable and read-only streams.
+    private void requireLiveStream(String expected) {
+        if (liveOwner == null || video == null || !geometryToken().equals(expected)
+                || !surfaceGeometry.equals(geometry())) {
+            throw new IllegalStateException("Video geometry changed; wait for a new frame");
         }
     }
 
     boolean setVideoBitrate(String expected, int bps) throws IOException {
         synchronized (modeLock) {
-            requireLive(expected);
+            requireLiveStream(expected);
             return video.setTargetBitrate(bps);
         }
     }
@@ -646,20 +678,21 @@ final class Workspace implements AutoCloseable {
             snapshot.set(null);
             endInput();
             liveOwner = null;
+            liveReadOnly = false;
             generation++;
             switchMode("still");
         }
     }
 
-    private void requireStill() throws Exception {
+    private void requireAIWritable() throws Exception {
         liveDisplay();
-        if (liveOwner != null || !"still".equals(captureMode)) throw new IOException("display_busy");
+        if (liveOwner != null && !liveReadOnly) throw new IOException("display_busy");
         syncGeometry();
     }
 
     void prepareLaunch() throws Exception {
         synchronized (modeLock) {
-            requireStill();
+            requireAIWritable();
             snapshot.set(null);
         }
     }
@@ -723,7 +756,7 @@ final class Workspace implements AutoCloseable {
         int target = liveDisplay();
         synchronized (modeLock) {
             if (!readOnly) {
-                requireStill();
+                requireAIWritable();
                 snapshot.set(null);
             }
             token = geometryToken();
@@ -738,7 +771,7 @@ final class Workspace implements AutoCloseable {
             try {
                 image = streaming ? spectatorFrame(ui, target, size) : frame();
             } catch (IOException e) {
-                if (!readOnly || !"both".equals(mode)) throw e;
+                if (!"both".equals(mode)) throw e;
                 data.put("image_error", "image_unavailable");
             }
         }
@@ -747,7 +780,7 @@ final class Workspace implements AutoCloseable {
                 throw new IOException("stale_snapshot");
             }
             if (!readOnly) {
-                requireStill();
+                requireAIWritable();
                 String id = UUID.randomUUID().toString();
                 data.put("snapshot_id", id).put("valid_for_ms", SNAPSHOT_TTL);
                 snapshot.set(new Snapshot(id, token, top, SystemClock.elapsedRealtime() + SNAPSHOT_TTL, refs));
@@ -777,9 +810,9 @@ final class Workspace implements AutoCloseable {
     }
 
     void act(UiAutomation ui, String id, String action, String arg, String text,
-             LocalSocket socket, Callable<String> top) throws Exception {
+             LocalSocket socket, Callable<String> top, HomeAction onHome) throws Exception {
         synchronized (modeLock) {
-            requireStill();
+            requireAIWritable();
             Snapshot seen = snapshot.getAndSet(null);
             if (seen == null || !seen.id.equals(id)) throw new IOException("stale_snapshot");
             if (ui != null) {
@@ -812,14 +845,18 @@ final class Workspace implements AutoCloseable {
                 return;
             }
             verifySnapshot(seen, socket, top);
-            // Grant a still-mode input generation only for this single RPC.
+            // Grant AI input only for this single RPC.
             synchronized (inputLock) { inputGeometry = seen.geometry; }
             try {
                 if ("key".equals(action)) {
-                    if (!List.of("back","enter","delete","tab","left","right","up","down").contains(arg)) {
+                    if (!List.of("back","enter","delete","tab","left","right","up","down","home").contains(arg)) {
                         throw new IOException("Invalid gesture key");
                     }
-                    key(arg, 0, seen.geometry);
+                    if ("home".equals(arg)) {
+                        onHome.run();
+                    } else {
+                        key(arg, 0, seen.geometry);
+                    }
                 } else {
                     String[] p = arg.split(",", -1);
                     boolean swipe = "swipe".equals(action);
@@ -1122,6 +1159,7 @@ final class Workspace implements AutoCloseable {
             result.put("width", size.width).put("height", size.height).put("dpi", settings.dpi())
                     .put("rotation", size.rotation)
                     .put("capture_mode", captureMode)
+                    .put("live_read_only", liveOwner != null && liveReadOnly)
                     .put("geometry_id", size.equals(surfaceGeometry) ? geometryToken() : JSONObject.NULL)
                     .put("last_mode_switch_ms", lastModeSwitchMs < 0 ? JSONObject.NULL : lastModeSwitchMs)
                     .put("last_first_frame_ms",

@@ -34,6 +34,7 @@ type workspaceState struct {
 	help              string
 	manual, switching bool
 	revision          uint64
+	handbackCh        chan struct{}
 	hold              *os.File
 	cancel            context.CancelFunc
 	snapshot          string
@@ -41,6 +42,21 @@ type workspaceState struct {
 	nextPreview       time.Time
 	reservedTab       string
 	reservedUntil     time.Time
+}
+
+// Call under console.mu so checking ownership and subscribing are atomic.
+func (a *workspaceState) signalLocked() <-chan struct{} {
+	if a.handbackCh == nil {
+		a.handbackCh = make(chan struct{})
+	}
+	return a.handbackCh
+}
+
+func (a *workspaceState) notifyLocked() {
+	if a.handbackCh != nil {
+		close(a.handbackCh)
+		a.handbackCh = make(chan struct{})
+	}
 }
 
 type ownership struct {
@@ -186,6 +202,8 @@ func (s *console) manageMCP(w io.Writer, command string) {
 		a.ai.invalidate()
 		a.human.invalidate()
 		a.digest = nil
+		a.ai.notifyLocked()
+		a.human.notifyLocked()
 		if err := storeState(a.credential, digest); err != nil {
 			fmt.Fprintln(w, "error: MCP disabled in memory, could not persist change. Retry before restarting.")
 			log.Printf("audit actor=root action=%s result=storage_error", command)
@@ -215,7 +233,7 @@ func auditWeb(ws string, event inputEvent, err error) {
 
 func (s *console) mayStream(ws string, revision uint64) bool {
 	a := s.screen(ws)
-	return a != nil && a.manual && !a.switching && a.revision == revision
+	return a != nil && !a.switching && a.revision == revision
 }
 
 func (s *console) otherTab(tab, ws string) bool {
@@ -309,6 +327,7 @@ func (s *console) changeOwner(w http.ResponseWriter, r *http.Request) {
 	if !a.manual {
 		a.help = ""
 	}
+	a.notifyLocked()
 	if !a.manual || !s.authorized(r) {
 		a.reservedTab = ""
 	} else {

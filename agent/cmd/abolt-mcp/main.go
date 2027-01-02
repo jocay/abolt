@@ -24,7 +24,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-const clientVersion = "0.3.4-p2.4"
+const clientVersion = "0.3.5-p2.5"
 
 var defaultBackoff = []time.Duration{
 	400 * time.Millisecond,
@@ -45,7 +45,7 @@ func (a authenticated) RoundTrip(r *http.Request) (*http.Response, error) {
 
 func isReadOnlyTool(name string) bool {
 	switch name {
-	case "get_workspace", "get_diagnostics", "list_apps", "observe":
+	case "get_workspace", "get_diagnostics", "list_apps", "observe", "wait_for_handback":
 		return true
 	default:
 		return false
@@ -255,7 +255,7 @@ func phoneTransport() (*mcp.StreamableClientTransport, error) {
 		return nil, errors.New("invalid phone certificate")
 	}
 	client := &http.Client{
-		Timeout:       25 * time.Second,
+		Timeout:       75 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		Transport: authenticated{&http.Transport{TLSClientConfig: &tls.Config{
 			MinVersion: tls.VersionTLS12, RootCAs: roots,

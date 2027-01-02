@@ -6,10 +6,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -87,6 +90,123 @@ func TestHelpIsScopedAndSurvivesRestartAsManual(t *testing.T) {
 	defer restarted.close()
 	if !restarted.ai.manual || restarted.human.manual || restarted.ai.help != "" {
 		t.Fatal("incorrect state after restart")
+	}
+}
+
+func TestWaitForHandbackWakesOnHandbackAndTimesOut(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		token := strings.Repeat("b", 64)
+		digest := sha256.Sum256([]byte(token))
+		s := &console{ctx: context.Background(), address: "127.0.0.1:8443", screens: &workspaces{
+			digest: digest[:], ai: workspaceState{revision: 1, help: "Confirm the page"},
+		}}
+		a := &s.screens.ai
+		req := &mcp.CallToolRequest{Extra: &mcp.RequestExtra{Header: make(http.Header)}}
+		req.Extra.Header.Set("Authorization", "Bearer "+token)
+		req.Extra.Header.Set(admissionHeader("ai"), "1")
+		status := func(_ context.Context, ws string) (*workspaceStatusPayload, error) {
+			top := "test/.Updated"
+			return &workspaceStatusPayload{ID: ws, Access: true, Unlocked: true, Top: &top}, nil
+		}
+		type result struct {
+			body map[string]any
+			err  error
+		}
+		done := make(chan result, 2)
+		wait := func(ctx context.Context, in handbackArgs) {
+			res, err := s.waitForHandback(ctx, req, in, status)
+			var body map[string]any
+			if err == nil {
+				err = json.Unmarshal([]byte(res.Content[0].(*mcp.TextContent).Text), &body)
+			}
+			done <- result{body, err}
+		}
+
+		// Both callers must stay subscribed through takeover and wake on release.
+		start := time.Now()
+		go wait(s.ctx, handbackArgs{})
+		go wait(s.ctx, handbackArgs{})
+		synctest.Wait()
+		if len(done) != 0 || !a.ops.TryLock() {
+			t.Fatal("pending help must block waiters without locking workspace operations")
+		}
+		s.mu.Lock()
+		a.manual = true
+		a.revision++
+		a.notifyLocked()
+		s.mu.Unlock()
+		a.ops.Unlock()
+		synctest.Wait()
+		if len(done) != 0 || !a.ops.TryLock() {
+			t.Fatal("takeover must leave handback possible")
+		}
+		s.mu.Lock()
+		a.manual, a.help = false, ""
+		a.revision++
+		a.notifyLocked()
+		s.mu.Unlock()
+		a.ops.Unlock()
+		for range 2 {
+			got := <-done
+			if got.err != nil || got.body["handed_back"] != true || got.body["can_act"] != true ||
+				got.body["ownership_revision"] != float64(3) || got.body["visible_top_activity"] != "test/.Updated" ||
+				got.body["observe_again"] != true || time.Since(start) != 0 {
+				t.Fatalf("expected immediate handback with fresh status, got %+v", got)
+			}
+		}
+
+		s.mu.Lock()
+		a.manual = true
+		a.revision++
+		s.mu.Unlock()
+		seconds := 1
+		wait(s.ctx, handbackArgs{TimeoutSec: &seconds})
+		got := <-done
+		if got.err != nil || got.body["handed_back"] != false || got.body["status"] != "human_operating" ||
+			got.body["can_act"] != false || time.Since(start) != time.Second {
+			t.Fatalf("expected normal timeout during manual control, got %+v", got)
+		}
+
+		ctx, cancel := context.WithCancel(s.ctx)
+		go wait(ctx, handbackArgs{})
+		synctest.Wait()
+		cancel()
+		got = <-done
+		if got.err == nil || !strings.Contains(got.err.Error(), "wait cancelled") || time.Since(start) != time.Second {
+			t.Fatalf("expected immediate cancellation, got %+v", got)
+		}
+	})
+}
+
+func TestReadOnlyStreamOwnershipFence(t *testing.T) {
+	ref := streamRef{Tab: "tab", ID: "stream"}
+	s := &console{
+		screens: &workspaces{ai: workspaceState{revision: 1}},
+		token:   "paired", tokenExpiry: time.Now().Add(loginDuration),
+		stream: &stream{streamRef: ref, workspace: "ai", revision: 1, readOnly: true, expires: time.Now().Add(streamLease)},
+	}
+	if !s.mayStream("ai", 1) || !s.owns(ref) || s.mayStream("ai", 0) {
+		t.Fatal("managed screen must allow a current spectator stream")
+	}
+	r := httptest.NewRequest("POST", "/api/control", strings.NewReader(`{"tab":"tab","stream_id":"stream","workspace":"ai","action":"key","value":"back"}`))
+	r.AddCookie(&http.Cookie{Name: cookieName, Value: s.token})
+	w := httptest.NewRecorder()
+	s.control(w, r)
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "Read-only stream") {
+		t.Fatalf("unexpected response to spectator input: %d %s", w.Code, w.Body.String())
+	}
+	// Keep the revision fixed to exercise the ownership check independently.
+	s.screens.ai.manual = true
+	if s.owns(ref) {
+		t.Fatal("spectator stream survived takeover")
+	}
+	s.stream.readOnly = false
+	if !s.owns(ref) {
+		t.Fatal("manual screen rejected a writable stream")
+	}
+	s.screens.ai.manual = false
+	if s.owns(ref) {
+		t.Fatal("writable stream survived handback")
 	}
 }
 
