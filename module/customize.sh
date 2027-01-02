@@ -1,4 +1,4 @@
-ui_print "- abolt 0.4.1-p4.1: desktop admin page and reverse proxy domain configuration"
+ui_print "- abolt 0.4.2-p4.2: WebView touch input, filtered controls, compact screenshots and HTTP(S) URL launching"
 [ "$(getprop ro.build.version.sdk)" = 36 ] || abort "! Android SDK 36 is required"
 [ "$(getprop ro.product.cpu.abi)" = arm64-v8a ] || abort "! arm64-v8a is required"
 [ -s "$MODPATH/bin/core-bridge.jar" ] || abort "! core-bridge.jar is missing"
@@ -24,7 +24,7 @@ old_prop=/data/adb/modules/abolt/module.prop
 if [ ! -L "$old_prop" ] && [ -f "$old_prop" ]; then
   old_version=$(sed -n 's/^version=//p' "$old_prop")
   case "$old_version" in ''|*[!a-zA-Z0-9._+-]*) old_version=unknown ;; esac
-  ui_print "- Upgrading from $old_version to 0.4.1-p4.1"
+  ui_print "- Upgrading from $old_version to 0.4.2-p4.2"
 fi
 
 for tmp in "$ABOLT_CONFIG"/.write.* "$ABOLT_CONFIG"/.abolt-*; do

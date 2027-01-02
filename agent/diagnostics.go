@@ -140,7 +140,12 @@ func (p *stream) diagnostics() map[string]any {
 	return out
 }
 
-func (s *console) diagnosticsTool(ctx context.Context, in WorkspaceArgs) (*mcp.CallToolResult, error) {
+type diagnosticsArgs struct {
+	WorkspaceArgs
+	Verbose bool `json:"verbose,omitempty" jsonschema:"Include Go process metrics and the timing window description (default false)"`
+}
+
+func (s *console) diagnosticsTool(ctx context.Context, in diagnosticsArgs) (*mcp.CallToolResult, error) {
 	ws := in.target()
 	data, err := s.bridge.call(ctx, "status", ws)
 	if err != nil {
@@ -155,10 +160,10 @@ func (s *console) diagnosticsTool(ctx context.Context, in WorkspaceArgs) (*mcp.C
 			"hint":                "Check the local bridge and module service. Do not replay pending actions.",
 		})
 	}
-	return s.diagnosticsReport(ws, data)
+	return s.diagnosticsReport(ws, data, in.Verbose)
 }
 
-func (s *console) diagnosticsReport(ws string, data []byte) (*mcp.CallToolResult, error) {
+func (s *console) diagnosticsReport(ws string, data []byte, verbose bool) (*mcp.CallToolResult, error) {
 	var report struct {
 		Workspace           string            `json:"workspace_id"`
 		Bridge              string            `json:"bridge_version"`
@@ -175,6 +180,9 @@ func (s *console) diagnosticsReport(ws string, data []byte) (*mcp.CallToolResult
 		BridgeActionable    *bool             `json:"actionable,omitempty"`
 		BridgeReason        string            `json:"unavailable_reason,omitempty"`
 		Mode                string            `json:"capture_mode"`
+		LiveReadOnly        bool              `json:"live_read_only,omitempty"`
+		Top                 *string           `json:"visible_top_activity"`
+		ScreenState         string            `json:"screen_state,omitempty"`
 		Panel               string            `json:"startup_black"`
 		Unattended          *unattendedStatus `json:"unattended,omitempty"`
 		Age                 *int64            `json:"frame_age_ms"`
@@ -208,15 +216,13 @@ func (s *console) diagnosticsReport(ws string, data []byte) (*mcp.CallToolResult
 		ControlMode:         mode,
 		HelpRequested:       help,
 	})
-	samples := []metrics.Sample{{Name: "/gc/cycles/total:gc-cycles"}, {Name: "/memory/classes/heap/objects:bytes"}, {Name: "/gc/heap/allocs:bytes"}}
-	metrics.Read(samples)
-	runtime := map[string]uint64{}
-	for _, sample := range samples {
-		if sample.Value.Kind() == metrics.KindUint64 {
-			runtime[sample.Name] = sample.Value.Uint64()
-		}
-	}
 	hints := append([]string{}, readiness.Hints...)
+	if report.Access && report.Top == nil {
+		hints = append(hints, "workspace_idle_no_foreground_app")
+	}
+	if report.LiveReadOnly {
+		hints = append(hints, "web_spectator_live_watching")
+	}
 	if (readiness.Reason == "device_asleep" || readiness.Reason == "display_inactive") &&
 		report.Unattended != nil && report.Unattended.Enabled && report.Access && mode == "managed" && !help {
 		hints = append(hints, "unattended_standby_will_wake_on_task")
@@ -243,8 +249,19 @@ func (s *console) diagnosticsReport(ws string, data []byte) (*mcp.CallToolResult
 	resp := map[string]any{
 		"bridge_reachable": true, "workspace_id": ws, "control_mode": mode,
 		"can_act":   readiness.CanAct,
-		"workspace": report, "transport": transport, "process": runtime, "hints": hints,
-		"timing_window": "up to 128 most recent operations per stage, in microseconds, not end-to-end",
+		"workspace": report, "transport": transport, "hints": hints,
+	}
+	if verbose {
+		samples := []metrics.Sample{{Name: "/gc/cycles/total:gc-cycles"}, {Name: "/memory/classes/heap/objects:bytes"}, {Name: "/gc/heap/allocs:bytes"}}
+		metrics.Read(samples)
+		runtime := map[string]uint64{}
+		for _, sample := range samples {
+			if sample.Value.Kind() == metrics.KindUint64 {
+				runtime[sample.Name] = sample.Value.Uint64()
+			}
+		}
+		resp["process"] = runtime
+		resp["timing_window"] = "up to 128 most recent operations per stage, in microseconds, not end-to-end"
 	}
 	if readiness.Reason != "" {
 		resp["can_act_reason"] = readiness.Reason

@@ -24,7 +24,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-const clientVersion = "0.4.1-p4.1"
+const clientVersion = "0.4.2-p4.2"
 
 var defaultBackoff = []time.Duration{
 	400 * time.Millisecond,
@@ -45,7 +45,7 @@ func (a authenticated) RoundTrip(r *http.Request) (*http.Response, error) {
 
 func isReadOnlyTool(name string) bool {
 	switch name {
-	case "get_workspace", "get_diagnostics", "list_apps", "observe", "wait_for_handback":
+	case "get_workspace", "get_diagnostics", "list_apps", "observe", "wait_for_handback", "wait_for_text":
 		return true
 	default:
 		return false

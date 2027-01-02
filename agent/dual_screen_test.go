@@ -485,6 +485,55 @@ func TestWorkspaceStatusEvaluatesSleepConsistently(t *testing.T) {
 	}
 }
 
+func TestOpenURLValidation(t *testing.T) {
+	const prefix = "https://115.com/"
+	limit := prefix + strings.Repeat("页", 2048-len(prefix))
+	for _, raw := range []string{"https://115.com", "http://example.com/path?q=a%20b", limit} {
+		if !validOpenURL(raw) {
+			t.Errorf("rejected valid URL %.60q", raw)
+		}
+	}
+	for _, raw := range []string{
+		"file:///etc/passwd", "javascript:alert(1)", "ftp://example.com",
+		"https://115.com/\nnext", "https://115.com/a b", "https://115.com/\u00a0",
+		"https://115.com/\u0080", "https:///missing-host", "https://:443", limit + "x",
+	} {
+		if validOpenURL(raw) {
+			t.Errorf("accepted invalid URL %.60q", raw)
+		}
+	}
+}
+
+func TestDiagnosticsVerbosityAndHints(t *testing.T) {
+	s := &console{screens: &workspaces{}}
+	data := []byte(`{
+		"workspace_id":"ai", "credential_storage_unlocked":true, "workspace_access":true,
+		"visible_top_activity":null, "screen_state":"idle_empty", "live_read_only":true
+	}`)
+	for _, verbose := range []bool{false, true} {
+		res, err := s.diagnosticsReport("ai", data, verbose)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got struct {
+			Process      json.RawMessage `json:"process"`
+			TimingWindow json.RawMessage `json:"timing_window"`
+			Hints        []string        `json:"hints"`
+		}
+		if err := json.Unmarshal([]byte(res.Content[0].(*mcp.TextContent).Text), &got); err != nil {
+			t.Fatal(err)
+		}
+		if (got.Process != nil) != verbose || (got.TimingWindow != nil) != verbose {
+			t.Errorf("verbose=%t: process=%s timing_window=%s", verbose, got.Process, got.TimingWindow)
+		}
+		for _, hint := range []string{"workspace_idle_no_foreground_app", "web_spectator_live_watching"} {
+			if !slices.Contains(got.Hints, hint) {
+				t.Errorf("verbose=%t: missing %q in %v", verbose, hint, got.Hints)
+			}
+		}
+	}
+}
+
 func TestDiagnosticsToolHealth(t *testing.T) {
 	s := &console{screens: &workspaces{}}
 	for _, tc := range []struct {
@@ -510,7 +559,7 @@ func TestDiagnosticsToolHealth(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			res, err := s.diagnosticsReport("ai", data)
+			res, err := s.diagnosticsReport("ai", data, false)
 			if err != nil {
 				t.Fatal(err)
 			}

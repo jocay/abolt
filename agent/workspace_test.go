@@ -156,7 +156,7 @@ func TestMCPTransportAndScope(t *testing.T) {
 		names = append(names, tool.Name)
 	}
 	slices.Sort(names)
-	if !slices.Equal(names, []string{"act_on_control", "get_diagnostics", "get_workspace", "inject_gesture", "launch_app", "list_apps", "observe", "request_help", "wait_for_handback"}) {
+	if !slices.Equal(names, []string{"act_on_control", "get_diagnostics", "get_workspace", "inject_gesture", "launch_app", "list_apps", "observe", "open_url", "request_help", "wait_for_handback", "wait_for_text"}) {
 		t.Fatalf("unexpected MCP surface: %v", names)
 	}
 	s.screens.ai.manual = true

@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image/jpeg"
 	"io"
 	"strconv"
 	"net"
@@ -88,33 +89,49 @@ func (b bridge) call(ctx context.Context, args ...string) ([]byte, error) {
 	return reply, wrapTransportError(ctx, err)
 }
 
-// One RPC carries a length-prefixed JSON observation and optional raw PNG.
+// One RPC carries a length-prefixed JSON observation and optional JPEG or PNG.
 // This avoids a second bridge round trip and double base64 encoding.
-func (b bridge) observe(ctx context.Context, ws, mode string, readOnly bool) ([]byte, string, []byte, error) {
-	data, err := b.call(ctx, "ai-observe", ws, mode, strconv.FormatBool(readOnly))
-	if err != nil { return nil, "", nil, err }
+func (b bridge) observe(ctx context.Context, ws, mode string, readOnly bool, filter, query, imageFormat string) (meta []byte, snapshot string, img []byte, mime string, err error) {
+	data, err := b.call(ctx, "ai-observe", ws, mode, strconv.FormatBool(readOnly), filter, query, imageFormat)
+	if err != nil { return nil, "", nil, "", err }
 	bad := errors.New("invalid observation from bridge")
-	if len(data) < 4 { return nil, "", nil, bad }
+	if len(data) < 4 { return nil, "", nil, "", bad }
 	n := int(binary.BigEndian.Uint32(data))
-	if n <= 0 || n > len(data)-4 { return nil, "", nil, bad }
-	meta, png := data[4:4+n], data[4+n:]
+	if n <= 0 || n > len(data)-4 { return nil, "", nil, "", bad }
+	meta, img = data[4:4+n], data[4+n:]
 	var obs struct {
 		geometry
-		Workspace string `json:"workspace_id"`
-		Snapshot string `json:"snapshot_id"`
-		ReadOnly bool `json:"read_only"`
+		Workspace  string `json:"workspace_id"`
+		Snapshot   string `json:"snapshot_id"`
+		ReadOnly   bool   `json:"read_only"`
 		ImageError string `json:"image_error"`
+		ImageMIME  string `json:"image_mime"`
 	}
 	if json.Unmarshal(meta, &obs) != nil || obs.Workspace != ws || obs.ReadOnly != readOnly || (obs.Snapshot == "") != readOnly || obs.ID == "" {
-		return nil, "", nil, bad
+		return nil, "", nil, "", bad
 	}
-	if mode == "controls" || (mode == "both" && obs.ImageError != "") {
-		if len(png) != 0 { return nil, "", nil, bad }
-	} else if len(png) < 24 || !bytes.HasPrefix(png, []byte("\x89PNG\r\n\x1a\n")) ||
-		int(binary.BigEndian.Uint32(png[16:20])) != obs.Width || int(binary.BigEndian.Uint32(png[20:24])) != obs.Height {
-		return nil, "", nil, bad
+	mime = obs.ImageMIME
+	if mime == "" {
+		mime = "image/png"
 	}
-	return meta, obs.Snapshot, png, nil
+	switch {
+	case mode == "controls" || (mode == "both" && obs.ImageError != ""):
+		if len(img) != 0 { return nil, "", nil, "", bad }
+	case mime == "image/png":
+		if len(img) < 24 || !bytes.HasPrefix(img, []byte("\x89PNG\r\n\x1a\n")) ||
+			int(binary.BigEndian.Uint32(img[16:20])) != obs.Width || int(binary.BigEndian.Uint32(img[20:24])) != obs.Height {
+			return nil, "", nil, "", bad
+		}
+	case mime == "image/jpeg":
+		// JPEG may be downscaled while the metadata retains logical display coordinates.
+		size, err := jpeg.DecodeConfig(bytes.NewReader(img))
+		if err != nil || size.Width <= 0 || size.Height <= 0 || size.Width > obs.Width || size.Height > obs.Height {
+			return nil, "", nil, "", bad
+		}
+	default:
+		return nil, "", nil, "", bad
+	}
+	return meta, obs.Snapshot, img, mime, nil
 }
 
 type geometry struct {

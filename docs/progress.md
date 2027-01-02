@@ -1,6 +1,6 @@
 # abolt 开发进度
 
-**2027-01-02 · 小米 11 已完成 P4 / P4.1（`0.4.1-p4.1`，`versionCode=11`）全部核心真机实测并保留 P4.1。** 在 P4 运维能力之上，P4.1 补齐了桌面端 WebUI「设备管理」控制面板（经 9 个窄白名单桥接 RPC 实现无提权远程管理、MCP 令牌轮换与证书下载）、Nginx HTTPS 公网反代域名白名单（`abolt public-origin`）与公网受信 TLS 域名直连，并完成桌面端视觉精修与小米 11 全量实测。整夜黑屏长稳记录、物理按键手按复测、真实 Wi-Fi 断网与 LG G8（内核 4.14）适配待在实体机前补测。参见 [P4 安装运维与恢复手册](./p4-operations-manual.md)。
+**2027-01-02 · 小米 11 已完成 P4 / P4.1 / P4.2（`0.4.2-p4.2`，`versionCode=12`）全部核心真机实测并保留 P4.2。** P4.2 针对外部 AI 实战反馈补齐了 WebView 自动真实触摸点击（`by_touch`）与零面积/屏外拦截、空布局容器剪枝与 base64 SVG 折叠、`observe` 过滤检索与 45 KB 紧凑 JPEG 截图兜底、120 秒快照、安全 `open_url` 与 `wait_for_text`（共 11 个 MCP 工具）、`screen_state` 与诊断降噪，并在小米 11 的 `115.com` 页面实测通过。参见 [P4 安装运维与恢复手册](./p4-operations-manual.md)。
 
 [本轮验收表](#本轮验收表) · [性能记录](#性能记录) · [已知问题](#已知问题) · [真机自主调试手册](./device-debug.md) · [双屏接入指南](./p2.3-dual-screen.md)
 
@@ -19,10 +19,11 @@
 | [P2.5](./p2.5-live-watch-handback.md) | 网页只读实时旁观 AI 屏、`wait_for_handback` 交还闭环、`home` 键、操作核对与 `abolt doctor` | **核心全部通过**（只读直播 76 帧、42→43 交还 261ms 唤醒、`home` 清屏、重启恢复） | 待测 |
 | [P4](./p4-operations-manual.md) | 升级迁移、日志轮转、崩溃退避与重启计数、卸载清理、KernelSU 本地管理页、健康遥测与长稳采样脚本 | **核心故障恢复与运维全通过**（整夜过夜、实体手按音量键、真实 Wi-Fi 断网待补测） | 待测 |
 | [P4.1](./p4-operations-manual.md#6-桌面端-webui设备管理与-nginx-https-公网反代p41) | 桌面端 WebUI「设备管理」控制面板、桥接 9 个白名单运维 RPC、公网反代域名白名单（`public-origin`）与视觉精修 | **核心全部通过**（401/421 拦截、反代域名生效/撤销、管理页全操作、MCP 轮换/下载证书、视觉截屏确认） | 待测 |
+| [P4.2](./p4-operations-manual.md) | WebView 自动触摸点击、空容器剪枝与 base64 折叠、紧凑 JPEG 截图兜底、120s 快照、`open_url`/`wait_for_text` 与诊断降噪 | **核心全部通过**（`115.com` 剪枝至 27 节点/11 交互、`node_limit_reached=false`、JPEG 45 KB 对比 PNG 374 KB、WebView 自动真实触摸通过） | 待测 |
 
 **实测环境**　2027-01-02（UTC+8），小米 11 `M2011K2C` / `venus`，LineageOS `23.2-20261111-NIGHTLY-venus`，SDK 36，内核 `5.4.302-qgki-g7ede20c8692e`，主用户 0，KernelSU Next 3.4.0。电脑为 Windows，本机 Node.js 命令行版本为 24.22.1。自动化使用 Playwright Core 1.56.1、独立无头 Chrome 159.0.8154.113 与 `abolt-mcp.exe`。手机已由用户移除锁屏凭据，测试经局域网 ADB、HTTPS、WebRTC 与 MCP 完成。
 
-**收尾现场**　手机运行 `0.4.1-p4.1`（`versionCode=11`），监听地址 `192.168.2.11:8443`，`public-origin=off`，`human` 归人工、`ai` 归 AI，两屏空闲且均为 `still`。测试配对、临时日志归档和令牌已清理，网页固定密码、MCP、无人值守（`unattended`）与启动黑屏均关闭。`lock-policy=strict`，实体触控已启用，唤醒锁已释放（`wake_lease_held=false`、`panel_wake_held=false`），手机回到普通休眠。下次调试以实时查询为准。
+**收尾现场**　手机运行 `0.4.2-p4.2`（`versionCode=12`），保留用户的日常配置（监听 `192.168.2.11:8443`、`public-origin=https://mi.jocay.qzz.io`、网页固定密码、MCP 已启用、`unattended=on 180`、`startup-black=on`、`lock-policy=swipe`），`ai` 屏测试页面已清理为空栈。下次调试以实时查询为准。
 
 ## 候选构建
 
@@ -41,8 +42,10 @@
 | `p2.5-20270102-140341-ed20bc7d` | `abolt-mcp.exe` · P2.5 Windows x64 客户端（9 工具 + 75s 等待超时） | 9,250,304 | `681145dd8f9110886c3a0f86d41c80b0b828c0ab8d3c60f4bd78f222c4c96141` |
 | `p4-20270102-150748-e1c37611` | `abolt-p4.zip` · P4 验收版本（含 `webroot/` 与 `uninstall.sh`） | 4,839,628 | `5aae2a04d5f782701247efb5e2788e769cb3e25cef0eb7273d4cfd25f62e804c` |
 | `p4-20270102-150748-e1c37611` | `abolt-mcp.exe` · P4 Windows x64 客户端（`0.4.0-p4`） | 9,250,304 | `1f4119414c59b5b0b8e0edfe3c63fc80acd8c07e90e6faa6a9188f40b1ff2998` |
-| `p4.1-20270102-161934-fca52ff7` | `abolt-p4.1.zip` · P4.1 最终在机验收版本（桌面管理页 + 反代白名单 + 网页自动唤醒） | 4,861,777 | `0c2a3c0b36fdaec26e952db51799423e03bf9d9bca9d6cee5e86843a415dc875` |
+| `p4.1-20270102-161934-fca52ff7` | `abolt-p4.1.zip` · P4.1 验收版本（桌面管理页 + 反代白名单 + 网页自动唤醒） | 4,861,777 | `0c2a3c0b36fdaec26e952db51799423e03bf9d9bca9d6cee5e86843a415dc875` |
 | `p4.1-20270102-161934-fca52ff7` | `abolt-mcp.exe` · P4.1 Windows x64 客户端（支持公网受信 CA 域名） | 9,250,816 | `d61337b1a6665dad75aa92e6521c8f95acfdb35bcdf85107674257304094f948` |
+| `p4.2-20270102-171817-859b35ff` | `abolt-p4.2.zip` · P4.2 最终在机验收版本（WebView 触摸 + 控件剪枝 + 紧凑 JPEG + `open_url`） | 4,906,653 | `14aa7bb33bf62d50ba2fb2bf4c5d83606238179218454159aaf0142762fed4c7` |
+| `p4.2-20270102-171817-859b35ff` | `abolt-mcp.exe` · P4.2 Windows x64 客户端（11 工具 + `wait_for_text` 只读重试） | 9,250,816 | `8a9037c70ca376c10b1e4b9a1ea30a55ec980501c80ae12cecc27a519ccf5907` |
 
 P2.3 两项哈希与同目录 `SHA256SUMS.txt` 一致。ZIP 内共 8 项，含 `core-bridge.jar`（55,064 字节）、`abolt-agent`（12,452,000 字节）及 6 个与源码一致的 LF 脚本和配置文件。Windows 客户端单独存放。
 
@@ -68,6 +71,7 @@ P2.3 两项哈希与同目录 `SHA256SUMS.txt` 一致。ZIP 内共 8 项，含 `
 | 16 故障注入、看门狗与紧急停用 | **通过（P4 新增）** | `kill -9` Agent 独立自愈（`web_restarts=1`、Bridge PID 不变）；`kill -9` Bridge 触发面板复位并自愈（`bridge_restarts=1`、`panel_recoveries=1`、物理触控启用）；`panel-off 25` 黑屏期 `kill -9` Bridge 后自动恢复实体屏与触控（`touch_guard.active=false`、`fts enabled=true`）；写入 `disable` 后两进程优雅退出，移除后完整恢复 |
 | 17 本地管理页、遥测与采样脚本 | **通过（P4 新增）** | `module/webroot/` 在 390×844 视口无 JS 报错、无 KSU 时显示降级指引、接入小米 11 真实命令输出后准确展示版本/温度/电量/内存与两屏状态；MCP `get_diagnostics` 上报 `bridge_version="p4"` 及 `workspace.health`，桌面 WebUI 显示 `Android 远控 / P4` 与 `19.0°C · 86%` 且保持只读 WebRTC；`soak-monitor.ps1` 4 轮休眠采样通过（温度 19.0°C、Bridge 216.3 MB / Agent 15.8 MB、`idle_video_active=0`、零重启） |
 | 18 桌面端设备管理页与公网反代白名单 | **通过（P4.1 新增）** | 未登录调用 `/api/admin/overview` 与 `/api/admin/mcp/token` 返回 `401`；`abolt public-origin https://phone.example.com` 后接受目标 `Host`（200）、拒绝伪造 `Host`（421），`off` 后恢复拦截；网页切入「设备管理」加载 10 项状态与实时日志、成功切换无人值守（300s/关闭）与锁屏策略（`swipe`/`strict`）、生成与撤销 64 位 MCP 令牌、下载 PEM 证书、轮转日志与紧急恢复实体屏，切回 AI 屏恢复只读 WebRTC 且不改变归属，页面零报错；普通休眠下开启无人值守，网页登录自动唤醒手机并直连 WebRTC（`wakeups=1`），未开无人值守时顶部与管理页提供一键「唤醒手机」按钮 |
+| 19 AI 控机顺滑度（WebView 触摸、剪枝、JPEG 与 `open_url`） | **通过（P4.2 新增）** | 在 `startup-black=active` 下对小米 11 实测：`ai-open-url ai https://115.com` 直开浏览器加载页面；`observe(mode="both", image_format="jpeg")` 返回 45 KB 清晰 JPEG（相比 PNG 374 KB 缩小 88%）、零 `image_unavailable`、120s 快照与 `screen_state="app"`；`115.com` 整页剪枝后仅 27 节点（`interactive` 仅 11 节点，`node_limit_reached=false`）、零 base64 SVG 与零面积节点；`act_on_control(click)` 自动识别 WebView 并以真实触摸点击（`method="touch"`）；公网入口 `https://mi.jocay.qzz.io` 正常提供 `P4.2` 且保留用户全部配置与 MCP 令牌 |
 
 ## 性能记录
 

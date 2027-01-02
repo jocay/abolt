@@ -38,6 +38,8 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.lang.reflect.Method;
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.nio.ByteBuffer;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
@@ -204,12 +206,12 @@ public final class Main {
             boolean success;
             try {
                 int count = input.readInt();
-                if (count < 1 || count > 6) throw new IOException("Invalid argument count");
+                if (count < 1 || count > 7) throw new IOException("Invalid argument count");
                 String[] args = new String[count];
                 for (int i = 0; i < count; i++) args[i] = input.readUTF();
                 if (agent && !List.of("status", "apps", "launch-app", "gesture", "pointer",
                         "scroll", "key", "text", "insert", "orient", "video-sync", "video-bitrate",
-                        "ai-observe", "ai-action", "ai-launch", "ai-preview", "ai-reset",
+                        "ai-observe", "ai-action", "ai-launch", "ai-open-url", "ai-preview", "ai-reset",
                         "unattended-ensure", "admin-info", "admin-unattended", "admin-startup-black",
                         "admin-lock-policy", "admin-panel-restore", "admin-panel-off", "admin-logs",
                         "admin-logs-rotate", "admin-web-restart", "admin-wake").contains(args[0])) {
@@ -826,17 +828,23 @@ public final class Main {
                     return png;
                 }
                 case "ai-observe": {
-                    if (args.length != 4 || !List.of("controls", "image", "both").contains(args[2])
+                    if ((args.length != 4 && args.length != 7) || !List.of("controls", "image", "both").contains(args[2])
                             || !List.of("true", "false").contains(args[3])) {
                         throw new IllegalArgumentException("Invalid observation");
+                    }
+                    String filter = args.length == 7 && !args[4].isEmpty() ? args[4] : "all";
+                    String query = args.length == 7 ? args[5] : "";
+                    String imageFormat = args.length == 7 && !args[6].isEmpty() ? args[6] : "png";
+                    if (!List.of("all", "interactive", "text").contains(filter)
+                            || !List.of("png", "jpeg").contains(imageFormat)) {
+                        throw new IllegalArgumentException("Invalid observation options");
                     }
                     Workspace ws = workspace(args[1]);
                     boolean readOnly = Boolean.parseBoolean(args[3]);
                     requireActionable(ws, !readOnly);
-                    UiAutomation ui = readOnly || !"image".equals(args[2]) || !"still".equals(ws.captureMode())
-                            ? automation() : null;
+                    UiAutomation ui = automation();
                     String top = ws.topActivity(runningTasks());
-                    byte[] result = ws.observe(ui, args[2], top, readOnly);
+                    byte[] result = ws.observe(ui, args[2], top, readOnly, filter, query, imageFormat);
                     requireActionable(ws, false);
                     if (!java.util.Objects.equals(top, ws.topActivity(runningTasks()))) {
                         ws.invalidateSnapshot();
@@ -851,11 +859,14 @@ public final class Main {
                     requireActionable(ws, false);
                     boolean gesture = List.of("tap", "swipe", "key").contains(args[3]);
                     UiAutomation ui = gesture ? null : automation();
-                    ws.act(ui, args[2], args[3], args[4], args[5], socket, () -> {
+                    return json(ws.act(ui, args[2], args[3], args[4], args[5], socket, () -> {
                         requireActionable(ws, false);
                         return ws.topActivity(runningTasks());
-                    }, () -> clearVisibleTasks(ws));
-                    return json(new JSONObject().put("applied", true));
+                    }, () -> clearVisibleTasks(ws)));
+                }
+                case "ai-open-url": {
+                    if (args.length != 3) throw new IllegalArgumentException("Usage: ai-open-url WS URL");
+                    return json(openUrl(workspace(args[1]), args[2], socket));
                 }
                 case "ai-launch": {
                     if (args.length != 3 || !launcherComponents().containsKey(args[2])) {
@@ -1335,7 +1346,7 @@ public final class Main {
         private JSONObject baseSystemStatus() throws Exception {
             Display primary = displays.getDisplay(Display.DEFAULT_DISPLAY);
             return new JSONObject()
-                    .put("bridge_version", "p4.1")
+                    .put("bridge_version", "p4.2")
                     .put("health", healthStatus())
                     .put("startup_black", startupPanel.state())
                     .put("unattended", unattended.status())
@@ -1402,32 +1413,49 @@ public final class Main {
             }
         }
 
-        private JSONObject launchComponent(Workspace ws, ComponentName component,
-                                           LocalSocket request, String expected) throws Exception {
+        private JSONObject openUrl(Workspace ws, String url, LocalSocket request) throws Exception {
+            if (url == null || url.isEmpty() || url.length() > 2048 || url.codePoints().anyMatch(c ->
+                    Character.isWhitespace(c) || Character.isSpaceChar(c) || Character.isISOControl(c))) {
+                throw new IllegalArgumentException("Invalid URL");
+            }
+            URI uri;
+            try {
+                uri = new URI(url);
+            } catch (URISyntaxException e) {
+                throw new IllegalArgumentException("Invalid URL");
+            }
+            if (!("http".equals(uri.getScheme()) || "https".equals(uri.getScheme()))
+                    || uri.getHost() == null || uri.getHost().isEmpty()) {
+                throw new IllegalArgumentException("Invalid URL");
+            }
+
+            requireActionable(ws, true);
+            ws.prepareLaunch();
             int target = ws.liveDisplay();
-            Intent intent = new Intent(Intent.ACTION_MAIN).setComponent(component);
-            if (!(boolean) canLaunch.invoke(tasks, target, intent, null, 0)) {
-                throw new IllegalStateException("Activity is not allowed on virtual display " + ws.id());
-            }
-            List<?> running = runningTasks();
-            for (Object task : running) {
-                int taskDisplay = taskDisplay(task);
-                if (taskDisplay != target && hasPackage(task, component.getPackageName())) {
-                    throw new IllegalStateException("Package already has a running task on display "
-                            + taskDisplay + " (" + describeDisplay(taskDisplay) + ")");
-                }
-            }
-            if (request != null) {
-                if (expected != null) ws.requireLive(expected);
-                requireActionable(ws, false);
+            requireConnected(request);
+            runStartActivity(new ProcessBuilder("/system/bin/cmd", "activity", "start-activity",
+                    "--user", "0", "--display", Integer.toString(target), "-a", Intent.ACTION_VIEW,
+                    "-d", url), request);
+
+            long deadline = SystemClock.elapsedRealtime() + 2500;
+            String top;
+            do {
                 requireConnected(request);
-            }
+                requireActionable(ws, false);
+                top = ws.topActivity(runningTasks());
+                long remaining = deadline - SystemClock.elapsedRealtime();
+                if (top != null || remaining <= 0) break;
+                SystemClock.sleep(Math.min(100, remaining));
+            } while (SystemClock.elapsedRealtime() < deadline);
+            return new JSONObject().put("workspace_id", ws.id()).put("display_id", target)
+                    .put("url", url).put("top_activity", top == null ? JSONObject.NULL : top);
+        }
+
+        private static void runStartActivity(ProcessBuilder command, LocalSocket request) throws Exception {
             // Never inherit log file FDs into /system/bin/cmd: Binder transfers fds 0/1/2
             // to system_server, which SELinux denies writing to module system_file logs.
             File devNull = new File("/dev/null");
-            Process child = new ProcessBuilder("/system/bin/cmd", "activity", "start-activity",
-                    "--user", "0", "--display", Integer.toString(target), "-a", Intent.ACTION_MAIN,
-                    "-n", component.flattenToString())
+            Process child = command
                     .redirectInput(devNull)
                     .redirectOutput(devNull)
                     .start();
@@ -1471,6 +1499,31 @@ public final class Main {
             } finally {
                 if (child.isAlive()) child.destroyForcibly();
             }
+        }
+
+        private JSONObject launchComponent(Workspace ws, ComponentName component,
+                                           LocalSocket request, String expected) throws Exception {
+            int target = ws.liveDisplay();
+            Intent intent = new Intent(Intent.ACTION_MAIN).setComponent(component);
+            if (!(boolean) canLaunch.invoke(tasks, target, intent, null, 0)) {
+                throw new IllegalStateException("Activity is not allowed on virtual display " + ws.id());
+            }
+            List<?> running = runningTasks();
+            for (Object task : running) {
+                int taskDisplay = taskDisplay(task);
+                if (taskDisplay != target && hasPackage(task, component.getPackageName())) {
+                    throw new IllegalStateException("Package already has a running task on display "
+                            + taskDisplay + " (" + describeDisplay(taskDisplay) + ")");
+                }
+            }
+            if (request != null) {
+                if (expected != null) ws.requireLive(expected);
+                requireActionable(ws, false);
+                requireConnected(request);
+            }
+            runStartActivity(new ProcessBuilder("/system/bin/cmd", "activity", "start-activity",
+                    "--user", "0", "--display", Integer.toString(target), "-a", Intent.ACTION_MAIN,
+                    "-n", component.flattenToString()), request);
             long deadline = SystemClock.elapsedRealtime() + 3000;
             do {
                 if (request != null) requireConnected(request);
