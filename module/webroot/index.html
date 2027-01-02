@@ -27,7 +27,7 @@
     <dl>
       <div class="row"><dt>检查设备</dt><dd><code>abolt doctor</code></dd></div>
       <div class="row"><dt>查看监听地址</dt><dd><code>abolt listen</code></dd></div>
-      <div class="row"><dt>生成配对码</dt><dd><code>abolt pair</code></dd></div>
+      <div class="row"><dt>设置网页密码</dt><dd><code>abolt web-token set</code></dd></div>
       <div class="row"><dt>恢复实体屏</dt><dd><code>abolt panel-restore</code></dd></div>
     </dl>
   </aside>
@@ -124,17 +124,11 @@
         网页登录与 MCP 接入
       </h2>
       <div class="group">
-        <h3>网页配对</h3>
-        <div class="actions credentials">
-          <button id="pair" class="accent">生成一次性配对码</button>
-          <button id="unpair">撤销网页配对</button>
-        </div>
-      </div>
-      <div class="group">
         <div class="row"><h3>网页固定密码</h3><span id="web-status">—</span></div>
         <div class="actions credentials">
           <button id="web-generate" class="accent">生成固定密码</button>
           <button id="web-off">关闭固定密码</button>
+          <button id="unpair">撤销当前网页会话</button>
         </div>
       </div>
       <div class="group">

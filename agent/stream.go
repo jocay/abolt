@@ -29,17 +29,30 @@ var defaultVideo = videoSettings{Size: 720, FPS: 30, Bitrate: 2_000_000, Latency
 
 func (v videoSettings) valid() bool {
 	return (v.Latency == "stable" || v.Latency == "low" || v.Latency == "ultra") &&
-		(v.Size == 540 || v.Size == 720 || v.Size == 1080) && (v.FPS == 30 || v.FPS == 60) &&
-		v.Bitrate >= 500_000 && v.Bitrate <= 12_000_000 && v.Bitrate%500_000 == 0
+		(v.Size == 540 || v.Size == 720 || v.Size == 1080 || v.Size == 1440) &&
+		(v.FPS == 30 || v.FPS == 60 || v.FPS == 90 || v.FPS == 120) &&
+		v.Bitrate >= 500_000 && v.Bitrate <= 30_000_000 && v.Bitrate%500_000 == 0
 }
 
 func (v videoSettings) codec() webrtc.RTPCodecCapability {
 	// Match VideoPipeline.Settings.level() for the local constrained-baseline track.
 	level := "1f" // 3.1
 	switch {
+	case v.Size == 1440 && v.FPS >= 90:
+		level = "34" // 5.2
+	case v.Size == 1440 && v.FPS == 60:
+		level = "33" // 5.1
+	case v.Size == 1440:
+		level = "32" // 5.0
+	case v.Size == 1080 && v.FPS >= 90:
+		level = "33" // 5.1
 	case v.Size == 1080 && v.FPS == 60:
 		level = "2a" // 4.2
 	case v.Size == 1080:
+		level = "28" // 4.0
+	case v.Size == 720 && v.FPS >= 90:
+		level = "2a" // 4.2
+	case v.Size == 540 && v.FPS >= 90:
 		level = "28" // 4.0
 	case v.FPS == 60:
 		level = "20" // 3.2
@@ -470,7 +483,7 @@ func (p *stream) sendVideo(b bridge, fps int) {
 				// Retain the latest current IDR across ICE handshake so static screens
 				// emit frame #1 immediately once connected without waiting for a sync RPC.
 				if len(data) > 0 {
-					if annexBIDR(data) && len(data) <= 512<<10 {
+					if annexBIDR(data) && len(data) <= 1<<20 {
 						pendingIDR = data
 						pendingPTS = pts
 						pendingQueueUs = queueUs

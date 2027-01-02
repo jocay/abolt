@@ -1,18 +1,31 @@
 import { startStats } from "./stats.js";
 
 const $ = (id) => document.getElementById(id);
+const viewer = $("viewer");
+const viewerBar = $("viewer-bar");
 const screen = $("screen");
 const typing = $("typing");
 const controls = document.querySelectorAll("[data-key], [data-orient]");
 const workspaceButtons = document.querySelectorAll("[data-ws]");
 const screenLayout = document.querySelector("#console .layout");
 const streamConnection = document.querySelector("#console .connection");
-const presets = {
-  default: { size: 720, fps: 30, bitrate: 2_000_000 },
-  eco: { size: 540, fps: 30, bitrate: 1_500_000 },
-  balanced: { size: 720, fps: 60, bitrate: 4_000_000 },
-  hd: { size: 1080, fps: 60, bitrate: 8_000_000 },
+const bitrateTable = {
+  540:  { 30: 1_500_000,  60: 2_500_000,  90: 3_500_000,  120: 4_500_000 },
+  720:  { 30: 2_000_000,  60: 4_000_000,  90: 6_000_000,  120: 8_000_000 },
+  1080: { 30: 5_000_000,  60: 8_000_000,  90: 12_000_000, 120: 15_000_000 },
+  1440: { 30: 10_000_000, 60: 16_000_000, 90: 22_000_000, 120: 28_000_000 },
 };
+const presets = {
+  default: { size: 720, fps: 30, bitrate: 2_000_000, autoBitrate: true },
+  eco: { size: 540, fps: 30, bitrate: 1_500_000, autoBitrate: true },
+  balanced: { size: 720, fps: 60, bitrate: 4_000_000, autoBitrate: true },
+  hd: { size: 1080, fps: 60, bitrate: 8_000_000, autoBitrate: true },
+  smooth: { size: 1080, fps: 120, bitrate: 15_000_000, autoBitrate: true },
+  uhd: { size: 1440, fps: 60, bitrate: 16_000_000, autoBitrate: true },
+};
+const profilesKey = "abolt.quality.profiles.v1";
+const maxProfiles = 12;
+let profiles = loadProfiles();
 const savedVideo = { human: loadVideo("human"), ai: loadVideo("ai") };
 const canDecode = !!(window.RTCRtpScriptTransform && window.RTCRtpReceiver &&
   "transform" in RTCRtpReceiver.prototype && window.Worker && window.VideoDecoder &&
@@ -24,6 +37,7 @@ if (!canDecode) {
 const savedModes = { human: loadMode("human"), ai: loadMode("ai") };
 const state = {
   paired: false, suspended: document.hidden, view: "screen", workspace: "human", tab: "",
+  fullscreen: false, fsCollapsed: false,
   generation: 0, peer: null, ref: null, abort: null, geometry: null,
   streamReadOnly: false, watchFallback: false,
   connected: false, connecting: false, frame: false, busy: false, status: null, statusFresh: false, statusError: null,
@@ -36,9 +50,13 @@ const state = {
   changingOwner: false, previewRequest: null, previewURL: null, previewStamp: null, previewScreen: null,
 };
 
+function recommendedBitrate(size, fps) {
+  return bitrateTable[size]?.[fps] ?? 2_000_000;
+}
+
 function validVideo(video) {
-  return [540, 720, 1080].includes(video?.size) && [30, 60].includes(video.fps) &&
-    Number.isInteger(video.bitrate) && video.bitrate >= 500_000 && video.bitrate <= 12_000_000 &&
+  return [540, 720, 1080, 1440].includes(video?.size) && [30, 60, 90, 120].includes(video?.fps) &&
+    Number.isInteger(video?.bitrate) && video.bitrate >= 500_000 && video.bitrate <= 30_000_000 &&
     video.bitrate % 500_000 === 0;
 }
 
@@ -46,17 +64,38 @@ function sameVideo(a, b) {
   return a?.size === b.size && a.fps === b.fps && a.bitrate === b.bitrate;
 }
 
+function sameVideoPreference(a, b) {
+  return sameVideo(a, b) && a.autoBitrate === b.autoBitrate;
+}
+
 function loadVideo(workspace) {
   try {
     const video = JSON.parse(localStorage.getItem(`abolt.video.${workspace}`));
-    if (validVideo(video)) return { size: video.size, fps: video.fps, bitrate: video.bitrate };
+    if (validVideo(video)) {
+      const { size, fps, bitrate } = video;
+      const recommended = recommendedBitrate(size, fps);
+      const autoBitrate = typeof video.autoBitrate === "boolean" ? video.autoBitrate : bitrate === recommended;
+      return { size, fps, bitrate: autoBitrate ? recommended : bitrate, autoBitrate };
+    }
   } catch { /* Storage is optional. */ }
   return presets.default;
 }
 
+function readOnlySize() {
+  const geometry = state.streamReadOnly ? state.geometry : state.status?.workspaces?.[state.workspace];
+  const size = Math.min(geometry?.width, geometry?.height);
+  return bitrateTable[size] ? size : state.video.size;
+}
+
+function videoForScreen(video) {
+  if (!observing()) return video;
+  const size = readOnlySize();
+  return { ...video, size, bitrate: video.autoBitrate ? recommendedBitrate(size, video.fps) : video.bitrate };
+}
+
 function videoDraft() {
-  return { size: observing() ? state.video.size : Number($("size").value),
-    fps: Number($("fps").value), bitrate: Math.round($("bitrate").valueAsNumber * 1e6) };
+  return { size: observing() ? readOnlySize() : Number($("size").value),
+    fps: Number($("fps").value), bitrate: $("bitrate").valueAsNumber * 1e6, autoBitrate: $("auto-bitrate").checked };
 }
 
 function loadMode(workspace) {
@@ -75,30 +114,95 @@ function sameMode(a, b) {
   return a.adaptive === b.adaptive && a.renderer === b.renderer && a.latency === b.latency;
 }
 
-function updateQuality() {
-  const draft = videoDraft();
-  $("size").disabled = observing();
-  $("preset").disabled = observing();
-  $("preset").value = Object.keys(presets).find((name) => sameVideo(draft, presets[name])) ?? "custom";
-  $("apply-quality").disabled = !state.paired || state.suspended || state.busy || state.connecting || useStaticPreview() ||
-    !validVideo(draft) || (sameVideo(draft, state.video) && sameMode(modeDraft(), state.mode));
+function validProfile(profile) {
+  return validVideo(profile) && Object.keys(profile).length === 9 &&
+    typeof profile.id === "string" && profile.id.trim() !== "" &&
+    typeof profile.name === "string" && profile.name.trim() === profile.name && profile.name.length > 0 && profile.name.length <= 32 &&
+    typeof profile.autoBitrate === "boolean" && (!profile.autoBitrate || profile.bitrate === recommendedBitrate(profile.size, profile.fps)) &&
+    typeof profile.adaptive === "boolean" && ["native", "webcodecs"].includes(profile.renderer) &&
+    ["stable", "low", "ultra"].includes(profile.latency);
 }
 
-function fillQuality(video) {
+function loadProfiles() {
+  const valid = [];
+  try {
+    const stored = JSON.parse(localStorage.getItem(profilesKey));
+    if (!Array.isArray(stored)) return valid;
+    for (const profile of stored) {
+      if (!validProfile(profile) || valid.some(p => p.id === profile.id || p.name === profile.name)) continue;
+      valid.push(profile);
+      if (valid.length === maxProfiles) break;
+    }
+  } catch { /* Storage is optional. */ }
+  return valid;
+}
+
+function renderProfiles() {
+  $("saved-presets-group").replaceChildren(...profiles.map(p => new Option(p.name, `saved:${p.id}`)));
+}
+
+function selectedProfile() {
+  const value = $("preset").value;
+  if (value.startsWith("saved:")) return profiles.find(p => p.id === value.slice(6));
+}
+
+function qualityNotice(message) {
+  $("quality-notice").textContent = message;
+  $("quality-notice").hidden = !message;
+}
+
+function storeProfiles(next) {
+  try { localStorage.setItem(profilesKey, JSON.stringify(next)); }
+  catch {
+    qualityNotice("无法写入浏览器存储，配置未更改。");
+    return false;
+  }
+  profiles = next;
+  renderProfiles();
+  return true;
+}
+
+function updateQuality() {
+  const readOnly = observing();
+  $("size").disabled = readOnly;
+  if (readOnly) $("size").value = readOnlySize();
+  $("bitrate").disabled = $("auto-bitrate").checked;
+  if ($("auto-bitrate").checked) {
+    $("bitrate").value = recommendedBitrate(Number($("size").value), Number($("fps").value)) / 1e6;
+  }
+  const draft = videoDraft();
+  const mode = modeDraft();
+  const selected = selectedProfile();
+  const matches = p => sameVideoPreference(draft, p) && sameMode(mode, p);
+  // A constrained profile can look identical to another one. Keep the user's selection for deletion.
+  const effective = selected && { ...videoForScreen(selected), renderer: canDecode ? selected.renderer : "native" };
+  const match = effective && matches(effective) ? selected : profiles.find(matches);
+  $("preset").value = match ? `saved:${match.id}` :
+    Object.keys(presets).find(name => sameVideoPreference(draft, presets[name])) ?? "custom";
+  $("delete-profile").disabled = !match;
+  const name = $("profile-name");
+  if (match && match !== selected && (!name.value || name.value === selected?.name)) name.value = match.name;
+  $("apply-quality").disabled = !state.paired || state.suspended || state.busy || state.connecting || useStaticPreview() ||
+    !validVideo(draft) || (sameVideoPreference(draft, state.video) && sameMode(mode, state.mode));
+}
+
+function fillQuality(video, mode) {
   $("size").value = video.size;
   $("fps").value = video.fps;
+  $("auto-bitrate").checked = video.autoBitrate;
   $("bitrate").value = video.bitrate / 1e6;
+  if (mode) {
+    $("rate-mode").value = mode.adaptive ? "adaptive" : "fixed";
+    $("renderer").value = canDecode ? mode.renderer : "native";
+    $("latency").value = mode.latency;
+  }
   updateQuality();
 }
 
 function selectVideo(video, notice = "") {
   state.video = video;
-  $("rate-mode").value = state.mode.adaptive ? "adaptive" : "fixed";
-  $("renderer").value = state.mode.renderer;
-  $("latency").value = state.mode.latency;
-  $("quality-notice").textContent = notice;
-  $("quality-notice").hidden = !notice;
-  fillQuality(video);
+  qualityNotice(notice);
+  fillQuality(video, state.mode);
   playbackStatus();
 }
 
@@ -110,7 +214,7 @@ function playbackStatus() {
   const adaptive = state.mode.adaptive && !active?.bitrate_rejected;
   const rate = ((active?.target_bitrate ?? bitrate) / 1e6).toFixed(2).replace(/0$/, "");
   const renderName = state.mode.renderer === "webcodecs" ? "WebCodecs" : "WebRTC";
-  $("target").textContent = `${size}p · ${fps} FPS · ${adaptive ? "动态" : "固定"} ${rate} Mbps · ${renderName}`;
+  $("target").textContent = `${size}p · ${fps} FPS · ${state.video.autoBitrate ? "自动 · " : ""}${adaptive ? "动态" : "固定"} ${rate} Mbps · ${renderName}`;
   $("display-label").textContent = state.decoder ? "绘制 FPS" : "显示 FPS";
   const buffer = state.lowDelay ? "接收缓冲已调节" : "浏览器默认缓冲";
   const latency = { stable: "稳定", low: "低延迟", ultra: "极低延迟" }[state.mode.latency];
@@ -218,12 +322,11 @@ function friendly(error) {
   if (kind === "offline") return "当前浏览器已离线，请检查本机网络连接。恢复联网后会自动重连。";
   const message = error?.message || "请求失败";
   const messages = {
-    "Pair this browser first": "会话已失效，请使用配对码或固定密码重新登录。",
-    "Invalid password or token login disabled": "固定密码不正确，或手机尚未启用 Token 登录。",
-    "Web token login temporarily limited": "密码验证中或尝试次数过多，请稍后重试。仍可使用配对码。",
+    "Sign in with your web password first": "会话已失效，请使用网页密码重新登录。",
+    "Pair this browser first": "会话已失效，请使用网页密码重新登录。",
+    "Invalid password or token login disabled": "密码不正确，或手机尚未设置网页密码。",
+    "Web token login temporarily limited": "密码验证中或尝试次数过多，请稍后重试。",
     "Login state changed": "登录状态已更改，请重新登录。",
-    "Generate a fresh pairing code on the phone": "配对码已过期或尝试次数过多，请在手机上重新生成。",
-    "Incorrect pairing code": "配对码不正确。",
     "Android bridge unavailable": "Android 桥接暂时离线（HTTPS 正常），恢复后会自动重连。",
     "Another tab is controlling the phone; close it first": "另一个标签页正在控制手机。关闭它后，点击重连。",
     "Stream ended; reconnect to continue": "推流已结束，正在重新连接。",
@@ -472,6 +575,76 @@ function canPoint() {
   return canControl() && state.frame && frameReady();
 }
 
+function isNativeFullscreen() {
+  return document.fullscreenElement === viewer || document.webkitFullscreenElement === viewer;
+}
+
+function syncFullscreenUI() {
+  if (!state.fullscreen) state.fsCollapsed = false;
+  viewer.classList.toggle("is-fullscreen", state.fullscreen);
+  document.body.classList.toggle("viewer-fullscreen-lock", state.fullscreen);
+  $("fullscreen-toggle").textContent = state.fullscreen ? "退出全屏" : "全屏";
+  $("fullscreen-toggle").setAttribute("aria-pressed", String(state.fullscreen));
+  $("fs-dock-toggle").hidden = !state.fullscreen;
+  viewerBar.hidden = state.fsCollapsed;
+  $("fs-fab").hidden = !state.fsCollapsed;
+  $("quick-keyboard").hidden = observing() || state.fullscreen;
+}
+
+async function enterFullscreen() {
+  clearGesture();
+  try {
+    const request = viewer.requestFullscreen ?? viewer.webkitRequestFullscreen;
+    await request?.call(viewer);
+  } catch { /* The CSS fullscreen layout also works without native permission. */ }
+  if (!state.paired || state.view !== "screen") { exitFullscreen(); return; }
+  state.fullscreen = true;
+  syncFullscreenUI();
+}
+
+function exitFullscreen() {
+  clearGesture();
+  if (isNativeFullscreen()) {
+    try {
+      const exit = document.exitFullscreen ?? document.webkitExitFullscreen;
+      exit?.call(document)?.catch(() => {});
+    } catch { /* The browser may already be leaving fullscreen. */ }
+  }
+  state.fullscreen = false;
+  state.fsCollapsed = false;
+  syncFullscreenUI();
+}
+
+for (const name of ["fullscreenchange", "webkitfullscreenchange"]) {
+  document.addEventListener(name, () => {
+    clearGesture();
+    state.fullscreen = isNativeFullscreen();
+    syncFullscreenUI();
+  });
+}
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape" || !state.fullscreen) return;
+  event.stopPropagation();
+  if (!isNativeFullscreen()) {
+    event.preventDefault();
+    exitFullscreen();
+  }
+}, true);
+$("fullscreen-toggle").addEventListener("click", () => {
+  if (state.fullscreen) exitFullscreen();
+  else if (state.paired && state.view === "screen") void enterFullscreen();
+});
+$("fs-dock-toggle").addEventListener("click", () => {
+  clearGesture();
+  state.fsCollapsed = true;
+  syncFullscreenUI();
+});
+$("fs-fab").addEventListener("click", () => {
+  clearGesture();
+  state.fsCollapsed = false;
+  syncFullscreenUI();
+});
+
 function render() {
   $("pair").hidden = state.paired;
   $("console").hidden = !state.paired;
@@ -491,6 +664,13 @@ function render() {
   playbackStatus();
   syncStats();
   for (const button of controls) button.disabled = !canControl();
+  viewerBar.querySelector('[data-key="back"]').hidden = observing();
+  $("quick-orient").hidden = observing();
+  $("quick-orient").disabled = !canControl();
+  $("quick-orient").textContent = !state.geometry ? "旋转屏幕" :
+    state.geometry.width > state.geometry.height ? "切竖屏" : "切横屏";
+  $("quick-keyboard").disabled = !canPoint();
+  syncFullscreenUI();
   typing.disabled = !canPoint();
   $("send").disabled = !canPoint();
   $("launch").disabled = !canControl() || !$("app").value;
@@ -605,6 +785,7 @@ function disconnect(beacon = false) {
 }
 
 function requirePairing() {
+  exitFullscreen();
   leaveAdmin();
   state.paired = false;
   state.status = null;
@@ -816,7 +997,6 @@ async function connect({ httpsOnly = false } = {}) {
   const stopped = disconnect();
   const generation = state.generation;
   const workspace = state.workspace;
-  const video = state.video;
   const abort = new AbortController();
   state.abort = abort;
   state.connecting = true;
@@ -860,6 +1040,8 @@ async function connect({ httpsOnly = false } = {}) {
       return;
     }
     const readOnly = observing();
+    const video = videoForScreen(state.video);
+    state.video = video;
     const revision = owner.revision;
     if (!window.RTCPeerConnection) {
       const error = new APIError("当前浏览器不支持 WebRTC，请使用支持 H.264 的浏览器。");
@@ -920,7 +1102,8 @@ async function connect({ httpsOnly = false } = {}) {
     if (generation !== state.generation) return;
     const ref = { tab: state.tab, stream_id: randomID() };
     state.ref = ref;
-    const answer = await api("/api/offer", { ...ref, workspace, revision, video: { ...video, latency: state.mode.latency }, adaptive: state.mode.adaptive,
+    const answer = await api("/api/offer", { ...ref, workspace, revision,
+      video: { size: video.size, fps: video.fps, bitrate: video.bitrate, latency: state.mode.latency }, adaptive: state.mode.adaptive,
       sdp: peer.localDescription.sdp }, { signal: abort.signal });
     if (generation !== state.generation) { void release(ref); return; }
     if (Boolean(answer.read_only) !== readOnly) throw new APIError("Workspace ownership changed", 409);
@@ -975,7 +1158,7 @@ function updateFrame() {
       state.attempts = 0;
       state.firstFrameMs = performance.now() - state.startedAt;
       // Save only a working stream, never the draft or an accepted SDP alone.
-      if (!sameVideo(state.video, savedVideo[state.workspace])) {
+      if (!sameVideoPreference(state.video, savedVideo[state.workspace])) {
         savedVideo[state.workspace] = state.video;
         try { localStorage.setItem(`abolt.video.${state.workspace}`, JSON.stringify(state.video)); }
         catch { /* Keep the in-memory preference if storage is disabled. */ }
@@ -1369,7 +1552,7 @@ screen.addEventListener("pointerdown", (event) => {
   }
   // A real input lets desktop IMEs compose locally. Touching the video on a
   // phone must not summon a second on-screen keyboard.
-  (event.pointerType === "mouse" ? typing : screen).focus({ preventScroll: true });
+  (event.pointerType === "mouse" && !state.fullscreen ? typing : screen).focus({ preventScroll: true });
   screen.setPointerCapture(event.pointerId);
   const gesture = { pointer: event.pointerId, pipe: state.input, latest: start, sent: start, raf: null };
   state.gesture = gesture;
@@ -1496,17 +1679,53 @@ for (const name of ["quality", "stats"]) {
     syncStats();
   });
 }
+renderProfiles();
 $("preset").addEventListener("change", () => {
+  const profile = selectedProfile();
+  $("profile-name").value = profile?.name ?? "";
+  if (profile) {
+    fillQuality(profile, profile);
+    return;
+  }
   const preset = presets[$("preset").value];
   if (preset) fillQuality(preset);
 });
+$("save-profile").addEventListener("click", () => {
+  const video = videoDraft();
+  const mode = modeDraft();
+  const name = $("profile-name").value.trim() ||
+    `${video.size}p ${video.fps}FPS ${mode.renderer === "webcodecs" ? "WC" : "RTC"}`;
+  const existing = profiles.find(p => p.name === name);
+  const profile = { id: existing?.id ?? randomID(), name, ...video, ...mode };
+  if (!validProfile(profile)) {
+    qualityNotice("请检查画质参数，手动码率须为 0.5–30 Mbps，步长为 0.5。");
+    return;
+  }
+  if (!existing && profiles.length >= maxProfiles) {
+    qualityNotice(`最多保存 ${maxProfiles} 条配置，请先删除旧配置。`);
+    return;
+  }
+  const next = existing ? profiles.map(p => p === existing ? profile : p) : [...profiles, profile];
+  if (!storeProfiles(next)) return;
+  $("profile-name").value = name;
+  $("preset").value = `saved:${profile.id}`;
+  updateQuality();
+  qualityNotice(`已保存配置「${name}」，下次可直接选择复用。`);
+});
+$("delete-profile").addEventListener("click", () => {
+  const profile = selectedProfile();
+  if (!profile || !storeProfiles(profiles.filter(p => p !== profile))) return;
+  $("profile-name").value = "";
+  updateQuality();
+  qualityNotice(`已删除配置「${profile.name}」。`);
+});
 $("export-stats").addEventListener("click", () => state.stats?.download());
-for (const name of ["size", "fps", "bitrate", "rate-mode", "renderer", "latency"]) $(name).addEventListener("input", updateQuality);
+for (const name of ["size", "fps", "auto-bitrate", "bitrate", "rate-mode", "renderer", "latency"]) $(name).addEventListener("input", updateQuality);
 $("quality").addEventListener("submit", async (event) => {
   event.preventDefault();
   const video = videoDraft();
   const mode = modeDraft();
-  if ($("apply-quality").disabled || !validVideo(video) || (sameVideo(video, state.video) && sameMode(mode, state.mode))) return;
+  if ($("apply-quality").disabled || !validVideo(video) || (sameVideoPreference(video, state.video) && sameMode(mode, state.mode))) return;
   const generation = state.generation;
   const pipe = state.input;
   state.busy = true;
@@ -1664,6 +1883,7 @@ function loadAdmin() {
 
 $("admin-tab").addEventListener("click", () => {
   if (!state.paired || state.changingOwner || state.view === "admin") return;
+  exitFullscreen();
   state.view = "admin";
   state.statusRequest?.abort();
   state.statusRequest = null;
@@ -1774,6 +1994,8 @@ for (const button of workspaceButtons) button.addEventListener("click", () => {
   state.workspace = button.dataset.ws;
   state.watchFallback = false;
   state.mode = savedModes[state.workspace];
+  $("profile-name").value = "";
+  $("preset").value = "custom";
   selectVideo(savedVideo[state.workspace]);
   try { localStorage.setItem("abolt.workspace", state.workspace); } catch { /* Storage may be disabled. */ }
   state.attempts = 0;
@@ -1786,6 +2008,15 @@ document.querySelectorAll("[data-key]").forEach((button) => button.addEventListe
   if (canControl()) sendInput("key", { value: button.dataset.key });
 }));
 document.querySelectorAll("[data-orient]").forEach((button) => button.addEventListener("click", () => void control("orient", { value: button.dataset.orient })));
+$("quick-orient").addEventListener("click", () => {
+  if (!canControl()) return;
+  void control("orient", { value: state.geometry.width > state.geometry.height ? "portrait" : "landscape" });
+});
+$("quick-keyboard").addEventListener("click", () => {
+  if (!canPoint() || state.fullscreen) return;
+  typing.scrollIntoView({ behavior: "smooth", block: "center" });
+  typing.focus({ preventScroll: true });
+});
 $("launch").addEventListener("click", () => void control("launch", { value: $("app").value }));
 $("send").addEventListener("click", () => void control("text", { value: $("text").value }));
 $("app").addEventListener("change", render);
@@ -1830,42 +2061,24 @@ async function startPaired() {
   void connect();
 }
 
-const loginMethods = document.querySelectorAll("[data-login]");
-for (const method of loginMethods) {
-  const form = $(method.getAttribute("aria-controls"));
-  const password = method.dataset.login === "token";
-  const field = $(password ? "web-password" : "code");
-  method.addEventListener("click", () => {
-    for (const other of loginMethods) {
-      other.setAttribute("aria-pressed", String(other === method));
-      $(other.getAttribute("aria-controls")).hidden = other !== method;
-    }
-    if (!password) $("web-password").value = "";
-    showMessage();
-    field.focus();
-  });
-  form.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const submit = form.querySelector("button");
-    if (submit.disabled || form.hidden) return;
-    for (const item of loginMethods) item.disabled = true;
-    submit.disabled = true;
-    showMessage();
-    try {
-      if (password) await api("/api/web-token", { password: field.value });
-      else await api("/api/pair", { code: field.value.trim() });
-      $("code").value = "";
-      $("web-password").value = "";
-      await startPaired();
-    } catch (error) {
-      if (password) field.value = "";
-      showMessage(friendly(error));
-    } finally {
-      for (const item of loginMethods) item.disabled = false;
-      submit.disabled = false;
-    }
-  });
-}
+$("token-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const submit = event.currentTarget.querySelector("button");
+  if (submit.disabled || state.paired) return;
+  submit.disabled = true;
+  showMessage();
+  const field = $("web-password");
+  const password = field.value;
+  field.value = "";
+  try {
+    await api("/api/web-token", { password });
+    await startPaired();
+  } catch (error) {
+    showMessage(friendly(error));
+  } finally {
+    submit.disabled = false;
+  }
+});
 
 function suspend() {
   state.suspended = true;

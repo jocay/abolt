@@ -6,7 +6,7 @@ import (
 )
 
 func TestVideoPacketizerTimestamps(t *testing.T) {
-	for _, fps := range []int{30, 60} {
+	for _, fps := range []int{30, 60, 90, 120} {
 		now := time.Unix(1000, 0)
 		v := newVideoPacketizerWithClock(fps, func() time.Time { return now })
 		step := uint32(videoClockRate / fps)

@@ -41,7 +41,7 @@ if ($JavaHome) {
 
 # A fresh output directory avoids touching previous packages or intermediate files.
 $goCommand = (Get-Command $Go -CommandType Application -ErrorAction Stop).Source
-$output = Join-Path $root ('dist\p4.2-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' +
+$output = Join-Path $root ('dist\p4.3-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' +
     ([Guid]::NewGuid().ToString('N').Substring(0, 8)))
 $classes = Join-Path $output 'classes'
 $stage = Join-Path $output 'module'
@@ -113,7 +113,7 @@ try {
 
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-$zip = Join-Path $output 'abolt-p4.2.zip'
+$zip = Join-Path $output 'abolt-p4.3.zip'
 $archive = [System.IO.Compression.ZipFile]::Open($zip, [System.IO.Compression.ZipArchiveMode]::Create)
 try {
     foreach ($file in ($files + 'bin\core-bridge.jar' + 'bin\abolt-agent')) {

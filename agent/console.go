@@ -44,10 +44,9 @@ type console struct {
 	settings webrtc.SettingEngine
 	address, fingerprint string
 	publicOrigin, publicHost string
-	mu sync.Mutex // Protects pairing, peer ownership and stream state.
-	code, token string
-	codeExpiry, tokenExpiry time.Time
-	tries int
+	mu sync.Mutex // Protects browser login, peer ownership and stream state.
+	token string
+	tokenExpiry time.Time
 	stream *stream
 	pending *offerTicket
 	stopped map[streamRef]time.Time // Short-lived tombstones for stop/offer HTTP reordering.
@@ -117,17 +116,8 @@ func (s *console) handleLocal(c *net.UnixConn) {
 		_, _ = c.Write(s.publicCert)
 	case "mcp-token\n", "mcp-revoke\n", "mcp-status\n":
 		s.manageMCP(c, strings.TrimSpace(string(cmd)))
-	case "pair\n":
-		code, err := randomHex(5)
-		if err != nil { fmt.Fprintln(c, "error: could not generate pairing code"); return }
-		s.mu.Lock()
-		s.code, s.codeExpiry, s.tries = code, time.Now().Add(5*time.Minute), 0
-		s.mu.Unlock()
-		fmt.Fprintf(c, "URL: https://%s\nTLS SHA-256: %s\nPairing code (one use, 5 min): %s-%s\n",
-			s.address, s.fingerprint, code[:5], code[5:])
 	case "unpair\n":
 		s.mu.Lock()
-		s.code = ""
 		s.endBrowserLocked()
 		s.mu.Unlock()
 		fmt.Fprintln(c, "Browser session revoked.")
@@ -157,7 +147,6 @@ func (s *console) routes() http.Handler {
 			w.Write(data)
 		})
 	}
-	mux.HandleFunc("POST /api/pair", s.pair)
 	mux.HandleFunc("POST /api/web-token", s.passwordLogin)
 	mux.HandleFunc("GET /api/session", s.session)
 	mux.HandleFunc("GET /api/status", s.webStatus)
@@ -176,7 +165,7 @@ func (s *console) routes() http.Handler {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		if r.Host != s.address && (s.publicHost == "" || !strings.EqualFold(r.Host, s.publicHost)) {
-			writeError(w, http.StatusMisdirectedRequest, "Use the address printed by abolt pair"); return
+			writeError(w, http.StatusMisdirectedRequest, "Use the configured HTTPS address"); return
 		}
 		if r.URL.Path == "/mcp" {
 			mcpHandler.ServeHTTP(w,r)
@@ -217,41 +206,23 @@ func (s *console) authorized(r *http.Request) bool {
 
 func (s *console) guard(w http.ResponseWriter, r *http.Request) bool {
 	if s.authorized(r) { return true }
-	writeError(w, 401, "Pair this browser first")
+	writeError(w, 401, "Sign in with your web password first")
 	return false
-}
-
-func (s *console) pair(w http.ResponseWriter, r *http.Request) {
-	var req struct{ Code string `json:"code"` }
-	if !readJSON(w, r, 256, &req) { return }
-	code := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(req.Code), "-", ""))
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.code == "" || time.Now().After(s.codeExpiry) || s.tries >= 8 {
-		writeError(w, 403, "Generate a fresh pairing code on the phone"); return
-	}
-	s.tries++
-	if subtle.ConstantTimeCompare([]byte(code), []byte(s.code)) != 1 {
-		writeError(w, 403, "Incorrect pairing code"); return
-	}
-	s.startBrowserLocked(w, false)
 }
 
 func (s *console) endBrowserLocked() {
 	s.web.epoch++
-	s.web.viaPassword = false
 	s.token = ""
 	s.screens.ai.reservedTab, s.screens.human.reservedTab = "", ""
 	s.cancelOfferLocked()
 	s.stopStreamLocked()
 }
 
-func (s *console) startBrowserLocked(w http.ResponseWriter, password bool) {
+func (s *console) startBrowserLocked(w http.ResponseWriter) {
 	token, err := randomHex(32)
 	if err != nil { writeError(w, 500, "Could not create browser session"); return }
 	s.endBrowserLocked()
-	s.web.viaPassword = password
-	s.code, s.token, s.tokenExpiry = "", token, time.Now().Add(loginDuration)
+	s.token, s.tokenExpiry = token, time.Now().Add(loginDuration)
 	http.SetCookie(w, &http.Cookie{Name: cookieName, Value: token, Path: "/", Secure: true, HttpOnly: true,
 		SameSite: http.SameSiteStrictMode, MaxAge: int(loginDuration/time.Second)})
 	writeJSON(w, 200, map[string]bool{"paired":true})
@@ -538,8 +509,8 @@ func (s *console) control(w http.ResponseWriter, r *http.Request) {
 	current := s.owns(req.streamRef) && s.stream == activeStream
 	s.mu.Unlock()
 	// resize() deliberately closes the old encoder, often before its RPC reply.
-	// Only an invalid cookie is a pairing failure. Never repeat the command.
-	if !paired { writeError(w,401,"Pair this browser first"); return }
+	// Only an invalid cookie is an authentication failure. Never repeat the command.
+	if !paired { writeError(w,401,"Sign in with your web password first"); return }
 	if !current { writeError(w,409,"Stream ended; reconnect to continue"); return }
 	if err != nil { reportBridgeError(w,err); return }
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")

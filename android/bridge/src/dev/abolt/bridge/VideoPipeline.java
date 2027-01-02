@@ -24,9 +24,10 @@ final class VideoPipeline implements AutoCloseable {
         static final Settings DEFAULT = new Settings(720, 30, 2_000_000, "stable");
 
         Settings {
-            if ((size != 540 && size != 720 && size != 1080) || (fps != 30 && fps != 60)
+            if ((size != 540 && size != 720 && size != 1080 && size != 1440)
+                    || (fps != 30 && fps != 60 && fps != 90 && fps != 120)
                     || !java.util.List.of("stable", "low", "ultra").contains(latency)
-                    || bitrate < 500_000 || bitrate > 12_000_000 || bitrate % 500_000 != 0) {
+                    || bitrate < 500_000 || bitrate > 30_000_000 || bitrate % 500_000 != 0) {
                 throw new IllegalArgumentException("Invalid video settings");
             }
         }
@@ -35,8 +36,18 @@ final class VideoPipeline implements AutoCloseable {
         int dpi() { return size * 280 / 720; }
 
         int level() {
+            if (size == 1440) {
+                if (fps >= 90) return MediaCodecInfo.CodecProfileLevel.AVCLevel52;
+                return fps == 60 ? MediaCodecInfo.CodecProfileLevel.AVCLevel51
+                        : MediaCodecInfo.CodecProfileLevel.AVCLevel5;
+            }
             if (size == 1080) {
+                if (fps >= 90) return MediaCodecInfo.CodecProfileLevel.AVCLevel51;
                 return fps == 60 ? MediaCodecInfo.CodecProfileLevel.AVCLevel42
+                        : MediaCodecInfo.CodecProfileLevel.AVCLevel4;
+            }
+            if (fps >= 90) {
+                return size == 720 ? MediaCodecInfo.CodecProfileLevel.AVCLevel42
                         : MediaCodecInfo.CodecProfileLevel.AVCLevel4;
             }
             return fps == 60 ? MediaCodecInfo.CodecProfileLevel.AVCLevel32
@@ -108,15 +119,25 @@ final class VideoPipeline implements AutoCloseable {
                 format.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0);
                 realtimeHint = true;
             }
-            try {
-                created.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
-            } catch (RuntimeException rejected) {
-                if (!realtimeHint) throw rejected;
-                created.reset();
-                format.removeKey(MediaFormat.KEY_LATENCY);
-                format.removeKey(MediaFormat.KEY_MAX_B_FRAMES);
-                realtimeHint = false;
-                created.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+            boolean canOmitLevel = settings.size() >= 1440 || settings.fps() >= 90;
+            while (true) {
+                try {
+                    created.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+                    break;
+                } catch (RuntimeException rejected) {
+                    if (realtimeHint) {
+                        created.reset();
+                        format.removeKey(MediaFormat.KEY_LATENCY);
+                        format.removeKey(MediaFormat.KEY_MAX_B_FRAMES);
+                        realtimeHint = false;
+                    } else if (canOmitLevel) {
+                        created.reset();
+                        format.removeKey(MediaFormat.KEY_LEVEL);
+                        canOmitLevel = false;
+                    } else {
+                        throw rejected;
+                    }
+                }
             }
             surface = created.createInputSurface();
             created.start();
@@ -191,31 +212,20 @@ final class VideoPipeline implements AutoCloseable {
     }
 
     void requestLiveSync() {
-        boolean needFresh = false;
         synchronized (stateLock) {
             if (closed || liveReader == null) return;
-            // A static surface may have stopped producing buffers by the time
-            // ICE connects. If the cached IDR is still current, push it directly.
-            // If a few interframes already followed (e.g. repeat frames during ICE),
-            // emit the cached IDR immediately for instant first paint, mark needsKey
-            // so intermediate P-frames cannot corrupt references, and request a fresh IDR.
-            if (latestKeyFrame != null && codecConfig != null && liveReader.queue.isEmpty()) {
+            // A static surface can reuse its last IDR only until a newer frame arrives.
+            if (latestKeyFrame != null && codecConfig != null && latestKeyNumber == framesEncoded
+                    && liveReader.queue.isEmpty()) {
                 liveReader.push(latestKeyTimeUs, latestKeyFrame, true, codecConfig);
                 cachedKeyResends++;
-                if (latestKeyNumber == framesEncoded) {
-                    lastIdrRecoveryMs = 0;
-                    pendingSyncStartElapsed = -1;
-                } else {
-                    liveReader.needsKey = true;
-                    needFresh = true;
-                }
+                lastIdrRecoveryMs = 0;
+                pendingSyncStartElapsed = -1;
                 stateLock.notifyAll();
-                if (!needFresh) return;
-            } else {
-                needFresh = true;
+                return;
             }
         }
-        if (needFresh) requestSyncFrame(true);
+        requestSyncFrame(true);
     }
 
     boolean awaitFirstFrame(long timeoutMs) {
@@ -258,10 +268,8 @@ final class VideoPipeline implements AutoCloseable {
             if (lastError != null) throw new IOException(lastError);
             if (closed || liveReader != null) throw new IOException("Video already has a live reader");
             liveReader = new LiveReader();
-            if (codecConfig != null && latestKeyFrame != null) {
-                // The cached IDR is usable independently. Avoid burning the sync cooldown
-                // before WebRTC ICE connects so the connected sync request runs immediately.
-                liveReader.enqueue(new AccessUnit(latestKeyTimeUs, latestKeyFrame, codecConfig, System.nanoTime()));
+            if (codecConfig != null && latestKeyFrame != null && latestKeyNumber == framesEncoded) {
+                liveReader.push(latestKeyTimeUs, latestKeyFrame, true, codecConfig);
                 needInitialKey = false;
             } else {
                 needInitialKey = true;
@@ -272,12 +280,11 @@ final class VideoPipeline implements AutoCloseable {
     }
 
     final class LiveReader implements AutoCloseable {
-        // Keep the old capacity by default. The shorter profiles also bound
-        // the age of a backlog when frame cadence varies.
+        // Low-latency profiles also bound the age of queued frames.
         private final int limit = switch (settings.latency()) {
-            case "ultra" -> settings.fps() == 60 ? 3 : 2;
-            case "low" -> settings.fps() == 60 ? 5 : 3;
-            default -> settings.fps() == 60 ? 8 : 4;
+            case "ultra" -> settings.fps() >= 90 ? 5 : settings.fps() == 60 ? 3 : 2;
+            case "low" -> settings.fps() >= 90 ? 8 : settings.fps() == 60 ? 5 : 3;
+            default -> settings.fps() >= 90 ? 12 : settings.fps() == 60 ? 8 : 4;
         };
         private final long maxAgeNs = switch (settings.latency()) {
             case "ultra" -> 45_000_000L;

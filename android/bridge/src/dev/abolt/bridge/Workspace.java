@@ -309,7 +309,7 @@ final class Workspace implements AutoCloseable {
         Display logical = display.getDisplay();
         Point size = new Point();
         logical.getRealSize(size);
-        if (size.x <= 0 || size.y <= 0 || size.x > 1920 || size.y > 1920) {
+        if (size.x <= 0 || size.y <= 0 || size.x > 2560 || size.y > 2560) {
             throw new IllegalStateException("Unsupported virtual display size on " + workspaceId);
         }
         return new Geometry(size.x, size.y, logical.getRotation());
@@ -477,7 +477,7 @@ final class Workspace implements AutoCloseable {
                     // A spectator follows the current display without invalidating AI snapshots.
                     syncGeometry();
                     int currentShort = Math.min(surfaceGeometry.width, surfaceGeometry.height);
-                    if (currentShort != 540 && currentShort != 720 && currentShort != 1080) {
+                    if (currentShort != 540 && currentShort != 720 && currentShort != 1080 && currentShort != 1440) {
                         currentShort = previous.size();
                     }
                     effective = new VideoPipeline.Settings(currentShort, next.fps(), next.bitrate(), next.latency());

@@ -1346,7 +1346,7 @@ public final class Main {
         private JSONObject baseSystemStatus() throws Exception {
             Display primary = displays.getDisplay(Display.DEFAULT_DISPLAY);
             return new JSONObject()
-                    .put("bridge_version", "p4.2")
+                    .put("bridge_version", "p4.3")
                     .put("health", healthStatus())
                     .put("startup_black", startupPanel.state())
                     .put("unattended", unattended.status())

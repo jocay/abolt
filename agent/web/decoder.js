@@ -2,9 +2,14 @@
 // so the browser's native video decoder doesn't decode the same frames again.
 self.onrtctransform = ({ transformer }) => {
   const { canvas, fps, latency } = transformer.options;
-  const queueLimit = latency === "ultra" ? 2 : latency === "low" && fps === 30 ? 2 : 3;
-  const pendingLimit = latency === "stable" ? 6 : queueLimit + (fps === 60 ? 2 : 1);
-  const context = canvas.getContext("2d", { alpha: false, desynchronized: true });
+  const queueLimit = latency === "ultra"
+    ? (fps >= 90 ? 6 : fps === 60 ? 5 : 4)
+    : latency === "low"
+    ? (fps >= 90 ? 8 : fps === 60 ? 6 : 5)
+    : (fps >= 90 ? 12 : fps === 60 ? 9 : 7);
+  const pendingLimit = queueLimit + (fps >= 90 ? 6 : fps === 60 ? 4 : 3);
+  const maxQueueWaitMs = latency === "ultra" ? 180 : latency === "low" ? 260 : 400;
+  const context = canvas.getContext("2d", { alpha: false });
   if (!context || !self.VideoDecoder || !self.EncodedVideoChunk) {
     self.postMessage({ error: "当前浏览器没有可用的 WebCodecs 解码环境" });
     return;
@@ -12,6 +17,7 @@ self.onrtctransform = ({ transformer }) => {
 
   let failed = false, waiting = true, requestAt = -Infinity, watchdog, recovery;
   let lastRTP, ticks = 0, lastDrawNotice = -Infinity;
+  let lastSentTs = -1, lastDrawnTs = -1;
   const pending = new Map();
   const counters = { decoded: 0, drawn: 0, drops: 0, decodeMs: 0, renderMs: 0 };
   let decoder;
@@ -29,6 +35,14 @@ self.onrtctransform = ({ transformer }) => {
     output(frame) {
       try {
         if (failed) return;
+        if (frame.timestamp <= lastDrawnTs) {
+          if (pending.delete(frame.timestamp)) counters.drops++;
+          if (!pending.size) {
+            clearTimeout(watchdog);
+            watchdog = null;
+          }
+          return;
+        }
         if (frame.displayWidth !== canvas.width || frame.displayHeight !== canvas.height) {
           fail();
           return;
@@ -40,6 +54,7 @@ self.onrtctransform = ({ transformer }) => {
         counters.decodeMs += decodedAt - sent;
         counters.decoded++;
         context.drawImage(frame, 0, 0);
+        lastDrawnTs = frame.timestamp;
         const now = performance.now();
         counters.renderMs += now - sent;
         counters.drawn++;
@@ -70,7 +85,9 @@ self.onrtctransform = ({ transformer }) => {
   function decode(frame) {
     if (failed) return;
     const now = performance.now();
-    if (decoder.decodeQueueSize >= queueLimit || pending.size >= pendingLimit) {
+    const oldestWait = pending.size ? now - pending.values().next().value : 0;
+    if (decoder.decodeQueueSize >= queueLimit + 2 || pending.size >= pendingLimit ||
+        (decoder.decodeQueueSize >= queueLimit && oldestWait >= maxQueueWaitMs)) {
       // A delta frame cannot follow a skipped reference. Restart at an IDR.
       counters.drops += pending.size;
       pending.clear();
@@ -84,6 +101,7 @@ self.onrtctransform = ({ transformer }) => {
         self.postMessage({ recovering: true });
         recovery = setTimeout(fail, 4500);
       }
+      requestKey();
     }
     const key = frame.type === "key";
     if (waiting && !key) {
@@ -109,7 +127,8 @@ self.onrtctransform = ({ transformer }) => {
       ticks += diff > 0 ? diff : 1;
     }
     lastRTP = rtp;
-    const timestamp = Math.round(ticks * 1e6 / 90000);
+    const timestamp = Math.max(lastSentTs + 1, Math.round(ticks * 1e6 / 90000));
+    lastSentTs = timestamp;
     if (!watchdog) watchdog = setTimeout(fail, 3500);
     pending.set(timestamp, now);
     decoder.decode(new EncodedVideoChunk({ type: key ? "key" : "delta", timestamp, data }));

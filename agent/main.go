@@ -54,14 +54,14 @@ func run(args []string) error {
 		return writePrivate(args[1], []byte(key))
 	case len(args) == 1:
 		switch args[0] {
-		case "pair", "unpair", "mcp-token", "mcp-revoke", "mcp-status", "mcp-cert":
+		case "unpair", "mcp-token", "mcp-revoke", "mcp-status", "mcp-cert":
 			return localClient(args[0])
 		}
 		return errors.New("unknown local command")
 	case len(args) == 3 && args[0] == "serve":
 		return serve(args[1], args[2])
 	default:
-		return errors.New("usage: abolt-agent serve CONFIG_DIR BRIDGE_KEY | bridge-key FILE | pair | unpair | web-token set|generate|status|off | mcp-token | mcp-revoke | mcp-status | mcp-cert")
+		return errors.New("usage: abolt-agent serve CONFIG_DIR BRIDGE_KEY | bridge-key FILE | unpair | web-token set|generate|status|off | mcp-token | mcp-revoke | mcp-status | mcp-cert")
 	}
 }
 
@@ -206,8 +206,8 @@ func serve(dir, keyFile string) error {
 		IdleTimeout: 35*time.Second, MaxHeaderBytes: 16<<10,
 	}
 	go func() { <-ctx.Done(); _ = server.Close(); _ = local.Close(); s.close() }()
-	log.Printf("P4.2 listening at https://%s", address)
-	if publicOrigin != "" { log.Printf("P4.2 trusted public origin: %s", publicOrigin) }
+	log.Printf("P4.3 listening at https://%s", address)
+	if publicOrigin != "" { log.Printf("P4.3 trusted public origin: %s", publicOrigin) }
 	err = server.ServeTLS(ln, "", "")
 	s.close()
 	if errors.Is(err, http.ErrServerClosed) { return nil }

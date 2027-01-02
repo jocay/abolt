@@ -12,7 +12,6 @@
     ['black-off', 'startup-black off'],
     ['strict', 'lock-policy strict'],
     ['swipe', 'lock-policy swipe'],
-    ['pair', 'pair'],
     ['unpair', 'unpair'],
     ['web-generate', 'web-token generate'],
     ['web-off', 'web-token off'],
@@ -24,7 +23,6 @@
     ['rotate', 'logs rotate']
   ]);
   const credentials = new Map([
-    ['pair', '一次性配对码'],
     ['web-generate', '网页固定密码'],
     ['mcp-token', 'MCP 令牌']
   ]);
@@ -314,7 +312,7 @@
     ['black-off', '已关闭启动黑屏并恢复面板'],
     ['strict', '锁屏策略已切换为 strict'],
     ['swipe', '锁屏策略已切换为 swipe'],
-    ['unpair', '已撤销网页配对'],
+    ['unpair', '已撤销当前网页会话'],
     ['web-off', '已关闭固定密码'],
     ['mcp-revoke', '已撤销 MCP 令牌'],
     ['restart', '已提交网页服务重启请求'],
@@ -323,7 +321,7 @@
     ['logs', '已读取日志'],
     ['rotate', '日志已轮转']
   ]);
-  const noRefresh = new Set(['pair', 'unpair', 'restart', 'restore', 'doctor', 'logs']);
+  const noRefresh = new Set(['unpair', 'restart', 'restore', 'doctor', 'logs']);
 
   function run(id) {
     if (id === 'refresh') return refresh();

@@ -178,7 +178,7 @@ func (b bridge) video(ctx context.Context, ws string, video videoSettings, readO
 	valid := short == video.Size && long == video.Size*16/9
 	if readOnly {
 		// Spectators follow the existing display without resizing it.
-		valid = short > 0 && long <= 1920
+		valid = short > 0 && long <= 2560
 	}
 	if source.ID == "" || !valid {
 		return fail(errors.New("bridge returned invalid geometry"))

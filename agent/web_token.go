@@ -35,8 +35,7 @@ const (
 type webLogin struct {
 	file        *os.File
 	record      []byte
-	epoch       uint64 // fence a running verification on revoke, rotation or pair
-	viaPassword bool
+	epoch       uint64 // fence a running verification on revoke, rotation or login
 	checking    bool
 	failures    int
 	retryAt     time.Time
@@ -168,13 +167,10 @@ func (s *console) manageWebToken(w io.Writer, cmd string) {
 			}
 			next = decoded
 		}
-		v.epoch++
+		s.endBrowserLocked()
 		v.record = nil
 		v.failures = 0
 		v.retryAt = time.Time{}
-		if v.viaPassword {
-			s.endBrowserLocked()
-		}
 		if err := storeState(v.file, next); err != nil {
 			fmt.Fprintln(w, "error: web password disabled in memory; disk update failed, retry before restarting")
 			return
@@ -210,7 +206,7 @@ func (s *console) passwordLogin(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 
 	// Limit concurrent Argon2 work to one calculation without blocking
-	// streaming, one-time pairing, revocation or lease heartbeats.
+	// streaming, revocation or lease heartbeats.
 	ok := checkPassword(record, []byte(input.Password))
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -233,5 +229,5 @@ func (s *console) passwordLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	v.failures = 0
 	v.retryAt = time.Time{}
-	s.startBrowserLocked(w, true)
+	s.startBrowserLocked(w)
 }

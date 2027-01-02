@@ -2,32 +2,22 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="dark">
   <title>abolt · 双屏远控</title>
   <link rel="stylesheet" href="/app.css">
   <script type="module" src="/app.js"></script>
 </head>
 <body>
-  <header class="masthead"><a href="/" class="brand">abolt<span>.</span></a><span class="tag">Android 远控 / P4.2</span></header>
+  <header class="masthead"><a href="/" class="brand">abolt<span>.</span></a><span class="tag">Android 远控 / P4.3</span></header>
   <main>
     <section id="pair" class="card pair" hidden>
       <p class="eyebrow">浏览器登录</p>
       <h1>连接你的手机</h1>
-      <div class="switcher login-method" role="group" aria-label="登录方式">
-        <button type="button" data-login="pair" aria-pressed="true" aria-controls="pair-form">一次性配对码</button>
-        <button type="button" data-login="token" aria-pressed="false" aria-controls="token-form">固定密码 · Token</button>
-      </div>
-      <form id="pair-form">
-        <p>在手机本机执行 <code>abolt pair</code>，核对 HTTPS 证书指纹后输入配对码。</p>
-        <label for="code">配对码</label>
-        <input id="code" name="code" autocomplete="one-time-code" autocapitalize="none" spellcheck="false" maxlength="20" required placeholder="例如 12345-abcde">
-        <button class="primary" type="submit">配对</button>
-      </form>
-      <form id="token-form" hidden>
-        <p>首次使用请在手机 Root 终端执行 <code>abolt web-token set</code>。核对证书指纹后，使用设置的网页密码登录。</p>
+      <form id="token-form">
+        <p>首次使用请在手机 Root 终端执行 <code>abolt web-token set</code> 或 <code>abolt web-token generate</code> 设置网页密码。</p>
         <label for="web-password">网页密码</label>
-        <input id="web-password" name="password" type="password" autocomplete="current-password" maxlength="256" required placeholder="请输入固定密码">
+        <input id="web-password" name="password" type="password" autocomplete="current-password" maxlength="256" required placeholder="请输入网页密码">
         <button class="primary" type="submit">登录</button>
         <p class="login-hint">与手机解锁密码和 MCP 令牌分开使用。</p>
       </form>
@@ -182,11 +172,16 @@
           <div class="quality-fields">
             <label>预设
               <select id="preset">
-                <option value="default">默认</option>
-                <option value="eco">节能</option>
-                <option value="balanced">均衡</option>
-                <option value="hd">高清</option>
-                <option value="custom" disabled>自定义</option>
+                <optgroup label="内置预设">
+                  <option value="default">默认 · 720p 30FPS</option>
+                  <option value="eco">节能 · 540p 30FPS</option>
+                  <option value="balanced">均衡 · 720p 60FPS</option>
+                  <option value="hd">高清 · 1080p 60FPS</option>
+                  <option value="smooth">高刷 · 1080p 120FPS</option>
+                  <option value="uhd">2K 超清 · 1440p 60FPS</option>
+                </optgroup>
+                <optgroup id="saved-presets-group" label="已保存配置"></optgroup>
+                <option value="custom" disabled>未保存自定义</option>
               </select>
             </label>
             <label>分辨率
@@ -194,14 +189,22 @@
                 <option value="540">540 × 960</option>
                 <option value="720">720 × 1280</option>
                 <option value="1080">1080 × 1920</option>
+                <option value="1440">1440 × 2560 (2K)</option>
               </select>
             </label>
             <label>帧率上限
-              <select id="fps"><option value="30">30 FPS</option><option value="60">60 FPS</option></select>
+              <select id="fps">
+                <option value="30">30 FPS</option><option value="60">60 FPS</option>
+                <option value="90">90 FPS</option><option value="120">120 FPS</option>
+              </select>
             </label>
-            <label>码率 (Mbps)
-              <input id="bitrate" type="number" min="0.5" max="12" step="0.5" inputmode="decimal" required>
-            </label>
+            <div class="bitrate-field">
+              <div class="bitrate-labels">
+                <label for="bitrate">码率 (Mbps)</label>
+                <label><input id="auto-bitrate" type="checkbox" checked>自动</label>
+              </div>
+              <input id="bitrate" type="number" min="0.5" max="30" step="0.5" inputmode="decimal" required disabled>
+            </div>
             <label>码率策略
               <select id="rate-mode">
                 <option value="adaptive">动态</option>
@@ -223,7 +226,12 @@
             </label>
             <button id="apply-quality" class="primary" type="submit" disabled>应用并重连</button>
           </div>
-          <p>可选 0.5–12 Mbps。动态模式将此值作为上限，丢包时降低码率。两个工作区分别记忆设置。</p>
+          <div class="quality-profiles">
+            <input id="profile-name" type="text" maxlength="32" placeholder="配置名称（留空按参数自动命名）" aria-label="配置名称">
+            <button id="save-profile" type="button">保存为配置</button>
+            <button id="delete-profile" type="button" disabled>删除选中配置</button>
+          </div>
+          <p>默认自动按分辨率与帧率匹配码率（最高 2K · 120 FPS · 30 Mbps），取消勾选「自动」可手动覆盖。动态模式将此值作为上限，丢包时自动降码率。</p>
           <p id="render-hint">WebCodecs 使用独立线程解码，失败时自动切回原生播放。</p>
         </form>
         <p id="quality-notice" role="status" hidden></p>
@@ -270,10 +278,24 @@
       </section>
 
       <div class="layout">
-        <section class="viewer" aria-label="虚拟屏画面">
-          <img id="preview" hidden alt="当前屏只读预览" draggable="false">
-          <video id="screen" muted autoplay playsinline disablepictureinpicture tabindex="0" aria-label="远控画面，支持点击、长按、拖动和滚轮。右键或 Escape 返回。"></video>
-          <p id="screen-note" class="screen-note" role="status">等待画面</p>
+        <section id="viewer" class="viewer" aria-label="虚拟屏画面">
+          <div class="viewer-stage">
+            <img id="preview" hidden alt="当前屏只读预览" draggable="false">
+            <video id="screen" muted autoplay playsinline disablepictureinpicture tabindex="0" aria-label="远控画面，支持点击、长按、拖动和滚轮。右键返回，Escape 优先退出全屏。"></video>
+            <p id="screen-note" class="screen-note" role="status">等待画面</p>
+          </div>
+          <div id="viewer-bar" class="viewer-bar" role="toolbar" aria-label="快捷操控栏">
+            <div class="viewer-bar-group">
+              <button type="button" class="viewer-action" data-key="back" disabled>返回</button>
+              <button type="button" id="quick-orient" class="viewer-action" disabled>旋转屏幕</button>
+              <button type="button" id="quick-keyboard" class="viewer-action" disabled>键盘</button>
+            </div>
+            <div class="viewer-bar-group viewer-bar-right">
+              <button type="button" id="fs-dock-toggle" class="viewer-action" hidden>收起</button>
+              <button type="button" id="fullscreen-toggle" class="viewer-action" aria-pressed="false">全屏</button>
+            </div>
+          </div>
+          <button type="button" id="fs-fab" class="fs-fab" hidden aria-label="展开控制栏">控制</button>
           <div class="screen-caption"><span id="device">读取手机状态</span><span id="resolution">—</span></div>
         </section>
 

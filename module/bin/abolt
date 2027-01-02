@@ -350,7 +350,7 @@ case "${1:-}" in
     [ "$#" -eq 2 ] || { echo "Usage: abolt web-token set|generate|status|off" >&2; exit 2; }
     exec "$BIN/abolt-agent" web-token "$2"
     ;;
-  pair|unpair|mcp-token|mcp-revoke|mcp-status|mcp-cert)
+  unpair|mcp-token|mcp-revoke|mcp-status|mcp-cert)
     [ "$#" -eq 1 ] || exit 2
     exec "$BIN/abolt-agent" "$1"
     ;;
@@ -376,7 +376,7 @@ case "${1:-}" in
       END { exit !found }' || { echo "Address is not assigned to this phone" >&2; exit 2; }
     write_config listen "$2" && reload_web || exit 1
     echo "HTTPS address updated to https://$2:8443; the web service will restart."
-    echo "Wait a few seconds, then run abolt pair and verify the new TLS fingerprint."
+    echo "Wait a few seconds, then run abolt web-token status and verify the new TLS fingerprint."
     ;;
   public-origin)
     [ "$#" -le 2 ] || { echo "Usage: abolt public-origin [https://DOMAIN[:PORT]|off|status]" >&2; exit 2; }
@@ -467,7 +467,7 @@ case "${1:-}" in
   *)
     echo "Startup panel setting: abolt startup-black [on|off|status]" >&2
     echo "Unattended mode: abolt unattended [on [IDLE_SECONDS]|off|status]" >&2
-    echo "Usage: abolt {doctor|health|logs [bridge|agent|panel|all] [LINES]|logs rotate|listen [PHONE_LAN_IPV4]|public-origin [https://DOMAIN[:PORT]|off|status]|pair|unpair|web-token set|generate|status|off|lock-policy [strict|swipe]|unattended [on [SECONDS]|off|status]|mcp-token|mcp-revoke|mcp-status|mcp-cert|web-start|web-stop|web-restart|status [WS]|apps|launch [WS] PKG/ACT|frame [WS]|controls [WS]|tap [WS] X Y|back [WS]|mode [WS] still|video|video-sample [WS] [MS]|touch-guard on|off|status|panel-off SECONDS|panel-restore}" >&2
+    echo "Usage: abolt {doctor|health|logs [bridge|agent|panel|all] [LINES]|logs rotate|listen [PHONE_LAN_IPV4]|public-origin [https://DOMAIN[:PORT]|off|status]|unpair|web-token set|generate|status|off|lock-policy [strict|swipe]|unattended [on [SECONDS]|off|status]|mcp-token|mcp-revoke|mcp-status|mcp-cert|web-start|web-stop|web-restart|status [WS]|apps|launch [WS] PKG/ACT|frame [WS]|controls [WS]|tap [WS] X Y|back [WS]|mode [WS] still|video|video-sample [WS] [MS]|touch-guard on|off|status|panel-off SECONDS|panel-restore}" >&2
     exit 2
     ;;
 esac

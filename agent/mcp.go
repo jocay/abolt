@@ -87,7 +87,7 @@ func admissionHeader(ws string) string {
 func (s *console) mcpHandler() http.Handler {
 	// Do not send SDK diagnostics containing client payloads to the module log.
 	logger := slog.New(slog.DiscardHandler)
-	server := mcp.NewServer(&mcp.Implementation{Name: "abolt", Version: "0.4.2-p4.2"}, &mcp.ServerOptions{
+	server := mcp.NewServer(&mcp.Implementation{Name: "abolt", Version: "0.4.3-p4.3"}, &mcp.ServerOptions{
 		Logger: logger,
 		Instructions: `Each tool targets workspace ai by default or human if specified. Before acting, call get_workspace to check ownership, the foreground app and can_act=true. If blocked, follow can_act_reason. Never force a tap or bypass ownership using another screen.
 Use open_url to go directly to a web page. Use wait_for_text to wait for page content or a button to appear.
