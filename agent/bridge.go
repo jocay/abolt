@@ -37,8 +37,15 @@ func (b bridge) open(ctx context.Context, name string) (*net.UnixConn, error) {
 		peer, peerErr = syscall.GetsockoptUcred(int(s), syscall.SOL_SOCKET, syscall.SO_PEERCRED)
 	}); err != nil { return fail(err) }
 	if peerErr != nil || peer == nil || peer.Uid != 0 { return fail(errors.New("bridge peer is not root")) }
+	maxDeadline := time.Now().Add(70 * time.Second)
 	deadline := time.Now().Add(14 * time.Second)
-	if d, ok := ctx.Deadline(); ok && d.Before(deadline) { deadline = d }
+	if d, ok := ctx.Deadline(); ok {
+		if d.After(maxDeadline) {
+			deadline = maxDeadline
+		} else {
+			deadline = d
+		}
+	}
 	if err := conn.SetDeadline(deadline); err != nil { return fail(err) }
 	return conn, nil
 }
@@ -92,7 +99,15 @@ func (b bridge) call(ctx context.Context, args ...string) ([]byte, error) {
 // One RPC carries a length-prefixed JSON observation and optional JPEG or PNG.
 // This avoids a second bridge round trip and double base64 encoding.
 func (b bridge) observe(ctx context.Context, ws, mode string, readOnly bool, filter, query, imageFormat string) (meta []byte, snapshot string, img []byte, mime string, err error) {
-	data, err := b.call(ctx, "ai-observe", ws, mode, strconv.FormatBool(readOnly), filter, query, imageFormat)
+	return b.observeAccess(ctx, ws, mode, strconv.FormatBool(readOnly), readOnly, filter, query, imageFormat)
+}
+
+func (b bridge) observeManual(ctx context.Context, ws, mode, filter, query, imageFormat string) (meta []byte, snapshot string, img []byte, mime string, err error) {
+	return b.observeAccess(ctx, ws, mode, "manual", false, filter, query, imageFormat)
+}
+
+func (b bridge) observeAccess(ctx context.Context, ws, mode, access string, readOnly bool, filter, query, imageFormat string) (meta []byte, snapshot string, img []byte, mime string, err error) {
+	data, err := b.call(ctx, "ai-observe", ws, mode, access, filter, query, imageFormat)
 	if err != nil { return nil, "", nil, "", err }
 	bad := errors.New("invalid observation from bridge")
 	if len(data) < 4 { return nil, "", nil, "", bad }

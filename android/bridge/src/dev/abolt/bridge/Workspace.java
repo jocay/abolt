@@ -705,15 +705,19 @@ final class Workspace implements AutoCloseable {
         }
     }
 
-    private void requireAIWritable() throws Exception {
+    private void requireAIWritable(boolean allowManualLive) throws Exception {
         liveDisplay();
-        if (liveOwner != null && !liveReadOnly) throw new IOException("display_busy");
+        if (!allowManualLive && liveOwner != null && !liveReadOnly) throw new IOException("display_busy");
         syncGeometry();
     }
 
     void prepareLaunch() throws Exception {
+        prepareLaunch(false);
+    }
+
+    void prepareLaunch(boolean allowManualLive) throws Exception {
         synchronized (modeLock) {
-            requireAIWritable();
+            requireAIWritable(allowManualLive);
             snapshot.set(null);
         }
     }
@@ -772,13 +776,18 @@ final class Workspace implements AutoCloseable {
 
     byte[] observe(UiAutomation ui, String mode, String top, boolean readOnly,
                    String filter, String query, String imageFormat) throws Exception {
+        return observe(ui, mode, top, readOnly, filter, query, imageFormat, false);
+    }
+
+    byte[] observe(UiAutomation ui, String mode, String top, boolean readOnly,
+                   String filter, String query, String imageFormat, boolean allowManualLive) throws Exception {
         String token;
         Geometry size;
         boolean streaming;
         int target = liveDisplay();
         synchronized (modeLock) {
             if (!readOnly) {
-                requireAIWritable();
+                requireAIWritable(allowManualLive);
                 snapshot.set(null);
             }
             token = geometryToken();
@@ -810,7 +819,7 @@ final class Workspace implements AutoCloseable {
                 throw new IOException("stale_snapshot");
             }
             if (!readOnly) {
-                requireAIWritable();
+                requireAIWritable(allowManualLive);
                 String id = UUID.randomUUID().toString();
                 data.put("snapshot_id", id).put("valid_for_ms", SNAPSHOT_TTL);
                 snapshot.set(new Snapshot(id, token, top, SystemClock.elapsedRealtime() + SNAPSHOT_TTL, refs));
@@ -863,8 +872,13 @@ final class Workspace implements AutoCloseable {
 
     JSONObject act(UiAutomation ui, String id, String action, String arg, String text,
                    LocalSocket socket, Callable<String> top, HomeAction onHome) throws Exception {
+        return act(ui, id, action, arg, text, socket, top, onHome, false);
+    }
+
+    JSONObject act(UiAutomation ui, String id, String action, String arg, String text,
+                   LocalSocket socket, Callable<String> top, HomeAction onHome, boolean allowManualLive) throws Exception {
         synchronized (modeLock) {
-            requireAIWritable();
+            requireAIWritable(allowManualLive);
             Snapshot seen = snapshot.getAndSet(null);
             if (seen == null || !seen.id.equals(id)) throw new IOException("stale_snapshot");
             if (ui != null) {

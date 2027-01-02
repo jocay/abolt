@@ -1,0 +1,585 @@
+//go:build linux
+
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+func testScriptStore(t *testing.T, dir string) *scriptStore {
+	t.Helper()
+	store, err := openScriptStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(store.close)
+	return store
+}
+
+func TestScriptStorePersistence(t *testing.T) {
+	dir := t.TempDir()
+	t.Run("create", func(t *testing.T) {
+		store := testScriptStore(t, dir)
+		info, err := store.file.Stat()
+		if err != nil || info.Mode().Perm() != 0600 || len(store.list()) != 0 {
+			t.Fatal("expected an empty private file", err)
+		}
+		touch, wait := true, 0
+		def := scriptDef{Name: "z", Params: []scriptParam{{Name: "q", Default: "Search"}},
+			Steps: []scriptStep{{Op: "click_text", Query: "{{q}}", ByTouch: &touch, WaitMS: &wait}}}
+		saved, err := store.save(def)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := time.Parse(time.RFC3339, saved.UpdatedAt); err != nil || !strings.HasSuffix(saved.UpdatedAt, "Z") {
+			t.Fatalf("invalid timestamp %q", saved.UpdatedAt)
+		}
+		saved.Params[0].Name = "changed"
+		touch, wait = false, 10
+		if _, err := store.save(scriptDef{Name: "a", Steps: []scriptStep{{Op: "sleep", MS: 1}}}); err != nil {
+			t.Fatal(err)
+		}
+		list := store.list()
+		if len(list) != 2 || list[0].Name != "a" || list[1].Name != "z" || list[1].Params[0].Name != "q" ||
+			!*list[1].Steps[0].ByTouch || *list[1].Steps[0].WaitMS != 0 {
+			t.Fatalf("wrong order or aliased input: %+v", list)
+		}
+		*list[1].Steps[0].ByTouch = false
+		list[1].Params[0].Default = "modified"
+		got, ok := store.get("z")
+		if !ok || !*got.Steps[0].ByTouch || got.Params[0].Default != "Search" {
+			t.Fatal("list modified stored definition")
+		}
+		got.Steps[0].Query = "changed"
+		*got.Steps[0].WaitMS = 5
+		original, _ := store.get("z")
+		if original.Steps[0].Query != "{{q}}" || *original.Steps[0].WaitMS != 0 {
+			t.Fatal("get modified stored definition")
+		}
+		got.Title = "updated"
+		if _, err := store.save(got); err != nil || len(store.list()) != 2 {
+			t.Fatal("overwrite failed", err)
+		}
+		if !store.delete("a") || store.delete("a") {
+			t.Fatal("delete did not distinguish missing scripts")
+		}
+	})
+	store := testScriptStore(t, dir)
+	if got, ok := store.get("z"); !ok || got.Title != "updated" || len(store.list()) != 1 || *got.Steps[0].WaitMS != 5 {
+		t.Fatal("restart lost saved state", got)
+	}
+	def := scriptDef{Steps: []scriptStep{{Op: "sleep", MS: 1}}}
+	for i := 1; i <= 32; i++ {
+		def.Name = strconv.Itoa(i)
+		_, err := store.save(def)
+		if (err != nil) != (i == 32) {
+			t.Fatalf("adding script %d: %v", i+1, err)
+		}
+	}
+	def.Name = "z"
+	if _, err := store.save(def); err != nil {
+		t.Fatal("overwrite rejected at capacity", err)
+	}
+}
+
+func TestScriptStoreInvalidState(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "scripts.json")
+	for _, bad := range []string{`{"x":`, `{"x":{"name":"x","steps":[{"op":"bad"}]}}`, strings.Repeat(" ", maxScriptBytes+1)} {
+		if err := os.WriteFile(path, []byte(bad), 0600); err != nil {
+			t.Fatal(err)
+		}
+		store, err := openScriptStore(dir)
+		if err != nil || len(store.list()) != 0 {
+			t.Fatal("invalid state must fail closed", err)
+		}
+		store.close()
+		if data, err := os.ReadFile(path); err != nil || string(data) != bad {
+			t.Fatal("startup overwrote corrupt state")
+		}
+	}
+	linkDir := t.TempDir()
+	if err := os.Symlink(path, filepath.Join(linkDir, "scripts.json")); err != nil {
+		t.Fatal(err)
+	}
+	if store, err := openScriptStore(linkDir); err == nil {
+		store.close()
+		t.Fatal("followed scripts.json symlink")
+	}
+	store := testScriptStore(t, t.TempDir())
+	big := scriptDef{Name: "big"}
+	for range 30 {
+		big.Steps = append(big.Steps, scriptStep{Op: "set_clipboard", Text: strings.Repeat("中", 4000)})
+	}
+	if _, err := store.save(big); err == nil || len(store.list()) != 0 {
+		t.Fatal("oversized table was published")
+	}
+}
+
+func TestScriptValidation(t *testing.T) {
+	store := testScriptStore(t, t.TempDir())
+	steps := []scriptStep{{Op: "sleep", MS: 1}}
+	for _, def := range []scriptDef{
+		{Name: "../bad", Steps: steps}, {Name: "bad name", Steps: steps}, {Name: "x"},
+		{Name: "x", Title: strings.Repeat("字", 65), Steps: steps},
+		{Name: "x", Description: "a\nb", Steps: steps},
+		{Name: "x", Params: []scriptParam{{Name: "a"}, {Name: "a"}}, Steps: steps},
+		{Name: "x", Params: []scriptParam{{Name: "1a"}}, Steps: steps},
+		{Name: "x", Params: []scriptParam{{Name: "a", Default: "\t"}}, Steps: steps},
+		{Name: "x", Steps: slices.Repeat(steps, 31)},
+	} {
+		if _, err := store.save(def); err == nil {
+			t.Errorf("accepted invalid script %+v", def)
+		}
+	}
+	negative := -1
+	for _, step := range []scriptStep{
+		{Op: "shell"}, {Op: "launch_app"}, {Op: "launch_app", Component: "invalid"}, {Op: "open_url", URL: "file:///private"},
+		{Op: "open_deeplink", URI: "intent://app"}, {Op: "wait_for_text", Query: "  "},
+		{Op: "click_text", Query: "{{unknown}}"}, {Op: "click_text", Query: "{{miss-pelt}}"},
+		{Op: "click_text", Query: "OK", Index: -1}, {Op: "set_text", Query: "Key", Text: "x", TimeoutSec: 16},
+		{Op: "tap", X: 2560}, {Op: "swipe", DurationMS: 701}, {Op: "key", Key: "shell"},
+		{Op: "key", Key: "back", WaitMS: &negative}, {Op: "sleep", MS: 0}, {Op: "sleep", MS: 1, Text: "x"},
+		{Op: "force_stop", PackageName: "bad"}, {Op: "install_apk", FileName: "../a.apk"},
+		{Op: "set_clipboard", Text: strings.Repeat("😀", 2001)},
+	} {
+		if _, err := store.save(scriptDef{Name: "x", Steps: []scriptStep{step}}); err == nil {
+			t.Errorf("accepted invalid step %s", step.Op)
+		}
+	}
+}
+
+func TestScriptTemplates(t *testing.T) {
+	def := scriptDef{Name: "x", Params: []scriptParam{{Name: "q", Required: true}, {Name: "other", Default: "default"}},
+		Steps: []scriptStep{{Op: "set_clipboard", Text: "{{q}}-{{other}}-{{q}}"}}}
+	for _, supplied := range []map[string]string{nil, {"q": ""}, {"q": "a", "extra": "b"}, {"q": "\r"}, {"q": strings.Repeat("中", 1001)}} {
+		if _, err := resolveScriptParams(def, supplied); err == nil {
+			t.Error("invalid parameters accepted")
+		}
+	}
+	values, err := resolveScriptParams(def, map[string]string{"q": "{{other}}\n\t$1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if text, err := renderTemplate(def.Steps[0].Text, values); err != nil || text != "{{other}}\n\t$1-default-{{other}}\n\t$1" {
+		t.Fatalf("recursive substitution: %q %v", text, err)
+	}
+	if _, err := renderTemplate("{{missing}}", values); err == nil {
+		t.Fatal("accepted missing value")
+	}
+	def.Steps = append(def.Steps, scriptStep{Op: "click_text", Query: "{{q}}"})
+	if _, err := resolveScriptParams(def, map[string]string{"q": "a\nb"}); err == nil {
+		t.Fatal("clipboard exception leaked into another field")
+	}
+	for _, step := range []scriptStep{
+		{Op: "open_deeplink", URI: "javascript:{{q}}"}, {Op: "install_apk", FileName: "../{{q}}.apk"},
+		{Op: "open_url", URL: "file:///{{q}}"}, {Op: "force_stop", PackageName: "com..{{q}}"},
+	} {
+		def.Steps = []scriptStep{step}
+		if validateScript(def) == nil {
+			t.Fatal("template concealed an invalid literal", step)
+		}
+	}
+}
+
+func TestDeviceActionValidation(t *testing.T) {
+	for _, tc := range []struct {
+		valid          func(string) bool
+		accept, reject []string
+	}{
+		{validPackageName, []string{"com.example", "A.b_2.Test"}, []string{"", "android", "1a.b", "a.1a", "a..b", "a-b.c", "a." + strings.Repeat("b", 255)}},
+		{validAPKFileName, []string{"app.apk", "应用 (1)+测试_2.ApK", strings.Repeat("中", 176) + ".apk"},
+			[]string{"", ".apk", "a..b.apk", "a/b.apk", `a\b.apk`, "a\n.apk", "a.zip", strings.Repeat("a", 177) + ".apk"}},
+		{validDeepLink, []string{"taobao://item?id=1", "https://example.org/中文", "ab:opaque", "demo:/path"},
+			[]string{"", "file:///x", "javascript:alert(1)", "intent://x", "content://x", "android-app://x", "data:text/plain,x",
+				"https:///path", "https://:80", "taobao://", "XX://item", "a:b", "app://a b", "app:\n", "ab:" + strings.Repeat("x", 2046)}},
+		{validClipboardText, []string{strings.Repeat("😀", 2000)}, []string{strings.Repeat("😀", 2001), "\xff"}},
+	} {
+		for _, raw := range tc.accept {
+			if !tc.valid(raw) {
+				t.Errorf("rejected valid input %.50q", raw)
+			}
+		}
+		for _, raw := range tc.reject {
+			if tc.valid(raw) {
+				t.Errorf("accepted invalid input %.50q", raw)
+			}
+		}
+	}
+}
+
+type fakeScriptBridge struct {
+	calls  [][]string
+	probes []string
+	meta   string
+	fail   error
+}
+
+func (b *fakeScriptBridge) call(ctx context.Context, args ...string) ([]byte, error) {
+	b.calls = append(b.calls, args)
+	if args[0] == "status" {
+		return []byte(`{"visible_top_activity":"com.test/.Top"}`), nil
+	}
+	return []byte(`{"applied":true}`), b.fail
+}
+
+func (b *fakeScriptBridge) observe(ctx context.Context, ws, mode string, readOnly bool, filter, query, format string) ([]byte, string, []byte, string, error) {
+	b.probes = append(b.probes, fmt.Sprintf("%s:%s:%t:%s:%s:%s", ws, mode, readOnly, filter, query, format))
+	id := ""
+	if !readOnly {
+		id = "snap" + strconv.Itoa(len(b.probes))
+	}
+	return []byte(b.meta), id, nil, "", nil
+}
+
+func allowScript() error { return nil }
+
+func TestScriptStepFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, optional := range []bool{true, false} {
+			b := &fakeScriptBridge{meta: `{"controls_count":0,"windows":[]}`}
+			r := scriptRunner{bridge: b}
+			def := scriptDef{Name: "lookup", Steps: []scriptStep{
+				{Op: "sleep", MS: 1},
+				{Op: "click_text", Query: "missing", Optional: optional, TimeoutSec: 1},
+				{Op: "set_clipboard", Text: "continued"},
+			}}
+			run, err := r.executeScript(t.Context(), "ai", def, nil, allowScript)
+			if err != nil || run.OK != optional || run.StepsTotal != 3 || !run.ObserveAgain ||
+				run.TopActivity == nil || *run.TopActivity != "com.test/.Top" || len(run.Results) < 2 {
+				t.Fatalf("wrong run result %+v, %v", run, err)
+			}
+			if item := run.Results[1]; item.Reason != "not_found" || item.Skipped != optional || item.Optional != optional ||
+				item.ElapsedMS != 1000 || item.OK || len(b.probes) != 2 {
+				t.Fatalf("unexpected timeout %+v, probes %v", item, b.probes)
+			}
+			if optional {
+				if run.FailedStep != 0 || len(run.Results) != 3 || !run.Results[2].OK || len(b.calls) != 2 || b.calls[0][0] != "adb-clipboard" {
+					t.Fatal("optional miss stopped the script", run, b.calls)
+				}
+			} else if run.FailedStep != 2 || run.StepsCompleted != 1 || len(run.Results) != 2 || run.Error == "" || len(b.calls) != 1 || b.calls[0][0] != "status" {
+				t.Fatal("required miss did not stop execution", run, b.calls)
+			}
+		}
+	})
+}
+
+func TestScriptGuardInterruptsOptionalSteps(t *testing.T) {
+	def := scriptDef{Name: "stop", Steps: []scriptStep{{Op: "set_clipboard", Text: "must not run", Optional: true}}}
+	b := &fakeScriptBridge{}
+	r := scriptRunner{bridge: b}
+	checks := 0
+	_, err := r.executeScript(t.Context(), "ai", def, nil, func() error {
+		checks++
+		if checks == 2 {
+			return errHeld
+		}
+		return nil
+	})
+	if !errors.Is(err, errHeld) || checks != 2 || len(b.calls) != 0 {
+		t.Fatal("guard failure was skipped", err, checks, b.calls)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Millisecond)
+		defer cancel()
+		def.Steps = append([]scriptStep{{Op: "sleep", MS: 100, Optional: true}}, def.Steps...)
+		_, err := r.executeScript(ctx, "ai", def, nil, allowScript)
+		if !errors.Is(err, context.DeadlineExceeded) || len(b.calls) != 0 {
+			t.Fatal("cancelled sleep was skipped", err, b.calls)
+		}
+	})
+}
+
+func TestScriptActionsAndSnapshots(t *testing.T) {
+	b := &fakeScriptBridge{meta: `{"windows":[{"nodes":[
+		{"control_id":1,"in_viewport":true},
+		{"control_id":2,"clickable":true,"editable":true},
+		{"control_id":3,"in_viewport":true,"clickable":true}]},
+		{"nodes":[{"control_id":4,"in_viewport":true,"clickable":true},
+		{"control_id":5,"in_viewport":true,"editable":true}]}]}`}
+	var waits []time.Duration
+	r := scriptRunner{bridge: b, waitStable: func(ctx context.Context, ws string, d time.Duration, seq *uint64) (string, *string, bool) {
+		waits = append(waits, d)
+		return "stable", nil, false
+	}}
+	touch, accessibility, zero := true, false, 0
+	def := scriptDef{Name: "all", Params: []scriptParam{{Name: "q", Required: true}}, Steps: []scriptStep{
+		{Op: "launch_app", Component: "com.test/.Main"},
+		{Op: "open_url", URL: "https://example.org/{{q}}"},
+		{Op: "open_deeplink", URI: "taobao://item"},
+		{Op: "wait_for_text", Query: "{{q}}"},
+		{Op: "click_text", Query: "OK"},
+		{Op: "click_text", Query: "OK", Index: 1, ByTouch: &touch, WaitMS: &zero},
+		{Op: "click_text", Query: "OK", ByTouch: &accessibility, WaitMS: &zero},
+		{Op: "set_text", Query: "Search", Text: "{{q}}"},
+		{Op: "tap", X: 2559, Y: 1},
+		{Op: "swipe", X1: 30, Y1: 50, X2: 70, Y2: 90, DurationMS: 700, WaitMS: &zero},
+		{Op: "key", Key: "back", WaitMS: &zero},
+		{Op: "force_stop", PackageName: "com.test"},
+		{Op: "install_apk", FileName: "测试 (1).apk"},
+		{Op: "set_clipboard", Text: "{{q}}"},
+	}}
+	run, err := r.executeScript(t.Context(), "human", def, map[string]string{"q": "value"}, allowScript)
+	if err != nil || !run.OK || run.StepsCompleted != len(def.Steps) {
+		t.Fatalf("run failed: %+v %v", run, err)
+	}
+	want := [][]string{
+		{"ai-launch", "human", "com.test/.Main"},
+		{"ai-open-url", "human", "https://example.org/value"},
+		{"adb-deeplink", "human", "taobao://item"},
+		{"ai-action", "human", "snap2", "click", "3", ""},
+		{"ai-action", "human", "snap3", "click_touch", "4", ""},
+		{"ai-action", "human", "snap4", "click_a11y", "3", ""},
+		{"ai-action", "human", "snap5", "set_text", "5", "value"},
+		{"ai-action", "human", "snap6", "tap", "2559,1", ""},
+		{"ai-action", "human", "snap7", "swipe", "30,50,70,90,700", ""},
+		{"ai-action", "human", "snap8", "key", "back", ""},
+		{"adb-force-stop", "human", "com.test"},
+		{"adb-install-apk", "测试 (1).apk"},
+		{"adb-clipboard", "set", "value"},
+		{"status", "human"},
+	}
+	if !slices.EqualFunc(b.calls, want, slices.Equal[[]string]) {
+		t.Fatalf("wrong bridge calls: %v", b.calls)
+	}
+	if !slices.Equal(waits, []time.Duration{800 * time.Millisecond, 600 * time.Millisecond, 1500 * time.Millisecond}) ||
+		b.probes[0] != "human:controls:true:all:value:jpeg" || b.probes[1] != "human:controls:false:all:OK:jpeg" ||
+		b.probes[5] != "human:controls:false:interactive::jpeg" {
+		t.Fatal("wrong wait or observation", waits, b.probes)
+	}
+}
+
+func TestScriptPreflightAndSanitizedFailure(t *testing.T) {
+	b := &fakeScriptBridge{fail: bridgeRejection("IOException: APK install failed: secret\nstack")}
+	r := scriptRunner{bridge: b}
+	def := scriptDef{Name: "test", Params: []scriptParam{{Name: "file"}}, Steps: []scriptStep{
+		{Op: "install_apk", FileName: "ok.apk"}, {Op: "install_apk", FileName: "{{file}}"},
+	}}
+	if _, err := r.executeScript(t.Context(), "ai", def, map[string]string{"file": "../bad.apk"}, allowScript); err == nil || len(b.calls) != 0 {
+		t.Fatal("invalid late parameter allowed an earlier write")
+	}
+	run, err := r.executeScript(t.Context(), "ai", def, map[string]string{"file": "good.apk"}, allowScript)
+	if err != nil || run.OK || run.FailedStep != 1 || run.Results[0].Reason != "APK install failed" || strings.Contains(run.Error, "secret") {
+		t.Fatal("bridge exception not sanitized", run, err)
+	}
+}
+
+func TestScriptsHTTP(t *testing.T) {
+	store := testScriptStore(t, t.TempDir())
+	s := &console{address: "127.0.0.1:8443", screens: &workspaces{human: workspaceState{manual: true}},
+		token: "paired", tokenExpiry: time.Now().Add(time.Hour)}
+	handler := s.routes()
+	const origin = "https://127.0.0.1:8443"
+	request := func(path, body string, paired bool, from string, want int) string {
+		t.Helper()
+		method := "POST"
+		if path == "" {
+			method = "GET"
+		}
+		req := httptest.NewRequest(method, origin+"/api/scripts"+path, strings.NewReader(body))
+		if from != "" {
+			req.Header.Set("Origin", from)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if paired {
+			req.AddCookie(&http.Cookie{Name: cookieName, Value: s.token})
+		}
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Code != want {
+			t.Fatalf("%s: got %d want %d: %s", path, w.Code, want, w.Body.String())
+		}
+		return w.Body.String()
+	}
+	const del = `{"name":"demo"}`
+	const run = `{"name":"demo","workspace":"human"}`
+	request("", "", false, "", 401)
+	request("/delete", del, false, origin, 401)
+	request("/run", run, false, origin, 401)
+	request("", "", true, "", 503)
+	request("/delete", del, true, origin, 503)
+	request("/run", run, true, origin, 503)
+	s.scripts = store
+	if _, err := store.save(scriptDef{Name: "demo", Steps: []scriptStep{{Op: "sleep", MS: 1}}}); err != nil {
+		t.Fatal(err)
+	}
+	request("", "", true, "https://other.invalid", 403)
+	request("/delete", del, true, "https://other.invalid", 403)
+	request("/delete", del, true, "", 403)
+	request("/delete", del+strings.Repeat(" ", 512), true, origin, 400)
+	request("/run", run+strings.Repeat(" ", 16<<10), true, origin, 400)
+	var list struct {
+		Scripts []scriptDef `json:"scripts"`
+	}
+	if json.Unmarshal([]byte(request("", "", true, "", 200)), &list) != nil || len(list.Scripts) != 1 || list.Scripts[0].Name != "demo" {
+		t.Fatal("unexpected script list", list)
+	}
+	if msg := request("/run", `{"name":"demo","workspace":"ai"}`, true, origin, 409); !strings.Contains(msg, "Take over this screen") {
+		t.Fatal(msg)
+	}
+	s.screens.human.ops.Lock()
+	msg := request("/run", run, true, origin, 409)
+	s.screens.human.ops.Unlock()
+	if !strings.Contains(msg, "Workspace is busy") {
+		t.Fatal(msg)
+	}
+	request("/run", `{"name":"demo","workspace":"human","timeout_sec":4}`, true, origin, 400)
+	request("/run", `{"name":"demo","workspace":"human","params":{"unknown":"param"}}`, true, origin, 400)
+	if s.screens.human.cancel != nil {
+		t.Fatal("cancel not cleared on invalid parameters")
+	}
+	if body := request("/run", run, true, origin, 200); !strings.Contains(body, `"steps_completed":1`) {
+		t.Fatal(body)
+	}
+	if body := request("/delete", del, true, origin, 200); !strings.Contains(body, `"deleted":true`) {
+		t.Fatal(body)
+	}
+	request("/delete", del, true, origin, 404)
+	request("/run", run, true, origin, 404)
+	if body := request("", "", true, "", 200); strings.TrimSpace(body) != `{"scripts":[]}` {
+		t.Fatal(body)
+	}
+}
+
+func TestScriptWebLogoutCancelsSleep(t *testing.T) {
+	store := testScriptStore(t, t.TempDir())
+	if _, err := store.save(scriptDef{Name: "slow", Steps: []scriptStep{{Op: "sleep", MS: 30000, Optional: true}}}); err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		s := &console{scripts: store, screens: &workspaces{human: workspaceState{manual: true}}, token: "paired", tokenExpiry: time.Now().Add(time.Hour)}
+		req := httptest.NewRequest("POST", "/api/scripts/run", strings.NewReader(`{"workspace":"human","name":"slow"}`))
+		req.AddCookie(&http.Cookie{Name: cookieName, Value: s.token})
+		w := httptest.NewRecorder()
+		start := time.Now()
+		go s.runScriptHTTP(w, req)
+		synctest.Wait()
+		if s.screens.human.cancel == nil {
+			t.Fatal("missing cancellation binding")
+		}
+		// A manual display may concurrently serve an unrelated MCP read.
+		other, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		s.mu.Lock()
+		s.screens.ai.manual, s.screens.ai.cancel = true, cancel
+		s.endBrowserLocked()
+		s.mu.Unlock()
+		synctest.Wait()
+		if time.Since(start) != 0 || w.Code != 401 || s.screens.human.cancel != nil || other.Err() != nil || !s.screens.human.ops.TryLock() {
+			t.Fatal("logout did not immediately release script", w.Code)
+		}
+		s.screens.human.ops.Unlock()
+	})
+}
+
+func TestScriptMCPInterruption(t *testing.T) {
+	store := testScriptStore(t, t.TempDir())
+	if _, err := store.save(scriptDef{Name: "slow", Steps: []scriptStep{{Op: "sleep", MS: 30000, Optional: true}}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, reason := range []string{"takeover", "revocation"} {
+		t.Run(reason, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				token := strings.Repeat("a", 64)
+				hash := sha256.Sum256([]byte(token))
+				s := &console{scripts: store, screens: &workspaces{digest: hash[:], ai: workspaceState{revision: 1, snapshot: "old"}}}
+				req := &mcp.CallToolRequest{Extra: &mcp.RequestExtra{Header: make(http.Header)}}
+				req.Extra.Header.Set("Authorization", "Bearer "+token)
+				req.Extra.Header.Set(admissionHeader("ai"), "1")
+				start := time.Now()
+				done := make(chan error, 1)
+				go func() {
+					_, _, err := s.runScriptTool(t.Context(), req, runScriptArgs{Name: "slow"})
+					done <- err
+				}()
+				synctest.Wait()
+				a := &s.screens.ai
+				if a.cancel == nil || a.snapshot != "" {
+					t.Fatal("script did not acquire the workspace")
+				}
+				s.mu.Lock()
+				if reason == "takeover" {
+					a.switching = true
+					a.revision++
+				} else {
+					s.screens.digest = nil
+				}
+				a.invalidate()
+				s.mu.Unlock()
+				err := <-done
+				if err == nil || !strings.Contains(err.Error(), "access_changed") || time.Since(start) != 0 || a.cancel != nil || !a.ops.TryLock() {
+					t.Fatal("script did not release the workspace immediately", err)
+				}
+				a.ops.Unlock()
+			})
+		})
+	}
+}
+
+func TestDeviceRejectionMessages(t *testing.T) {
+	for _, prefix := range []string{"Protected system package", "Invalid package", "Invalid APK", "APK install", "Download directory", "Clipboard", "Invalid deep link"} {
+		if got := deviceRejection("IOException: " + prefix + ": private\nstack"); got != prefix {
+			t.Errorf("unexpected device error %q", got)
+		}
+	}
+	if got := deviceRejection("IOException: unrelated stack mentioning Clipboard"); got != "" {
+		t.Fatalf("exposed unrelated failure: %q", got)
+	}
+}
+
+func TestScriptMCP(t *testing.T) {
+	token := strings.Repeat("c", 64)
+	digest := sha256.Sum256([]byte(token))
+	s := &console{address: "127.0.0.1:8443", screens: &workspaces{digest: digest[:], ai: workspaceState{revision: 1}, human: workspaceState{manual: true}}}
+	handler := s.routes()
+	call := func(tool, arguments string, wantErr bool, fragment string) {
+		t.Helper()
+		body := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":%q,"arguments":%s}}`, tool, arguments)
+		req := httptest.NewRequest("POST", "https://"+s.address+"/mcp", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		req.Header.Set("MCP-Protocol-Version", "2025-06-18")
+		req.Header.Set("Authorization", "Bearer "+token)
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		var reply struct {
+			Result mcp.CallToolResult `json:"result"`
+		}
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &reply) != nil || reply.Result.IsError != wantErr ||
+			len(reply.Result.Content) == 0 || !strings.Contains(reply.Result.Content[0].(*mcp.TextContent).Text, fragment) {
+			t.Fatalf("%s: %d %s", tool, w.Code, w.Body.String())
+		}
+	}
+	call("manage_script", `{"action":"list"}`, true, "script store unavailable")
+	call("run_script", `{"name":"missing"}`, true, "script store unavailable")
+	s.scripts = testScriptStore(t, t.TempDir())
+	call("manage_script", `{"action":"save","script":{"name":"demo","params":[{"name":"q","required":true}],"steps":[{"op":"sleep","ms":1}]}}`, false, `"saved":true`)
+	call("manage_script", `{"workspace":"human","action":"get","name":"demo"}`, false, "demo")
+	call("manage_script", `{"workspace":"human","action":"delete","name":"demo"}`, true, "human_intervention")
+	call("run_script", `{"name":"demo"}`, true, "missing required parameter")
+	call("run_script", `{"name":"demo","params":{"q":"value"},"timeout_sec":5}`, false, `"steps_completed":1`)
+	call("run_script", `{"name":"demo","timeout_sec":61}`, true, "5..60")
+	call("manage_script", `{"action":"delete","name":"demo"}`, false, `"deleted":true`)
+	call("run_script", `{"name":"demo"}`, true, "script not found")
+	call("device_action", `{"workspace":"human","action":"list_packages","query":"\n"}`, true, "Invalid package query")
+	call("device_action", `{"workspace":"human","action":"force_stop","package_name":"com.example"}`, true, "human_intervention")
+	call("device_action", `{"action":"install_apk","file_name":"../bad.apk"}`, true, "Invalid APK filename")
+	call("device_action", `{"action":"open_deeplink","uri":"intent://invalid"}`, true, "Invalid deep link")
+	call("device_action", `{"action":"set_clipboard"}`, true, "text is required")
+}

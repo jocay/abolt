@@ -44,6 +44,7 @@ const state = {
   retry: null, attempts: 0, blocked: false, lease: null, deadline: null,
   firstDeadline: null, waitingForApp: false,
   statusTimer: null, statusRequest: null, appsRequest: null, appsLoaded: false, gesture: null,
+  scripts: [], scriptsLoaded: false, scriptsRequest: null, scriptRunning: false,
   input: null, rotating: false, composing: false, commitTimer: null,
   video: presets.default, startedAt: 0, firstFrameMs: null, stats: null,
   mode: savedModes.human, decoder: null, lowDelay: false,
@@ -333,6 +334,9 @@ function friendly(error) {
     "Invalid video settings": "画质参数超出可用范围，请重新选择。",
     "Video configuration failed": "手机无法启动当前画质，请降低分辨率或帧率。",
     "Workspace ownership changed": "这块屏的控制权已变化，请查看当前状态。",
+    "Take over this screen to run a script": "请先接管当前屏后再运行脚本。",
+    "Workspace is busy": "当前屏正在执行其他操作，请稍后再试。",
+    "script not found": "脚本不存在或已被删除，请刷新列表。",
     "AI control paused; check ownership before retrying": "切换未完成，AI 操作已暂停。请确认手机状态后重试。",
   };
   if (messages[message]) return messages[message];
@@ -675,6 +679,13 @@ function render() {
   $("send").disabled = !canPoint();
   $("launch").disabled = !canControl() || !$("app").value;
   $("refresh").disabled = !state.paired || !!state.appsRequest;
+  const hasScript = !!selectedScript();
+  $("scripts-refresh").disabled = !state.paired || !!state.scriptsRequest || state.scriptRunning;
+  $("script-select").disabled = !hasScript || state.scriptRunning;
+  $("script-run").disabled = !hasScript || !canControl() || state.scriptRunning;
+  $("script-run").textContent = state.scriptRunning ? "执行中…" : "一键执行";
+  $("script-steps-toggle").disabled = !hasScript;
+  $("script-delete").disabled = !hasScript || state.scriptRunning;
   screen.setAttribute("aria-disabled", String(!canPoint()));
   const ws = state.status?.workspaces?.[state.workspace];
   const unavailable = !state.statusFresh ? statusUnavailableInfo() : null;
@@ -794,6 +805,13 @@ function requirePairing() {
   state.appsLoaded = false;
   state.statusRequest?.abort();
   state.appsRequest?.abort();
+  scriptSession++;
+  state.scriptsRequest?.abort();
+  state.scriptsRequest = null;
+  state.scripts = [];
+  state.scriptsLoaded = false;
+  state.scriptRunning = false;
+  renderScriptsList();
   clearTimeout(state.statusTimer);
   void disconnect();
   $("conn").textContent = "等待登录";
@@ -1205,6 +1223,7 @@ async function refreshStatus() {
         state.blocked = false;
       }
       if (hadError && !state.blocked) showMessage();
+      if (!state.scriptsLoaded) void refreshScripts();
       const restricted = deviceRestrictionInfo();
       if (restricted) {
         clearPreview();
@@ -1288,6 +1307,162 @@ async function refreshApps() {
   } finally {
     if (state.appsRequest === request) state.appsRequest = null;
     render();
+  }
+}
+
+// Ignore late run/delete responses after the browser has signed in again.
+let scriptSession = 0;
+
+function showScriptResult(message = "", tone = "") {
+  const result = $("script-result");
+  result.textContent = message;
+  result.dataset.tone = tone;
+  result.hidden = !message;
+}
+
+function scriptError(error) {
+  if (error.status === 401) requirePairing();
+  else showScriptResult(friendly(error), "error");
+}
+
+async function refreshScripts() {
+  if (!state.paired || state.scriptsRequest) return;
+  const request = new AbortController();
+  state.scriptsRequest = request;
+  render();
+  try {
+    const result = await api("/api/scripts", undefined, { signal: request.signal });
+    if (request.signal.aborted || !state.paired) return;
+    state.scripts = Array.isArray(result?.scripts) ? result.scripts : [];
+    state.scriptsLoaded = true;
+    renderScriptsList();
+    return true;
+  } catch (error) {
+    if (!request.signal.aborted) scriptError(error);
+  } finally {
+    if (state.scriptsRequest === request) state.scriptsRequest = null;
+    render();
+  }
+}
+
+function selectedScript() {
+  const name = $("script-select").value;
+  return state.scripts.find(script => script.name === name);
+}
+
+function renderScriptsList() {
+  const select = $("script-select");
+  const selected = selectedScript();
+  select.replaceChildren(...state.scripts.map(s => new Option(`${s.title || s.name} · ${s.steps?.length || 0} 步`, s.name)));
+  if (selected) select.value = selected.name;
+  $("scripts-body").hidden = !state.scripts.length;
+  $("scripts-note").hidden = !!state.scripts.length;
+  renderSelectedScript();
+}
+
+function formatScriptStep(step, index) {
+  const parts = [`${index + 1}. ${step.op}`];
+  const target = step.component || step.url || step.uri || step.key || step.package_name || step.file_name;
+  if (target) parts.push(target);
+  if (step.query) parts.push(JSON.stringify(step.query));
+  if (step.text) parts.push(JSON.stringify(step.text));
+  if (step.op === "tap") parts.push(`(${step.x ?? 0}, ${step.y ?? 0})`);
+  if (step.op === "swipe") {
+    parts.push(`(${step.x1 ?? 0}, ${step.y1 ?? 0}) → (${step.x2 ?? 0}, ${step.y2 ?? 0}) ${step.duration_ms}ms`);
+  }
+  if (step.op === "sleep") parts.push(`${step.ms}ms`);
+  if (step.index) parts.push(`index=${step.index}`);
+  if (step.by_touch != null) parts.push(step.by_touch ? "触摸" : "无障碍");
+  if (step.timeout_sec) parts.push(`超时 ${step.timeout_sec}s`);
+  if (step.wait_ms != null) parts.push(`等待 ${step.wait_ms}ms`);
+  if (step.optional) parts.push("(可选)");
+  return parts.join(" ");
+}
+
+function setScriptStepsExpanded(expanded) {
+  $("script-steps-view").hidden = !expanded;
+  $("script-steps-toggle").setAttribute("aria-expanded", String(expanded));
+  $("script-steps-toggle").textContent = expanded ? "收起步骤" : "查看步骤";
+}
+
+function renderSelectedScript() {
+  const script = selectedScript();
+  $("script-desc").textContent = script?.description || "";
+  $("script-desc").hidden = !script?.description;
+  const params = $("script-params");
+  params.replaceChildren();
+  params.hidden = !script?.params?.length;
+  for (const p of script?.params || []) {
+    const label = document.createElement("label");
+    label.textContent = `${p.name}${p.required ? " *" : ""}`;
+    const input = document.createElement("input");
+    input.type = "text";
+    input.dataset.paramName = p.name;
+    input.required = !!p.required;
+    input.value = p.default || "";
+    input.placeholder = p.description || "";
+    input.maxLength = 1000;
+    label.append(input);
+    params.append(label);
+  }
+  $("script-steps-view").textContent = (script?.steps || []).map(formatScriptStep).join("\n");
+  setScriptStepsExpanded(false);
+  if (!state.scriptRunning) showScriptResult();
+}
+
+async function runSelectedScript() {
+  const script = selectedScript();
+  if (!script || !canControl() || state.scriptRunning) return;
+  const params = {};
+  for (const input of $("script-params").querySelectorAll("input[data-param-name]")) {
+    const name = input.dataset.paramName;
+    if (input.required && input.value === "") {
+      showScriptResult(`请填写必填参数：${name}`, "error");
+      input.focus();
+      return;
+    }
+    params[name] = input.value;
+  }
+  const session = scriptSession;
+  state.scriptRunning = true;
+  clearGesture();
+  resetTyping();
+  render();
+  showScriptResult(`正在当前屏执行脚本「${script.title || script.name}」…`);
+  try {
+    const res = await api("/api/scripts/run", { workspace: state.workspace, name: script.name, params }, { timeout: 68000 });
+    if (session !== scriptSession) return;
+    const progress = `${res.steps_completed}/${res.steps_total} 步`;
+    if (res.ok === true) {
+      const skipped = res.results?.filter(step => step.skipped).length || 0;
+      const note = skipped ? `，跳过 ${skipped} 个可选步骤` : "";
+      showScriptResult(`执行完成（${progress}${note}，耗时 ${(res.elapsed_ms / 1000).toFixed(1)}s）`, "ok");
+    } else {
+      showScriptResult(`第 ${res.failed_step} 步失败：${res.error || "执行未完成"}（已完成 ${progress}）`, "error");
+    }
+  } catch (error) {
+    if (session === scriptSession) scriptError(error);
+  } finally {
+    if (session === scriptSession) {
+      state.scriptRunning = false;
+      render();
+      void refreshStatus();
+    }
+  }
+}
+
+async function deleteSelectedScript() {
+  const script = selectedScript();
+  if (!script || state.scriptRunning || !window.confirm(`确定删除脚本「${script.title || script.name}」吗？`)) return;
+  const session = scriptSession;
+  try {
+    await api("/api/scripts/delete", { name: script.name });
+    if (session !== scriptSession) return;
+    state.scriptsRequest?.abort();
+    state.scriptsRequest = null;
+    if (await refreshScripts()) showScriptResult(`已删除脚本「${script.title || script.name}」。`, "ok");
+  } catch (error) {
+    if (session === scriptSession) scriptError(error);
   }
 }
 
@@ -2021,6 +2196,11 @@ $("launch").addEventListener("click", () => void control("launch", { value: $("a
 $("send").addEventListener("click", () => void control("text", { value: $("text").value }));
 $("app").addEventListener("change", render);
 $("refresh").addEventListener("click", () => void refreshApps());
+$("scripts-refresh").addEventListener("click", () => void refreshScripts());
+$("script-select").addEventListener("change", renderSelectedScript);
+$("script-steps-toggle").addEventListener("click", () => setScriptStepsExpanded($("script-steps-view").hidden));
+$("script-run").addEventListener("click", runSelectedScript);
+$("script-delete").addEventListener("click", deleteSelectedScript);
 $("owner-button").addEventListener("click", changeOwner);
 $("wake-device").addEventListener("click", async () => {
   if (!state.paired || state.waking) return;
@@ -2058,6 +2238,7 @@ async function startPaired() {
   await refreshStatus();
   if (!state.paired || state.suspended) return;
   if (state.statusFresh && !deviceRestriction() && !state.appsLoaded) void refreshApps();
+  if (!state.scriptsLoaded) void refreshScripts();
   void connect();
 }
 

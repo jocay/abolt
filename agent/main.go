@@ -182,6 +182,9 @@ func serve(dir, keyFile string) error {
 	web, err := openWebLogin(dir)
 	if err != nil { return err }
 	defer web.file.Close()
+	scripts, err := openScriptStore(dir)
+	if err != nil { return err }
+	defer scripts.close()
 	if err := dropPrivileges(); err != nil { return fmt.Errorf("drop network agent privileges: %w", err) }
 	address := net.JoinHostPort(ip.String(), "8443")
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
@@ -189,6 +192,7 @@ func serve(dir, keyFile string) error {
 	s, err := newConsole(ctx, bridge{key: key}, ip, address, fingerprint)
 	if err != nil { return err }
 	s.screens = screens
+	s.scripts = scripts
 	s.web = web
 	s.publicOrigin, s.publicHost = publicOrigin, publicHost
 	s.publicCert = pem.EncodeToMemory(&pem.Block{Type:"CERTIFICATE", Bytes:cert.Certificate[0]})
@@ -206,8 +210,8 @@ func serve(dir, keyFile string) error {
 		IdleTimeout: 35*time.Second, MaxHeaderBytes: 16<<10,
 	}
 	go func() { <-ctx.Done(); _ = server.Close(); _ = local.Close(); s.close() }()
-	log.Printf("P4.3 listening at https://%s", address)
-	if publicOrigin != "" { log.Printf("P4.3 trusted public origin: %s", publicOrigin) }
+	log.Printf("P4.4 listening at https://%s", address)
+	if publicOrigin != "" { log.Printf("P4.4 trusted public origin: %s", publicOrigin) }
 	err = server.ServeTLS(ln, "", "")
 	s.close()
 	if errors.Is(err, http.ErrServerClosed) { return nil }

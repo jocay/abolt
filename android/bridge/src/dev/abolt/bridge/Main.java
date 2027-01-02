@@ -4,10 +4,13 @@ import android.accessibilityservice.AccessibilityServiceInfo;
 import android.app.ActivityManager;
 import android.app.KeyguardManager;
 import android.app.UiAutomation;
+import android.content.ClipData;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.hardware.display.DisplayManager;
@@ -17,6 +20,7 @@ import android.net.LocalSocketAddress;
 import android.os.BatteryManager;
 import android.os.Build;
 import android.os.HandlerThread;
+import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
 import android.os.SystemClock;
@@ -48,11 +52,14 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.security.MessageDigest;
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.Executors;
@@ -138,6 +145,10 @@ public final class Main {
                 }
                 return;
             }
+            if (args.length == 2 && "clipboard-helper".equals(args[0])) {
+                clipboardHelper(args[1]);
+                return;
+            }
             if (args.length == 0) {
                 throw new IllegalArgumentException("Missing command");
             }
@@ -149,6 +160,53 @@ public final class Main {
             System.err.println(message(e));
             System.exit(1);
         }
+    }
+
+    // Android 16 ClipboardService allows background primary-clip reads for
+    // shell (UID 2000 / com.android.shell) but denies UID 0 without a focused
+    // window. Drop from root to UID 2000 inside this short-lived helper after
+    // app_process has loaded core-bridge.jar from /data/adb.
+    private static void clipboardHelper(String mode) throws Exception {
+        if (!"get".equals(mode) && !"set".equals(mode)) {
+            throw new IllegalArgumentException("Invalid clipboard helper mode");
+        }
+        Os.setgid(2000);
+        Os.setuid(2000);
+        if (Os.getuid() != 2000 || Os.geteuid() != 2000) {
+            throw new SecurityException("Could not drop clipboard helper to shell UID");
+        }
+        Class<?> sm = Class.forName("android.os.ServiceManager");
+        IBinder binder = (IBinder) sm.getMethod("getService", String.class).invoke(null, "clipboard");
+        if (binder == null) throw new IllegalStateException("Clipboard service unavailable");
+        Class<?> stub = Class.forName("android.content.IClipboard$Stub");
+        Object ic = stub.getMethod("asInterface", IBinder.class).invoke(null, binder);
+        Class<?> iface = ic.getClass().getInterfaces()[0];
+        if ("set".equals(mode)) {
+            byte[] raw = System.in.readNBytes(32768);
+            String text = new String(raw, StandardCharsets.UTF_8);
+            if (text.length() > 4000) throw new IllegalArgumentException("Clipboard text too long");
+            Method set = iface.getMethod("setPrimaryClip",
+                    ClipData.class, String.class, String.class, int.class, int.class);
+            set.invoke(ic, ClipData.newPlainText("abolt", text), "com.android.shell", null, 0, 0);
+            return;
+        }
+        Method get = iface.getMethod("getPrimaryClip", String.class, String.class, int.class, int.class);
+        ClipData clip = (ClipData) get.invoke(ic, "com.android.shell", null, 0, 0);
+        String text = "";
+        for (int i = 0; clip != null && i < clip.getItemCount(); i++) {
+            ClipData.Item item = clip.getItemAt(i);
+            CharSequence value = item.getText();
+            if (value == null || value.length() == 0) value = item.getHtmlText();
+            if ((value == null || value.length() == 0) && item.getUri() != null) {
+                value = item.getUri().toString();
+            }
+            if (value != null && value.length() > 0) {
+                text = value.toString();
+                break;
+            }
+        }
+        System.out.write(text.getBytes(StandardCharsets.UTF_8));
+        System.out.flush();
     }
 
     private static void client(String[] args) throws Exception {
@@ -212,6 +270,8 @@ public final class Main {
                 if (agent && !List.of("status", "apps", "launch-app", "gesture", "pointer",
                         "scroll", "key", "text", "insert", "orient", "video-sync", "video-bitrate",
                         "ai-observe", "ai-action", "ai-launch", "ai-open-url", "ai-preview", "ai-reset",
+                        "adb-packages", "adb-force-stop", "adb-downloads", "adb-install-apk",
+                        "adb-clipboard", "adb-deeplink",
                         "unattended-ensure", "admin-info", "admin-unattended", "admin-startup-black",
                         "admin-lock-policy", "admin-panel-restore", "admin-panel-off", "admin-logs",
                         "admin-logs-rotate", "admin-web-restart", "admin-wake").contains(args[0])) {
@@ -443,6 +503,7 @@ public final class Main {
         private static final Path CONFIG_DIR = Path.of("/data/adb/abolt");
         private static final Path MODULE_DIR = Path.of("/data/adb/modules/abolt");
         private static final Path RUNTIME_DIR = MODULE_DIR.resolve("runtime");
+        private static final Path DOWNLOAD_DIR = Path.of("/storage/emulated/0/Download");
         private static final List<String> LOG_NAMES = List.of("bridge", "agent", "panel");
         private static final int MAX_LOG_BYTES = 128 * 1024;
 
@@ -696,7 +757,7 @@ public final class Main {
             synchronized (target) {
                 boolean shared = switch (args[0]) {
                     case "controls", "text", "insert", "ai-observe" -> true;
-                    case "ai-action" -> args.length == 6 && !List.of("tap", "swipe", "key").contains(args[3]);
+                    case "ai-action" -> (args.length == 6 || args.length == 7) && !List.of("tap", "swipe", "key").contains(args[3]);
                     default -> false;
                 };
                 if (shared) {
@@ -710,6 +771,29 @@ public final class Main {
             // Queued RPCs may outlive the browser lease or a handover.
             if (agent) requireConnected(socket);
             switch (args[0]) {
+                case "adb-packages":
+                    requireLocalSession();
+                    if (args.length != 1 && args.length != 2) throw new IllegalArgumentException("Usage: adb-packages [QUERY]");
+                    return json(adbPackages(args.length == 2 ? args[1] : ""));
+                case "adb-force-stop":
+                    if (args.length != 3) throw new IllegalArgumentException("Usage: adb-force-stop WS PACKAGE");
+                    return json(adbForceStop(workspace(args[1]), args[2], socket));
+                case "adb-downloads":
+                    requireLocalSession();
+                    if (args.length != 1) throw new IllegalArgumentException("Usage: adb-downloads");
+                    return json(adbDownloads());
+                case "adb-install-apk":
+                    requireLocalSession();
+                    if (args.length != 2) throw new IllegalArgumentException("Usage: adb-install-apk FILENAME");
+                    return json(adbInstallApk(args[1], socket));
+                case "adb-clipboard":
+                    requireLocalSession();
+                    return json(adbClipboard(args, socket));
+                case "adb-deeplink":
+                    if ((args.length != 3 && !(args.length == 4 && "manual".equals(args[3])))) {
+                        throw new IllegalArgumentException("Usage: adb-deeplink WS URI");
+                    }
+                    return json(adbDeeplink(workspace(args[1]), args[2], socket, args.length == 4));
                 case "admin-info":
                     if (args.length != 1) throw new IllegalArgumentException("Usage: admin-info");
                     return json(adminInfo());
@@ -829,7 +913,7 @@ public final class Main {
                 }
                 case "ai-observe": {
                     if ((args.length != 4 && args.length != 7) || !List.of("controls", "image", "both").contains(args[2])
-                            || !List.of("true", "false").contains(args[3])) {
+                            || !List.of("true", "false", "manual").contains(args[3])) {
                         throw new IllegalArgumentException("Invalid observation");
                     }
                     String filter = args.length == 7 && !args[4].isEmpty() ? args[4] : "all";
@@ -840,11 +924,12 @@ public final class Main {
                         throw new IllegalArgumentException("Invalid observation options");
                     }
                     Workspace ws = workspace(args[1]);
-                    boolean readOnly = Boolean.parseBoolean(args[3]);
+                    boolean readOnly = "true".equals(args[3]);
+                    boolean allowManualLive = "manual".equals(args[3]);
                     requireActionable(ws, !readOnly);
                     UiAutomation ui = automation();
                     String top = ws.topActivity(runningTasks());
-                    byte[] result = ws.observe(ui, args[2], top, readOnly, filter, query, imageFormat);
+                    byte[] result = ws.observe(ui, args[2], top, readOnly, filter, query, imageFormat, allowManualLive);
                     requireActionable(ws, false);
                     if (!java.util.Objects.equals(top, ws.topActivity(runningTasks()))) {
                         ws.invalidateSnapshot();
@@ -853,7 +938,9 @@ public final class Main {
                     return result;
                 }
                 case "ai-action": {
-                    if (args.length != 6) throw new IllegalArgumentException("Invalid action");
+                    if (args.length != 6 && !(args.length == 7 && "manual".equals(args[6]))) {
+                        throw new IllegalArgumentException("Invalid action");
+                    }
                     Workspace ws = workspace(args[1]);
                     // Never auto-wake to blindly execute a pre-sleep snapshot; reject and force re-observe.
                     requireActionable(ws, false);
@@ -862,19 +949,22 @@ public final class Main {
                     return json(ws.act(ui, args[2], args[3], args[4], args[5], socket, () -> {
                         requireActionable(ws, false);
                         return ws.topActivity(runningTasks());
-                    }, () -> clearVisibleTasks(ws)));
+                    }, () -> clearVisibleTasks(ws), args.length == 7));
                 }
                 case "ai-open-url": {
-                    if (args.length != 3) throw new IllegalArgumentException("Usage: ai-open-url WS URL");
-                    return json(openUrl(workspace(args[1]), args[2], socket));
+                    if (args.length != 3 && !(args.length == 4 && "manual".equals(args[3]))) {
+                        throw new IllegalArgumentException("Usage: ai-open-url WS URL");
+                    }
+                    return json(openUrl(workspace(args[1]), args[2], socket, args.length == 4));
                 }
                 case "ai-launch": {
-                    if (args.length != 3 || !launcherComponents().containsKey(args[2])) {
+                    if ((args.length != 3 && !(args.length == 4 && "manual".equals(args[3])))
+                            || !launcherComponents().containsKey(args[2])) {
                         throw new SecurityException("Component is not an exported launcher activity");
                     }
                     Workspace ws = workspace(args[1]);
                     requireActionable(ws, true);
-                    ws.prepareLaunch();
+                    ws.prepareLaunch(args.length == 4);
                     return json(launch(ws, args[2], socket));
                 }
                 case "status":
@@ -1081,6 +1171,229 @@ public final class Main {
                 }
                 default:
                     throw new IllegalArgumentException("Unknown command: " + args[0]);
+            }
+        }
+
+        private JSONObject adbPackages(String query) throws Exception {
+            if (query.length() > 128 || query.codePoints().anyMatch(Character::isISOControl)) {
+                throw new IllegalArgumentException("Invalid package query");
+            }
+            record Installed(String pkg, String label, String version, boolean system) { }
+            List<Installed> matches = new ArrayList<>();
+            String filter = query.toLowerCase(Locale.ROOT);
+            for (PackageInfo info : packages.getInstalledPackages(PackageManager.PackageInfoFlags.of(0))) {
+                String pkg = info.packageName;
+                ApplicationInfo appInfo = info.applicationInfo;
+                String label = pkg;
+                if (appInfo != null) {
+                    try {
+                        CharSequence value = appInfo.loadLabel(packages);
+                        if (value != null) label = value.toString();
+                    } catch (RuntimeException ignored) {
+                        // A broken label resource must not hide the package.
+                    }
+                }
+                if (!filter.isEmpty() && !pkg.toLowerCase(Locale.ROOT).contains(filter)
+                        && !label.toLowerCase(Locale.ROOT).contains(filter)) continue;
+                matches.add(new Installed(pkg, label.substring(0, Math.min(label.length(), 256)),
+                        info.versionName == null ? "" : info.versionName,
+                        appInfo != null && (appInfo.flags & ApplicationInfo.FLAG_SYSTEM) != 0));
+            }
+            matches.sort(Comparator.comparing(Installed::system)
+                    .thenComparing(Installed::label, String.CASE_INSENSITIVE_ORDER).thenComparing(Installed::pkg));
+            JSONArray result = new JSONArray();
+            for (Installed item : matches.subList(0, Math.min(matches.size(), 200))) {
+                result.put(new JSONObject().put("package_name", item.pkg()).put("label", item.label())
+                        .put("version_name", item.version()).put("system", item.system()));
+            }
+            return new JSONObject().put("packages", result).put("total_matched", matches.size())
+                    .put("truncated", matches.size() > 200);
+        }
+
+        private JSONObject adbForceStop(Workspace ws, String pkg, LocalSocket socket) throws Exception {
+            requireActionable(ws, false);
+            if (List.of("android", "com.android.systemui", "com.android.phone", "com.android.settings",
+                    "com.android.shell", "com.android.launcher", "com.android.launcher3", "com.miui.home",
+                    "com.android.networkstack", "com.android.wifi", "me.weishu.kernelsu", "com.rifsxd.ksunext",
+                    "com.topjohnwu.magisk").contains(pkg) || pkg.startsWith("com.android.providers.")
+                    || pkg.startsWith("com.android.internal.") || pkg.startsWith("com.android.server.")) {
+                throw new IllegalArgumentException("Protected system package cannot be force-stopped");
+            }
+            if (pkg.length() > 256 || !pkg.matches("^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+$")) {
+                throw new IllegalArgumentException("Invalid package name");
+            }
+            requireConnected(socket);
+            try {
+                runCmd(new ProcessBuilder("/system/bin/cmd", "activity", "force-stop", "--user", "0", pkg),
+                        socket, "Force-stop");
+            } finally {
+                ws.invalidateSnapshot();
+            }
+            return new JSONObject().put("workspace_id", ws.id()).put("package_name", pkg).put("stopped", true);
+        }
+
+        private static JSONObject adbDownloads() throws Exception {
+            if (!Files.isDirectory(DOWNLOAD_DIR)) throw new IOException("Download directory unavailable");
+            record Download(String name, long size, long modified) { }
+            List<Download> files = new ArrayList<>();
+            try (var entries = Files.list(DOWNLOAD_DIR)) {
+                var iterator = entries.iterator();
+                while (iterator.hasNext()) {
+                    Path entry = iterator.next();
+                    String name = entry.getFileName().toString();
+                    if (name.startsWith(".") || Files.isSymbolicLink(entry)
+                            || !Files.isRegularFile(entry, LinkOption.NOFOLLOW_LINKS)) continue;
+                    BasicFileAttributes attrs = Files.readAttributes(entry, BasicFileAttributes.class,
+                            LinkOption.NOFOLLOW_LINKS);
+                    if (attrs.isRegularFile()) {
+                        files.add(new Download(name, attrs.size(), attrs.lastModifiedTime().toMillis()));
+                    }
+                }
+            }
+            files.sort(Comparator.comparingLong(Download::modified).reversed());
+            JSONArray result = new JSONArray();
+            for (Download file : files.subList(0, Math.min(files.size(), 100))) {
+                result.put(new JSONObject().put("name", file.name()).put("size_bytes", file.size())
+                        .put("modified_ms", file.modified())
+                        .put("is_apk", file.name().toLowerCase(Locale.ROOT).endsWith(".apk")));
+            }
+            return new JSONObject().put("directory", "/sdcard/Download").put("files", result)
+                    .put("total", files.size()).put("truncated", files.size() > 100);
+        }
+
+        private static JSONObject adbInstallApk(String fileName, LocalSocket socket) throws Exception {
+            if (fileName.isEmpty() || fileName.length() > 180 || fileName.contains("/") || fileName.contains("\\")
+                    || fileName.contains("..") || fileName.codePoints().anyMatch(Character::isISOControl)
+                    || !fileName.matches("^[A-Za-z0-9._()+\\-\u4e00-\u9fa5 ]{1,176}\\.[Aa][Pp][Kk]$")) {
+                throw new IllegalArgumentException("Invalid APK filename");
+            }
+            Path target = DOWNLOAD_DIR.resolve(fileName).normalize();
+            if (!target.getParent().equals(DOWNLOAD_DIR) || Files.isSymbolicLink(target)
+                    || !Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS)) {
+                throw new IllegalArgumentException("Invalid APK file");
+            }
+            // Check the size and stream from the same open file, even if the name is replaced.
+            try (var apk = Files.newByteChannel(target, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
+                long size = apk.size();
+                if (size <= 0 || size > 1024L * 1024L * 1024L) throw new IllegalArgumentException("Invalid APK size");
+                requireConnected(socket);
+                Process child = new ProcessBuilder("/system/bin/cmd", "package", "install", "-r", "-t",
+                        "--user", "0", "-S", Long.toString(size)).redirectErrorStream(true).start();
+                long deadline = SystemClock.elapsedRealtime() + 80000;
+                FutureTask<Boolean> copy = new FutureTask<>(() -> {
+                    try (var stdin = child.getOutputStream()) {
+                        ByteBuffer buffer = ByteBuffer.allocate(64 * 1024);
+                        long remaining = size;
+                        while (remaining > 0) {
+                            buffer.clear();
+                            buffer.limit((int) Math.min(buffer.capacity(), remaining));
+                            int count = apk.read(buffer);
+                            if (count < 0 || !child.isAlive()) return false;
+                            requireConnected(socket);
+                            stdin.write(buffer.array(), 0, count);
+                            remaining -= count;
+                        }
+                        return true;
+                    }
+                });
+                FutureTask<String> output = new FutureTask<>(() -> {
+                    try (InputStream stream = child.getInputStream()) {
+                        byte[] bytes = stream.readNBytes(4096);
+                        byte[] discard = new byte[4096];
+                        while (stream.read(discard) != -1) { }
+                        return decodeTail(bytes, 4096);
+                    }
+                });
+                try {
+                    Thread drain = new Thread(output, "abolt-apk-output");
+                    drain.setDaemon(true);
+                    drain.start();
+                    Thread writer = new Thread(copy, "abolt-apk-input");
+                    writer.setDaemon(true);
+                    writer.start();
+                    while (true) {
+                        requireConnected(socket);
+                        long remaining = deadline - SystemClock.elapsedRealtime();
+                        if (remaining <= 0) throw new IOException("APK install timed out");
+                        if (child.isAlive()) {
+                            child.waitFor(Math.min(200, remaining), TimeUnit.MILLISECONDS);
+                        } else if (output.isDone() && (child.exitValue() != 0 || copy.isDone())) {
+                            break;
+                        } else {
+                            // A pipe can outlive cmd. Keep polling the request until I/O completes.
+                            Thread.sleep(Math.min(20, remaining));
+                        }
+                    }
+                    String out = output.get();
+                    if (child.exitValue() != 0 || !out.contains("Success") || !copy.get()) {
+                        throw new IOException("APK install failed: " + out.trim());
+                    }
+                    return new JSONObject().put("installed", true).put("file_name", fileName)
+                            .put("size_bytes", size).put("output", out.trim());
+                } finally {
+                    if (child.isAlive()) child.destroyForcibly();
+                    copy.cancel(true);
+                    output.cancel(true);
+                }
+            }
+        }
+
+        private JSONObject adbClipboard(String[] args, LocalSocket socket) throws Exception {
+            boolean get = args.length == 2 && "get".equals(args[1]);
+            boolean set = args.length == 3 && "set".equals(args[1]);
+            if (!get && !set) throw new IllegalArgumentException("Usage: adb-clipboard get | set TEXT");
+            if (set && args[2].length() > 4000) throw new IllegalArgumentException("Clipboard text too long");
+            if (Files.isSymbolicLink(MODULE_DIR)) throw new IOException("Unsafe module directory");
+            requireConnected(socket);
+            ProcessBuilder pb = new ProcessBuilder("/system/bin/app_process", "/system/bin",
+                    "dev.abolt.bridge.Main", "clipboard-helper", get ? "get" : "set");
+            pb.environment().put("CLASSPATH", MODULE_DIR.resolve("bin/core-bridge.jar").toString());
+            Process child = pb.start();
+            FutureTask<byte[]> stdoutTask = new FutureTask<>(() -> {
+                try (InputStream in = child.getInputStream()) {
+                    byte[] data = in.readNBytes(32768);
+                    byte[] discard = new byte[4096];
+                    while (in.read(discard) != -1) { }
+                    return data;
+                }
+            });
+            FutureTask<String> stderrTask = new FutureTask<>(() -> {
+                try (InputStream err = child.getErrorStream()) {
+                    byte[] data = err.readNBytes(4096);
+                    byte[] discard = new byte[4096];
+                    while (err.read(discard) != -1) { }
+                    return decodeTail(data, 4096);
+                }
+            });
+            try {
+                Thread outThread = new Thread(stdoutTask, "abolt-clip-out");
+                outThread.setDaemon(true);
+                outThread.start();
+                Thread errThread = new Thread(stderrTask, "abolt-clip-err");
+                errThread.setDaemon(true);
+                errThread.start();
+                try (var stdin = child.getOutputStream()) {
+                    if (set) stdin.write(args[2].getBytes(StandardCharsets.UTF_8));
+                }
+                long deadline = SystemClock.elapsedRealtime() + 6000;
+                while (!child.waitFor(50, TimeUnit.MILLISECONDS)) {
+                    requireConnected(socket);
+                    if (SystemClock.elapsedRealtime() >= deadline) throw new IOException("Clipboard operation timed out");
+                }
+                byte[] outBytes = stdoutTask.get(1, TimeUnit.SECONDS);
+                String errText = stderrTask.get(1, TimeUnit.SECONDS).trim();
+                if (child.exitValue() != 0) {
+                    throw new IOException("Clipboard service failed: " + (errText.isEmpty() ? "exit " + child.exitValue() : errText));
+                }
+                if (set) return new JSONObject().put("written", true).put("length", args[2].length());
+                String raw = new String(outBytes, StandardCharsets.UTF_8);
+                boolean truncated = raw.length() > 4000;
+                String text = truncated ? raw.substring(0, 4000) : raw;
+                return new JSONObject().put("text", text).put("length", text.length()).put("truncated", truncated);
+            } finally {
+                if (child.isAlive()) child.destroyForcibly();
+                stdoutTask.cancel(true);
+                stderrTask.cancel(true);
             }
         }
 
@@ -1346,7 +1659,7 @@ public final class Main {
         private JSONObject baseSystemStatus() throws Exception {
             Display primary = displays.getDisplay(Display.DEFAULT_DISPLAY);
             return new JSONObject()
-                    .put("bridge_version", "p4.3")
+                    .put("bridge_version", "p4.4")
                     .put("health", healthStatus())
                     .put("startup_black", startupPanel.state())
                     .put("unattended", unattended.status())
@@ -1413,29 +1726,47 @@ public final class Main {
             }
         }
 
-        private JSONObject openUrl(Workspace ws, String url, LocalSocket request) throws Exception {
-            if (url == null || url.isEmpty() || url.length() > 2048 || url.codePoints().anyMatch(c ->
+        private static URI parseViewUri(String raw) {
+            if (raw == null || raw.isEmpty() || raw.length() > 2048 || raw.codePoints().anyMatch(c ->
                     Character.isWhitespace(c) || Character.isSpaceChar(c) || Character.isISOControl(c))) {
                 throw new IllegalArgumentException("Invalid URL");
             }
-            URI uri;
             try {
-                uri = new URI(url);
+                return new URI(raw);
             } catch (URISyntaxException e) {
                 throw new IllegalArgumentException("Invalid URL");
             }
+        }
+
+        private JSONObject openUrl(Workspace ws, String url, LocalSocket request, boolean allowManualLive) throws Exception {
+            URI uri = parseViewUri(url);
             if (!("http".equals(uri.getScheme()) || "https".equals(uri.getScheme()))
                     || uri.getHost() == null || uri.getHost().isEmpty()) {
                 throw new IllegalArgumentException("Invalid URL");
             }
+            return startView(ws, url, "url", request, allowManualLive);
+        }
 
+        private JSONObject adbDeeplink(Workspace ws, String raw, LocalSocket socket, boolean allowManualLive) throws Exception {
+            URI uri = parseViewUri(raw);
+            String scheme = uri.getScheme();
+            if (scheme == null || !scheme.matches("^[a-z][a-z0-9+.-]{1,31}$")
+                    || List.of("file", "content", "javascript", "data", "android-app", "intent").contains(scheme)) {
+                throw new IllegalArgumentException("Invalid deep link scheme");
+            }
+            String part = ("http".equals(scheme) || "https".equals(scheme)) ? uri.getHost() : uri.getSchemeSpecificPart();
+            if (part == null || part.isEmpty()) throw new IllegalArgumentException("Invalid deep link URI");
+            return startView(ws, raw, "uri", socket, allowManualLive);
+        }
+
+        private JSONObject startView(Workspace ws, String raw, String field, LocalSocket request, boolean allowManualLive) throws Exception {
             requireActionable(ws, true);
-            ws.prepareLaunch();
+            ws.prepareLaunch(allowManualLive);
             int target = ws.liveDisplay();
             requireConnected(request);
             runStartActivity(new ProcessBuilder("/system/bin/cmd", "activity", "start-activity",
                     "--user", "0", "--display", Integer.toString(target), "-a", Intent.ACTION_VIEW,
-                    "-d", url), request);
+                    "-d", raw), request);
 
             long deadline = SystemClock.elapsedRealtime() + 2500;
             String top;
@@ -1448,10 +1779,14 @@ public final class Main {
                 SystemClock.sleep(Math.min(100, remaining));
             } while (SystemClock.elapsedRealtime() < deadline);
             return new JSONObject().put("workspace_id", ws.id()).put("display_id", target)
-                    .put("url", url).put("top_activity", top == null ? JSONObject.NULL : top);
+                    .put(field, raw).put("top_activity", top == null ? JSONObject.NULL : top);
         }
 
         private static void runStartActivity(ProcessBuilder command, LocalSocket request) throws Exception {
+            runCmd(command, request, "Activity launch");
+        }
+
+        private static void runCmd(ProcessBuilder command, LocalSocket request, String operation) throws Exception {
             // Never inherit log file FDs into /system/bin/cmd: Binder transfers fds 0/1/2
             // to system_server, which SELinux denies writing to module system_file logs.
             File devNull = new File("/dev/null");
@@ -1480,7 +1815,7 @@ public final class Main {
                 long until = SystemClock.elapsedRealtime() + 8000;
                 while (!child.waitFor(100, TimeUnit.MILLISECONDS)) {
                     if (request != null) requireConnected(request);
-                    if (SystemClock.elapsedRealtime() >= until) throw new IOException("Activity launch timed out");
+                    if (SystemClock.elapsedRealtime() >= until) throw new IOException(operation + " timed out");
                 }
                 try {
                     drain.join(500);

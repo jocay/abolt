@@ -39,6 +39,8 @@ type console struct {
 	ctx context.Context
 	bridge bridge
 	screens *workspaces
+	scripts *scriptStore
+	webScripts map[*workspaceState]bool // Only browser-owned calls may be cancelled on logout.
 	web webLogin
 	publicCert []byte
 	settings webrtc.SettingEngine
@@ -153,6 +155,9 @@ func (s *console) routes() http.Handler {
 	mux.HandleFunc("GET /api/{workspace}/preview", s.preview)
 	mux.HandleFunc("POST /api/{workspace}/owner", s.changeOwner)
 	mux.HandleFunc("GET /api/apps", s.readBridge("apps"))
+	mux.HandleFunc("GET /api/scripts", s.listScriptsHTTP)
+	mux.HandleFunc("POST /api/scripts/run", s.runScriptHTTP)
+	mux.HandleFunc("POST /api/scripts/delete", s.deleteScriptHTTP)
 	mux.HandleFunc("POST /api/offer", s.offer)
 	mux.HandleFunc("POST /api/lease", s.lease)
 	mux.HandleFunc("POST /api/stop", s.stop)
@@ -213,6 +218,7 @@ func (s *console) guard(w http.ResponseWriter, r *http.Request) bool {
 func (s *console) endBrowserLocked() {
 	s.web.epoch++
 	s.token = ""
+	for a := range s.webScripts { a.cancel() }
 	s.screens.ai.reservedTab, s.screens.human.reservedTab = "", ""
 	s.cancelOfferLocked()
 	s.stopStreamLocked()
