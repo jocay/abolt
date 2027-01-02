@@ -7,10 +7,13 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -19,6 +22,206 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
+
+func TestPublicOriginRoutes(t *testing.T) {
+	dir := t.TempDir()
+	read := func(raw string) (string, string, error) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, "public-origin"), []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return readPublicOrigin(dir)
+	}
+	if origin, host, err := readPublicOrigin(dir); err != nil || origin != "" || host != "" {
+		t.Fatal("missing public-origin should leave the whitelist empty")
+	}
+	if origin, host, err := read(" \n"); err != nil || origin != "" || host != "" {
+		t.Fatal("blank public-origin should leave the whitelist empty")
+	}
+	for _, raw := range []string{"http://example.org", "https://", "https://:443", "https://user@example.org",
+		"https://example.org/", "https://example.org?a", "https://example.org#b", "https://example.org:",
+		"https://example.org:0", "https://example.org:65536", "https://example.org:abc"} {
+		if _, _, err := read(raw); err == nil {
+			t.Errorf("accepted invalid public-origin %q", raw)
+		}
+	}
+	origin, host, err := read("  https://Phone.Example.ORG:9443\n")
+	if err != nil || origin != "https://phone.example.org:9443" || host != "phone.example.org:9443" {
+		t.Fatalf("unexpected normalized public origin: %q %q %v", origin, host, err)
+	}
+	s := &console{
+		address: "127.0.0.1:8443", publicOrigin: origin, publicHost: host, screens: &workspaces{},
+		token: "paired", tokenExpiry: time.Now().Add(loginDuration), stopped: make(map[streamRef]time.Time),
+	}
+	handler := s.routes()
+	for _, tc := range []struct {
+		host, origin, kind string
+		want               int
+	}{
+		{strings.ToUpper(host), strings.ToUpper(origin), "application/json", 204},
+		{s.address, "https://" + s.address, "application/json", 204},
+		{s.address, origin, "application/json", 204},
+		{"evil.example.org", origin, "application/json", 421},
+		{host, "https://evil.example.org", "application/json", 403},
+		{host, "", "application/json", 403},
+		{host, origin, "text/plain", 403},
+	} {
+		r := httptest.NewRequest("POST", "https://"+tc.host+"/api/stop", strings.NewReader(
+			`{"tab":"0123456789abcdef0123456789abcdef","stream_id":"0123456789abcdef0123456789abcdef"}`))
+		r.Header.Set("Origin", tc.origin)
+		r.Header.Set("Content-Type", tc.kind)
+		r.AddCookie(&http.Cookie{Name: cookieName, Value: s.token})
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		if w.Code != tc.want {
+			t.Errorf("host %q origin %q type %q: got %d, want %d", tc.host, tc.origin, tc.kind, w.Code, tc.want)
+		}
+	}
+}
+
+func TestAdminMCPLifecycle(t *testing.T) {
+	dir := t.TempDir()
+	screens, err := openWorkspace(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer screens.close()
+	s := &console{
+		address: "127.0.0.1:8443", screens: screens, fingerprint: "sha256",
+		publicHost: "phone.example.org", publicOrigin: "https://phone.example.org",
+		publicCert: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: []byte("test")}),
+		token:      "paired", tokenExpiry: time.Now().Add(loginDuration),
+	}
+	handler := s.routes()
+	request := func(method, path, body string, paired bool, want int) *httptest.ResponseRecorder {
+		t.Helper()
+		r := httptest.NewRequest(method, s.publicOrigin+"/api/admin/"+path, strings.NewReader(body))
+		if method == "POST" {
+			r.Header.Set("Content-Type", "application/json")
+			r.Header.Set("Origin", s.publicOrigin)
+		}
+		if paired {
+			r.AddCookie(&http.Cookie{Name: cookieName, Value: s.token})
+		}
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		if w.Code != want {
+			t.Fatalf("%s %s: got %d, want %d", method, path, w.Code, want)
+		}
+		return w
+	}
+	for _, path := range []string{"overview", "logs", "mcp/cert"} {
+		request("GET", path, "", false, 401)
+	}
+	for _, path := range []string{"mcp/token", "mcp/revoke", "unattended", "startup-black", "lock-policy",
+		"panel-restore", "panel-off", "logs/rotate", "web-restart"} {
+		request("POST", path, "{}", false, 401)
+	}
+	request("POST", "mcp/token", "null", true, 400)
+	request("POST", "mcp/token", `{"extra":1}`, true, 400)
+	screens.ai.snapshot, screens.human.snapshot = "ai", "human"
+	ai, human := screens.ai.signalLocked(), screens.human.signalLocked()
+	w := request("POST", "mcp/token", "{}", true, 200)
+	var result struct {
+		Token     string
+		Enabled   bool   `json:"mcp_enabled"`
+		URL       string `json:"url"`
+		PublicURL string `json:"public_url"`
+		TLS       string `json:"tls_sha256"`
+	}
+	if json.Unmarshal(w.Body.Bytes(), &result) != nil || len(result.Token) != 64 || !result.Enabled ||
+		result.URL != "https://"+s.address+"/mcp" || result.PublicURL != s.publicOrigin+"/mcp" || result.TLS != s.fingerprint {
+		t.Fatal("incorrect MCP token response")
+	}
+	h := http.Header{"Authorization": {"Bearer " + result.Token}}
+	if !screens.authorized(h) || screens.ai.snapshot != "" || screens.human.snapshot != "" {
+		t.Fatal("token generation did not update authorization and clear snapshots")
+	}
+	for _, ch := range []<-chan struct{}{ai, human} {
+		select {
+		case <-ch:
+		default:
+			t.Fatal("token generation did not wake both workspace waiters")
+		}
+	}
+	w = request("GET", "mcp/cert", "", true, 200)
+	if w.Header().Get("Content-Type") != "application/x-pem-file" ||
+		w.Header().Get("Content-Disposition") != `attachment; filename="abolt-cert.pem"` || !bytes.Equal(w.Body.Bytes(), s.publicCert) {
+		t.Fatal("incorrect public PEM download")
+	}
+	w = request("POST", "mcp/revoke", "{}", true, 200)
+	if strings.TrimSpace(w.Body.String()) != `{"mcp_enabled":false}` || screens.authorized(h) || screens.digest != nil {
+		t.Fatal("MCP credential survived revocation")
+	}
+	if stat, err := screens.credential.Stat(); err != nil || stat.Size() != 0 || screens.ai.manual || !screens.human.manual {
+		t.Fatal("revocation did not clear persisted credential or changed ownership")
+	}
+}
+
+func TestAdminOverviewMerge(t *testing.T) {
+	s := &console{
+		address: "127.0.0.1:8443", fingerprint: "fingerprint", web: webLogin{record: make([]byte, verifierBytes)},
+		screens: &workspaces{digest: make([]byte, sha256.Size), human: workspaceState{manual: true}},
+	}
+	w := httptest.NewRecorder()
+	s.adminOverview(w, []byte(`{"public_origin":"https://pending.example.org","health":{"battery_level":0},"workspaces":{"ai":{}}}`))
+	var info struct {
+		Configured string `json:"configured_public_origin"`
+		Public     string `json:"public_origin"`
+		WebEnabled bool   `json:"web_token_enabled"`
+		Health     map[string]int
+		Workspaces map[string]json.RawMessage
+		MCP        map[string]any
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &info); err != nil {
+		t.Fatal(err)
+	}
+	if info.Public != "https://pending.example.org" || info.Configured != "" || !info.WebEnabled ||
+		!maps.Equal(info.Health, map[string]int{"battery_level": 0}) || info.Workspaces["ai"] == nil {
+		t.Fatal("overview lost bridge data or confused the pending and active public origins")
+	}
+	if !maps.Equal(info.MCP, map[string]any{
+		"enabled": true, "ai_owner": "managed", "human_owner": "manual",
+		"url": "https://" + s.address + "/mcp", "public_url": "", "tls_sha256": s.fingerprint,
+	}) {
+		t.Fatal("incorrect MCP overview fields")
+	}
+}
+
+func TestAdminBridgeArguments(t *testing.T) {
+	for _, tc := range []struct{ command, query, body, want string }{
+		{"admin-unattended", "", `{"enabled":true,"idle_timeout_sec":0}`, "on 180"},
+		{"admin-unattended", "", `{"enabled":true,"idle_timeout_sec":1800}`, "on 1800"},
+		{"admin-unattended", "", `{"enabled":true,"idle_timeout_sec":29}`, ""},
+		{"admin-unattended", "", `{"enabled":false}`, "off"},
+		{"admin-startup-black", "", "{}", ""},
+		{"admin-startup-black", "", `{"enabled":true}`, "on"},
+		{"admin-lock-policy", "", `{"policy":"swipe"}`, "swipe"},
+		{"admin-lock-policy", "", `{"policy":"off"}`, ""},
+		{"admin-panel-off", "", `{"seconds":5}`, "5"},
+		{"admin-panel-off", "", `{"seconds":121}`, ""},
+		{"admin-logs", "", "", "all 80"},
+		{"admin-logs", "?target=panel&lines=300", "", "panel 300"},
+		{"admin-logs", "?target=other", "", ""},
+		{"admin-logs", "?lines=0", "", ""},
+		{"admin-logs", "?lines=301", "", ""},
+	} {
+		method := "POST"
+		if tc.command == "admin-logs" {
+			method = "GET"
+		}
+		r := httptest.NewRequest(method, "/"+tc.query, strings.NewReader(tc.body))
+		w := httptest.NewRecorder()
+		args, ok := adminArgs(w, r, tc.command)
+		if tc.want == "" {
+			if ok || w.Code != 400 {
+				t.Errorf("accepted %v", tc)
+			}
+		} else if !ok || strings.Join(args, " ") != tc.command+" "+tc.want {
+			t.Errorf("%v: got %v", tc, args)
+		}
+	}
+}
 
 func TestIndependentScreenAdmission(t *testing.T) {
 	token := strings.Repeat("e", 64)

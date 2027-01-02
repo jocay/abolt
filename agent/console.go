@@ -43,6 +43,7 @@ type console struct {
 	publicCert []byte
 	settings webrtc.SettingEngine
 	address, fingerprint string
+	publicOrigin, publicHost string
 	mu sync.Mutex // Protects pairing, peer ownership and stream state.
 	code, token string
 	codeExpiry, tokenExpiry time.Time
@@ -135,6 +136,10 @@ func (s *console) handleLocal(c *net.UnixConn) {
 	}
 }
 
+func (s *console) trustedOrigin(origin string) bool {
+	return origin == "https://"+s.address || (s.publicOrigin != "" && strings.EqualFold(origin, s.publicOrigin))
+}
+
 func (s *console) routes() http.Handler {
 	mux := http.NewServeMux()
 	web, _ := fs.Sub(webFiles, "web")
@@ -163,20 +168,24 @@ func (s *console) routes() http.Handler {
 	mux.HandleFunc("POST /api/lease", s.lease)
 	mux.HandleFunc("POST /api/stop", s.stop)
 	mux.HandleFunc("POST /api/control", s.control)
+	s.registerAdmin(mux)
 	mcpHandler := s.mcpHandler()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; media-src 'self' blob:; img-src 'self' blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
-		if r.Host != s.address { writeError(w, http.StatusMisdirectedRequest, "Use the address printed by abolt pair"); return }
+		if r.Host != s.address && (s.publicHost == "" || !strings.EqualFold(r.Host, s.publicHost)) {
+			writeError(w, http.StatusMisdirectedRequest, "Use the address printed by abolt pair"); return
+		}
 		if r.URL.Path == "/mcp" {
 			mcpHandler.ServeHTTP(w,r)
 			return
 		}
 		if r.Method == http.MethodPost {
 			kind, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
-			if r.Header.Get("Origin") != "https://"+s.address || kind != "application/json" {
+			origins := r.Header.Values("Origin")
+			if len(origins) != 1 || !s.trustedOrigin(origins[0]) || kind != "application/json" {
 				writeError(w, http.StatusForbidden, "Same-origin JSON required"); return
 			}
 		}

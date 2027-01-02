@@ -1,6 +1,6 @@
 # abolt P4 · 安装、升级、运维与紧急恢复手册
 
-适用版本：`0.4.0-p4`（`versionCode=10`）。目标设备：小米 11（`venus`，内核 5.4）与 LG G8（内核 4.14），LineageOS 23.2（Android 16 / SDK 36）、`arm64-v8a`、主用户 0、KernelSU Next 3.4.0。
+适用版本：`0.4.1-p4.1`（`versionCode=11`，兼容 `0.4.0-p4`）。目标设备：小米 11（`venus`，内核 5.4）与 LG G8（内核 4.14），LineageOS 23.2（Android 16 / SDK 36）、`arm64-v8a`、主用户 0、KernelSU Next 3.4.0。
 
 ---
 
@@ -96,3 +96,48 @@
 4. **完全卸载清理**：
    - 在 KernelSU Next 中卸载 `abolt` 模块并重启；
    - 模块自带 `uninstall.sh` 会在卸载时执行面板电源复位，并安全删除 `/data/adb/abolt` 全部配置、TLS 私钥、桥接密钥与令牌哈希（严格校验非符号链接），不在手机遗留敏感数据。
+
+---
+
+## 6. 桌面端 WebUI「设备管理」与 Nginx HTTPS 公网反代（P4.1）
+
+### 6.1 桌面端 WebUI「设备管理」页
+登录 `https://<手机IP>:8443`（或反代后的公网域名）后，点击顶部切换栏的 **「设备管理」** 即可远程管理闲置手机（无需拿手机或连 ADB）：
+- 查看设备在线状态、版本、监听地址、反代公网域名、电池温度/电量、运行时长、内存占用、重启/恢复次数与日志体积；
+- 在线开关与调整无人值守模式、启动黑屏、锁屏策略、一键唤醒手机（开启无人值守时打开网页自动唤醒并持续保活，关闭后空闲自动休眠）、限时黑屏测试与「紧急恢复实体屏」；
+- 一键生成/轮换或撤销 MCP 令牌、下载局域网公钥证书（`abolt-cert.pem`）；
+- 在线查看 `bridge`/`agent`/`panel` 日志、手动轮转日志与重启网页服务。
+- 权限边界：`abolt-agent` 仍保持无权限 `UID 9999`，所有管理操作经已登录会话 + 同源 JSON 校验后，仅调用桥接层的 9 个固定白名单运维 RPC；监听 IP 修改仍留在手机本机以防误改失联。
+
+### 6.2 通过 Nginx 配置公网 HTTPS 域名反代
+1. **在手机上配置受信任的公网域名白名单**（否则 `abolt-agent` 会按防 DNS 重绑定规则返回 `421`/`403`）：
+   ```sh
+   /data/adb/modules/abolt/bin/abolt public-origin https://phone.example.com
+   # 如需关闭公网反代域名：
+   /data/adb/modules/abolt/bin/abolt public-origin off
+   ```
+2. **在反向代理服务器（如 G8 的 Nginx）配置站点**：
+   ```nginx
+   server {
+       listen 443 ssl http2;
+       server_name phone.example.com;
+
+       ssl_certificate     /path/to/fullchain.pem;
+       ssl_certificate_key /path/to/privkey.pem;
+
+       location / {
+           proxy_pass https://192.168.2.11:8443;
+           proxy_ssl_verify off; # 局域网手机使用自签证书；更严格可配 proxy_ssl_trusted_certificate 指向 abolt-cert.pem
+           proxy_set_header Host $http_host;
+           proxy_set_header X-Forwarded-Proto https;
+           proxy_read_timeout 80s; # 兼容 MCP wait_for_handback 最长 60s 等待
+           proxy_buffering off;
+       }
+   }
+   ```
+3. **外部 AI 客户端公网接入 MCP**：
+   - 使用受信域名证书（如 Let's Encrypt）时，`abolt-mcp.exe` 连接 `https://phone.example.com/mcp` **无需设置 `ABOLT_MCP_CERT`**（自动走系统根证书链），只需设置 `ABOLT_MCP_URL` 与 `ABOLT_MCP_TOKEN`；支持 Streamable HTTP 的外部 AI 客户端也可直接填写公网 `/mcp` 地址与 Bearer 令牌。
+4. **公网使用说明**：
+   - 经 Nginx 反代后，**网页登录、设备管理、MCP 控机、低频 PNG 预览**均可直接公网使用；
+   - WebRTC 实时视频走 UDP（`41000–41015/udp`），Nginx 无法反代 UDP 媒体流；如需公网流畅实时看屏，建议配合 Tailscale/WireGuard 组网，或后续启用 P3 纯 TCP 画面模式。
+

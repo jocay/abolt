@@ -212,6 +212,40 @@ final class UnattendedController implements AutoCloseable {
         return ready;
     }
 
+    /**
+     * Explicit one-shot wake requested by an authenticated user. Respects lock/BFU
+     * policy; uses the unattended lease when enabled, or wakes the system once so
+     * normal Android screen timeout handles sleep afterwards.
+     */
+    boolean wakeOnce(Workspace target) throws Exception {
+        if (!unlockCheck.readyForUnattended()) {
+            return false;
+        }
+        if (isEnabled()) {
+            return ensureAwake(target);
+        }
+        boolean wasInteractive = power.isInteractive();
+        if (!wasInteractive) {
+            triggerSystemWakeUp();
+            long deadline = SystemClock.elapsedRealtime() + WAKE_WAIT_MS;
+            while (!closed && !power.isInteractive() && SystemClock.elapsedRealtime() < deadline) {
+                SystemClock.sleep(50);
+            }
+            if (!power.isInteractive() || !unlockCheck.readyForUnattended()) {
+                return false;
+            }
+        }
+        if (target != null && target.isDisplayValid() && !target.isDisplayOn()) {
+            waitForVirtualDisplayOn(target);
+        }
+        boolean ready = power.isInteractive() && unlockCheck.readyForUnattended()
+                && (target == null || target.isDisplayOn());
+        if (ready && !wasInteractive) {
+            SystemClock.sleep(300);
+        }
+        return ready;
+    }
+
     private void waitForVirtualDisplayOn(Workspace target) {
         long firstWait = SystemClock.elapsedRealtime() + 500;
         while (!closed && !target.isDisplayOn() && SystemClock.elapsedRealtime() < firstWait) {

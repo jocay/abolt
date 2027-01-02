@@ -1,4 +1,4 @@
-ui_print "- abolt P4: long-running ops, local management WebUI, log rotation & recovery"
+ui_print "- abolt 0.4.1-p4.1: desktop admin page and reverse proxy domain configuration"
 [ "$(getprop ro.build.version.sdk)" = 36 ] || abort "! Android SDK 36 is required"
 [ "$(getprop ro.product.cpu.abi)" = arm64-v8a ] || abort "! arm64-v8a is required"
 [ -s "$MODPATH/bin/core-bridge.jar" ] || abort "! core-bridge.jar is missing"
@@ -24,7 +24,7 @@ old_prop=/data/adb/modules/abolt/module.prop
 if [ ! -L "$old_prop" ] && [ -f "$old_prop" ]; then
   old_version=$(sed -n 's/^version=//p' "$old_prop")
   case "$old_version" in ''|*[!a-zA-Z0-9._+-]*) old_version=unknown ;; esac
-  ui_print "- Upgrading from $old_version to 0.4.0-p4"
+  ui_print "- Upgrading from $old_version to 0.4.1-p4.1"
 fi
 
 for tmp in "$ABOLT_CONFIG"/.write.* "$ABOLT_CONFIG"/.abolt-*; do
@@ -32,7 +32,7 @@ for tmp in "$ABOLT_CONFIG"/.write.* "$ABOLT_CONFIG"/.abolt-*; do
     rm -f "$tmp" || abort "! Cannot clean up temporary configuration"
   fi
 done
-for name in listen web-tls.pem bridge.key mcp.sha256 web-token.bin ai.hold human.managed \
+for name in listen public-origin web-tls.pem bridge.key mcp.sha256 web-token.bin ai.hold human.managed \
     startup-black unattended lock-policy web-enabled web-revision config.version; do
   path="$ABOLT_CONFIG/$name"
   [ ! -L "$path" ] || abort "! Configuration must not be a symlink: $name"

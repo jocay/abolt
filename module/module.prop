@@ -1,6 +1,6 @@
 id=abolt
 name=abolt
-version=0.4.0-p4
-versionCode=10
+version=0.4.1-p4.1
+versionCode=11
 author=abolt contributors
-description=Android 16 dual workspaces, read-only live AI watch, MCP handback, unattended mode and long-running ops
+description=Android 16 dual workspaces with a desktop admin page and reverse proxy domain configuration

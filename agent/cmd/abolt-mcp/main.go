@@ -24,7 +24,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-const clientVersion = "0.4.0-p4"
+const clientVersion = "0.4.1-p4.1"
 
 var defaultBackoff = []time.Duration{
 	400 * time.Millisecond,
@@ -246,13 +246,18 @@ func phoneTransport() (*mcp.StreamableClientTransport, error) {
 	if _, err := hex.DecodeString(token); err != nil || len(token) != 64 {
 		return nil, errors.New("set ABOLT_MCP_TOKEN to the phone's 64-character MCP token")
 	}
-	pem, err := os.ReadFile(os.Getenv("ABOLT_MCP_CERT"))
-	if err != nil {
+	var roots *x509.CertPool
+	if path := os.Getenv("ABOLT_MCP_CERT"); path != "" {
+		pem, err := os.ReadFile(path)
+		if err != nil {
+			return nil, errors.New("set ABOLT_MCP_CERT to the path of the exported public PEM certificate")
+		}
+		roots = x509.NewCertPool()
+		if !roots.AppendCertsFromPEM(pem) {
+			return nil, errors.New("invalid phone certificate")
+		}
+	} else if net.ParseIP(endpoint.Hostname()) != nil {
 		return nil, errors.New("set ABOLT_MCP_CERT to the path of the exported public PEM certificate")
-	}
-	roots := x509.NewCertPool()
-	if !roots.AppendCertsFromPEM(pem) {
-		return nil, errors.New("invalid phone certificate")
 	}
 	client := &http.Client{
 		Timeout:       75 * time.Second,

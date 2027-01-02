@@ -37,6 +37,11 @@ doctor_config() {
   [ ! -L "$CONFIG" ] && [ ! -L "$CONFIG/$1" ] && [ -f "$CONFIG/$1" ] && cat "$CONFIG/$1" 2>/dev/null
 }
 
+public_origin_status() {
+  origin=$(doctor_config public-origin)
+  printf '%s\n' "${origin:-off}"
+}
+
 runtime_file() {
   [ ! -L "$RUNDIR" ] && [ ! -L "$1" ] && [ -f "$1" ]
 }
@@ -223,6 +228,7 @@ case "${1:-}" in
     read_metrics
     printf 'module: version=%s versionCode=%s\n' "${version:-unknown}" "${code:-unknown}"
     printf 'listen: %s\n' "$listen"
+    printf 'public-origin: %s\n' "$(public_origin_status)"
     printf 'startup-black: %s\n' "$startup"
 
     export CLASSPATH="$BIN/core-bridge.jar"
@@ -372,6 +378,33 @@ case "${1:-}" in
     echo "HTTPS address updated to https://$2:8443; the web service will restart."
     echo "Wait a few seconds, then run abolt pair and verify the new TLS fingerprint."
     ;;
+  public-origin)
+    [ "$#" -le 2 ] || { echo "Usage: abolt public-origin [https://DOMAIN[:PORT]|off|status]" >&2; exit 2; }
+    case "${2-status}" in
+      status) public_origin_status ;;
+      off)
+        prepare_config || exit 1
+        if [ ! -L "$CONFIG/public-origin" ] && [ -f "$CONFIG/public-origin" ]; then
+          rm -f "$CONFIG/public-origin" || exit 1
+        fi
+        reload_web || exit 1
+        echo "Public origin disabled; web service will restart."
+        ;;
+      *)
+        # Read the literal argument on stdin. Reject even a trailing newline as a second record.
+        printf '%s\n' "$2" | LC_ALL=C "$BB" awk -F: '
+          NR != 1 || substr($0, 1, 8) != "https://" || NF < 2 || NF > 3 { exit 1 }
+          {
+            host = substr($2, 3)
+            if (host !~ /^[A-Za-z0-9.-]+$/ || host ~ /^[.-]|[.-]$|\.\./) exit 1
+            if (NF == 3 && ($3 !~ /^[1-9][0-9]*$/ || length($3) > 5 || $3 + 0 > 65535)) exit 1
+          }' || { echo "Expected https://DOMAIN with an optional port from 1 to 65535" >&2; exit 2; }
+        [ ! -L "$CONFIG/public-origin" ] && [ ! -d "$CONFIG/public-origin" ] || exit 1
+        prepare_config && write_config public-origin "$2" && reload_web || exit 1
+        printf 'Public origin set to %s; web service will restart.\n' "$2"
+        ;;
+    esac
+    ;;
   web-start|web-stop|web-restart)
     [ "$#" -eq 1 ] || exit 2
     prepare_config || exit 1
@@ -434,7 +467,7 @@ case "${1:-}" in
   *)
     echo "Startup panel setting: abolt startup-black [on|off|status]" >&2
     echo "Unattended mode: abolt unattended [on [IDLE_SECONDS]|off|status]" >&2
-    echo "Usage: abolt {doctor|health|logs [bridge|agent|panel|all] [LINES]|logs rotate|listen [PHONE_LAN_IPV4]|pair|unpair|web-token set|generate|status|off|lock-policy [strict|swipe]|unattended [on [SECONDS]|off|status]|mcp-token|mcp-revoke|mcp-status|mcp-cert|web-start|web-stop|web-restart|status [WS]|apps|launch [WS] PKG/ACT|frame [WS]|controls [WS]|tap [WS] X Y|back [WS]|mode [WS] still|video|video-sample [WS] [MS]|touch-guard on|off|status|panel-off SECONDS|panel-restore}" >&2
+    echo "Usage: abolt {doctor|health|logs [bridge|agent|panel|all] [LINES]|logs rotate|listen [PHONE_LAN_IPV4]|public-origin [https://DOMAIN[:PORT]|off|status]|pair|unpair|web-token set|generate|status|off|lock-policy [strict|swipe]|unattended [on [SECONDS]|off|status]|mcp-token|mcp-revoke|mcp-status|mcp-cert|web-start|web-stop|web-restart|status [WS]|apps|launch [WS] PKG/ACT|frame [WS]|controls [WS]|tap [WS] X Y|back [WS]|mode [WS] still|video|video-sample [WS] [MS]|touch-guard on|off|status|panel-off SECONDS|panel-restore}" >&2
     exit 2
     ;;
 esac

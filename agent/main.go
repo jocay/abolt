@@ -19,9 +19,11 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -83,6 +85,35 @@ func readListen(dir string) (net.IP, error) {
 	return ip, nil
 }
 
+func readPublicOrigin(dir string) (origin string, host string, err error) {
+	data, err := os.ReadFile(filepath.Join(dir, "public-origin"))
+	if errors.Is(err, os.ErrNotExist) {
+		return "", "", nil
+	}
+	if err != nil {
+		return "", "", err
+	}
+	raw := strings.TrimSpace(string(data))
+	if raw == "" {
+		return "", "", nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.Hostname() == "" || u.User != nil ||
+		u.Path != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(raw, "#") ||
+		strings.HasSuffix(u.Host, ":") {
+		return "", "", errors.New("public-origin must be an HTTPS origin without credentials, path, query or fragment")
+	}
+	if port := u.Port(); port != "" {
+		_, _, splitErr := net.SplitHostPort(u.Host)
+		n, err := strconv.Atoi(port)
+		if splitErr != nil || err != nil || n < 1 || n > 65535 {
+			return "", "", errors.New("public-origin port must be in 1..65535")
+		}
+	}
+	host = strings.ToLower(u.Host)
+	return "https://" + host, host, nil
+}
+
 func readCertificate(dir string, ip net.IP) (tls.Certificate, string, error) {
 	path := filepath.Join(dir, "web-tls.pem")
 	pair, err := os.ReadFile(path)
@@ -136,6 +167,8 @@ func serve(dir, keyFile string) error {
 	if err := os.MkdirAll(dir, 0700); err != nil { return err }
 	ip, err := readListen(dir)
 	if err != nil { return err }
+	publicOrigin, publicHost, err := readPublicOrigin(dir)
+	if err != nil { return err }
 	key, err := os.ReadFile(keyFile)
 	if err != nil { return err }
 	if len(key) != 64 { return errors.New("invalid bridge capability") }
@@ -157,6 +190,7 @@ func serve(dir, keyFile string) error {
 	if err != nil { return err }
 	s.screens = screens
 	s.web = web
+	s.publicOrigin, s.publicHost = publicOrigin, publicHost
 	s.publicCert = pem.EncodeToMemory(&pem.Block{Type:"CERTIFICATE", Bytes:cert.Certificate[0]})
 	ln, err := net.Listen("tcp4", address)
 	if err != nil { return err }
@@ -172,7 +206,8 @@ func serve(dir, keyFile string) error {
 		IdleTimeout: 35*time.Second, MaxHeaderBytes: 16<<10,
 	}
 	go func() { <-ctx.Done(); _ = server.Close(); _ = local.Close(); s.close() }()
-	log.Printf("P4 listening at https://%s", address)
+	log.Printf("P4.1 listening at https://%s", address)
+	if publicOrigin != "" { log.Printf("P4.1 trusted public origin: %s", publicOrigin) }
 	err = server.ServeTLS(ln, "", "")
 	s.close()
 	if errors.Is(err, http.ErrServerClosed) { return nil }

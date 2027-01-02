@@ -9,7 +9,7 @@
   <script type="module" src="/app.js"></script>
 </head>
 <body>
-  <header class="masthead"><a href="/" class="brand">abolt<span>.</span></a><span class="tag">Android 远控 / P4</span></header>
+  <header class="masthead"><a href="/" class="brand">abolt<span>.</span></a><span class="tag">Android 远控 / P4.1</span></header>
   <main>
     <section id="pair" class="card pair" hidden>
       <p class="eyebrow">浏览器登录</p>
@@ -35,12 +35,134 @@
 
     <section id="console" hidden>
       <div class="console-bar">
-        <div class="switcher" aria-label="选择工作区">
+        <div class="switcher" aria-label="选择视图">
           <button type="button" data-ws="human" aria-pressed="true">人工屏 <small id="human-badge">人工</small></button>
           <button type="button" data-ws="ai" aria-pressed="false">AI 屏 <small id="ai-badge">ai</small></button>
+          <button type="button" id="admin-tab" data-view="admin" aria-pressed="false">设备管理</button>
         </div>
-        <div class="connection"><span id="conn" role="status">等待连接</span><button id="reconnect" type="button">重连</button></div>
+        <div class="connection"><span id="conn" role="status">等待连接</span><button id="wake-device" type="button" class="primary" hidden>唤醒手机</button><button id="reconnect" type="button">重连</button></div>
       </div>
+
+      <section id="admin-panel" class="admin-panel" hidden>
+        <p id="admin-notice" role="status"></p>
+        <section id="admin-overview-card" class="card admin-card" aria-labelledby="admin-overview-title">
+          <header class="admin-card-header">
+            <h2 id="admin-overview-title">设备与运行状态</h2>
+            <span id="admin-bridge-badge" class="admin-badge">等待读取</span>
+            <button type="button" id="admin-refresh">刷新状态</button>
+          </header>
+          <dl class="admin-metrics">
+            <div><dt>版本</dt><dd id="admin-version">—</dd></div>
+            <div><dt>监听地址</dt><dd id="admin-listen">—</dd></div>
+            <div><dt>公网反代域名</dt><dd id="admin-public-origin">—</dd></div>
+            <div><dt>电池温度</dt><dd id="admin-temp">—</dd></div>
+            <div><dt>电量</dt><dd id="admin-battery">—</dd></div>
+            <div><dt>桥接运行时长</dt><dd id="admin-uptime">—</dd></div>
+            <div><dt>桥接内存</dt><dd id="admin-rss">—</dd></div>
+            <div><dt>异常重启</dt><dd id="admin-restarts">—</dd></div>
+            <div><dt>面板恢复</dt><dd id="admin-recoveries">—</dd></div>
+            <div><dt>日志大小</dt><dd id="admin-log-size">—</dd></div>
+          </dl>
+        </section>
+
+        <section id="admin-policy-card" class="card admin-card" aria-labelledby="admin-policy-title">
+          <h2 id="admin-policy-title">核心运行策略</h2>
+          <section class="admin-policy">
+            <h3>无人值守模式</h3>
+            <p id="admin-unattended-state">—</p>
+            <div class="admin-actions">
+              <label>空闲超时
+                <select id="admin-idle-sec">
+                  <option value="60">1 分钟</option><option value="180" selected>3 分钟</option>
+                  <option value="300">5 分钟</option><option value="600">10 分钟</option>
+                </select>
+              </label>
+              <button type="button" id="admin-unattended-on">开启或更新超时</button>
+              <button type="button" id="admin-unattended-off">关闭无人值守</button>
+            </div>
+          </section>
+          <section class="admin-policy">
+            <h3>启动黑屏</h3>
+            <p id="admin-black-state">—</p>
+            <div class="admin-actions">
+              <button type="button" id="admin-black-on">开启启动黑屏</button>
+              <button type="button" id="admin-black-off">关闭并恢复实体屏</button>
+            </div>
+          </section>
+          <section class="admin-policy">
+            <h3>锁屏策略</h3>
+            <p id="admin-lock-state">—</p>
+            <div class="admin-actions">
+              <button type="button" id="admin-lock-strict">严格模式</button>
+              <button type="button" id="admin-lock-swipe">允许滑动锁屏</button>
+            </div>
+          </section>
+          <section class="admin-policy">
+            <h3>实体屏恢复与测试</h3>
+            <div class="admin-actions">
+              <label>黑屏时长
+                <select id="admin-panel-sec">
+                  <option value="10">10 秒</option><option value="20">20 秒</option>
+                  <option value="30">30 秒</option><option value="60">60 秒</option>
+                </select>
+              </label>
+              <button type="button" id="admin-wake">唤醒手机</button>
+              <button type="button" id="admin-panel-off">测试黑屏</button>
+              <button type="button" id="admin-panel-restore" class="admin-emergency">紧急恢复实体屏</button>
+            </div>
+          </section>
+        </section>
+
+        <section id="admin-mcp-card" class="card admin-card" aria-labelledby="admin-mcp-title">
+          <header class="admin-card-header">
+            <h2 id="admin-mcp-title">MCP 外部 AI 接入</h2>
+            <span id="admin-mcp-state" class="admin-badge">—</span>
+          </header>
+          <dl class="admin-mcp-details">
+            <div><dt>局域网地址</dt><dd id="admin-mcp-url">—</dd></div>
+            <div><dt>公网地址</dt><dd id="admin-mcp-public-url">—</dd></div>
+            <div><dt>局域网 TLS 指纹（SHA-256）</dt><dd id="admin-mcp-fp">—</dd></div>
+            <div><dt>工作区归属</dt><dd id="admin-mcp-owners">—</dd></div>
+          </dl>
+          <div class="admin-actions">
+            <button type="button" id="admin-mcp-generate">生成或轮换 MCP 令牌</button>
+            <button type="button" id="admin-mcp-revoke">撤销 MCP 令牌</button>
+            <button type="button" id="admin-mcp-cert">下载公钥证书 (.pem)</button>
+          </div>
+          <div id="admin-secret-box" class="admin-secret" hidden>
+            <p>令牌仅显示一次。请妥善保存，离开设备管理后将清空。</p>
+            <pre id="admin-secret-value"></pre>
+            <div class="admin-actions">
+              <button type="button" id="admin-secret-copy">复制令牌</button>
+              <button type="button" id="admin-secret-clear">清空令牌显示</button>
+            </div>
+          </div>
+        </section>
+
+        <section id="admin-ops-card" class="card admin-card" aria-labelledby="admin-ops-title">
+          <h2 id="admin-ops-title">服务维护与日志</h2>
+          <div class="admin-actions">
+            <button type="button" id="admin-web-restart">重启网页服务</button>
+            <button type="button" id="admin-logs-rotate">手动轮转日志</button>
+          </div>
+          <div class="admin-log-controls">
+            <label>日志来源
+              <select id="admin-log-target">
+                <option value="all">全部</option><option value="bridge">桥接</option>
+                <option value="agent">网页服务</option><option value="panel">实体屏</option>
+              </select>
+            </label>
+            <label>每份日志行数
+              <select id="admin-log-lines">
+                <option value="50">50 行</option><option value="120" selected>120 行</option><option value="300">300 行</option>
+              </select>
+            </label>
+            <button type="button" id="admin-logs-load">查看日志</button>
+          </div>
+          <p id="admin-log-summary"></p>
+          <pre id="admin-log-output" aria-labelledby="admin-log-summary" tabindex="0"></pre>
+        </section>
+      </section>
 
       <section id="ownership" class="card" aria-label="当前屏幕的控制权" hidden>
         <div>

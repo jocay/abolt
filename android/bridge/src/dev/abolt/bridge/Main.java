@@ -38,9 +38,15 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.lang.reflect.Method;
+import java.nio.ByteBuffer;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.security.MessageDigest;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -48,6 +54,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.Executors;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -203,7 +210,9 @@ public final class Main {
                 if (agent && !List.of("status", "apps", "launch-app", "gesture", "pointer",
                         "scroll", "key", "text", "insert", "orient", "video-sync", "video-bitrate",
                         "ai-observe", "ai-action", "ai-launch", "ai-preview", "ai-reset",
-                        "unattended-ensure").contains(args[0])) {
+                        "unattended-ensure", "admin-info", "admin-unattended", "admin-startup-black",
+                        "admin-lock-policy", "admin-panel-restore", "admin-panel-off", "admin-logs",
+                        "admin-logs-rotate", "admin-web-restart", "admin-wake").contains(args[0])) {
                     throw new SecurityException("Command unavailable");
                 }
                 response = bridge.dispatch(args, socket, agent);
@@ -345,7 +354,7 @@ public final class Main {
                     }
                     boolean readOnly = v4 && input.readBoolean();
                     ws = bridge.workspace(id);
-                    bridge.requireActionable(ws, false);
+                    bridge.requireActionable(ws, true);
                     requireConnected(socket);
                     video = ws.openLiveVideo(settings, readOnly);
                 } catch (Workspace.VideoConfigurationException e) {
@@ -365,6 +374,7 @@ public final class Main {
                         VideoPipeline.AccessUnit unit = video.next();
                         bridge.requireUnlockedOwner();
                         bridge.requireInteractive();
+                        bridge.unattended.touchIfEnabled();
                         long writeStart = System.nanoTime();
                         if (unit == null) {
                             output.writeInt(0); // heartbeat also detects closed clients on static pages
@@ -428,6 +438,12 @@ public final class Main {
     }
 
     private static final class Bridge implements AutoCloseable {
+        private static final Path CONFIG_DIR = Path.of("/data/adb/abolt");
+        private static final Path MODULE_DIR = Path.of("/data/adb/modules/abolt");
+        private static final Path RUNTIME_DIR = MODULE_DIR.resolve("runtime");
+        private static final List<String> LOG_NAMES = List.of("bridge", "agent", "panel");
+        private static final int MAX_LOG_BYTES = 128 * 1024;
+
         private final Context context;
         private final long startedAtMs = SystemClock.elapsedRealtime();
         private final AtomicInteger panelRecoveries = new AtomicInteger(0);
@@ -692,6 +708,78 @@ public final class Main {
             // Queued RPCs may outlive the browser lease or a handover.
             if (agent) requireConnected(socket);
             switch (args[0]) {
+                case "admin-info":
+                    if (args.length != 1) throw new IllegalArgumentException("Usage: admin-info");
+                    return json(adminInfo());
+                case "admin-unattended": {
+                    if ((args.length == 2 || args.length == 3) && "on".equals(args[1])) {
+                        int sec = args.length == 3 ? adminInt(args[2], 30, 1800)
+                                : UnattendedController.DEFAULT_IDLE_TIMEOUT_SEC;
+                        writeConfigFile("unattended", "1 " + sec + "\n");
+                    } else if (args.length == 2 && "off".equals(args[1])) {
+                        writeConfigFile("unattended", "0\n");
+                    } else {
+                        throw new IllegalArgumentException("Usage: admin-unattended on [30..1800]|off");
+                    }
+                    unattended.reload();
+                    return json(unattended.status());
+                }
+                case "admin-startup-black": {
+                    if (args.length != 2 || !List.of("on", "off").contains(args[1])) {
+                        throw new IllegalArgumentException("Usage: admin-startup-black on|off");
+                    }
+                    boolean enabled = "on".equals(args[1]);
+                    writeConfigFile("startup-black", enabled ? "1\n" : "0\n");
+                    if (!enabled) emergencyRestore();
+                    return json(new JSONObject().put("startup_black_configured", args[1])
+                            .put("startup_black_state", startupPanel.state()));
+                }
+                case "admin-lock-policy":
+                    if (args.length != 2 || !List.of("strict", "swipe").contains(args[1])) {
+                        throw new IllegalArgumentException("Usage: admin-lock-policy strict|swipe");
+                    }
+                    writeConfigFile("lock-policy", args[1] + "\n");
+                    allowSwipe = "swipe".equals(args[1]);
+                    return json(new JSONObject().put("lock_policy", args[1]));
+                case "admin-panel-restore":
+                    if (args.length != 1) throw new IllegalArgumentException("Usage: admin-panel-restore");
+                    emergencyRestore();
+                    return json(new JSONObject().put("restored", true)
+                            .put("startup_black_state", startupPanel.state())
+                            .put("touch_guard", touchGuard.status())
+                            .put("wake_lease_held", wake.isHeld() || unattended.isHeld()));
+                case "admin-panel-off": {
+                    if (args.length != 2) throw new IllegalArgumentException("Usage: admin-panel-off 5..120");
+                    int sec = adminInt(args[1], 5, 120);
+                    requireLocalSession();
+                    startPanelLease(sec);
+                    return json(new JSONObject().put("requested", true).put("seconds", sec));
+                }
+                case "admin-logs": {
+                    if (args.length != 3 || !("all".equals(args[1]) || LOG_NAMES.contains(args[1]))) {
+                        throw new IllegalArgumentException("Usage: admin-logs all|bridge|agent|panel 1..300");
+                    }
+                    int lines = adminInt(args[2], 1, 300);
+                    return json(new JSONObject().put("target", args[1]).put("lines", lines)
+                            .put("content", readLogs(args[1], lines)));
+                }
+                case "admin-logs-rotate":
+                    if (args.length != 1) throw new IllegalArgumentException("Usage: admin-logs-rotate");
+                    return json(new JSONObject().put("rotated", true).put("output", rotateLogs()));
+                case "admin-web-restart":
+                    if (args.length != 1) throw new IllegalArgumentException("Usage: admin-web-restart");
+                    writeConfigFile("web-enabled", "1\n");
+                    writeConfigFile("web-revision", (System.currentTimeMillis() / 1000) + "-bridge\n");
+                    return json(new JSONObject().put("restarting", true));
+                case "admin-wake": {
+                    if (args.length != 1 && args.length != 2) throw new IllegalArgumentException("Usage: admin-wake [human|ai]");
+                    requireUnlockedOwner();
+                    Workspace target = args.length == 2 ? workspace(args[1]) : workspace(DEFAULT_WORKSPACE);
+                    boolean awake = unattended.wakeOnce(target);
+                    return json(new JSONObject().put("awake", awake)
+                            .put("interactive", power.isInteractive())
+                            .put("unattended", unattended.status()));
+                }
                 case "lock-policy":
                     // Root CLI only. Deliberately excluded from the agent command list.
                     if (args.length != 1) throw new IllegalArgumentException("Invalid policy request");
@@ -985,6 +1073,182 @@ public final class Main {
             }
         }
 
+        private static int adminInt(String value, int min, int max) {
+            if (value.matches("[1-9][0-9]{0,3}")) {
+                int number = Integer.parseInt(value);
+                if (number >= min && number <= max) return number;
+            }
+            throw new IllegalArgumentException("Expected an integer from " + min + " to " + max);
+        }
+
+        private static void writeConfigFile(String name, String content) throws IOException {
+            if (!name.matches("[a-z0-9.-]+") || name.contains("..") ||
+                    !List.of("unattended", "startup-black", "lock-policy", "web-enabled", "web-revision").contains(name)) {
+                throw new IllegalArgumentException("Invalid configuration name");
+            }
+            Path target = CONFIG_DIR.resolve(name);
+            if (!Files.isDirectory(CONFIG_DIR, LinkOption.NOFOLLOW_LINKS) || Files.isSymbolicLink(target)) {
+                throw new IOException("Unsafe configuration path");
+            }
+            Path tmp = Files.createTempFile(CONFIG_DIR, ".write.", "",
+                    PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
+            try {
+                Files.writeString(tmp, content, StandardCharsets.UTF_8, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS);
+                Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } finally {
+                Files.deleteIfExists(tmp);
+            }
+        }
+
+        private static boolean adminFile(Path path) {
+            return (!path.startsWith(RUNTIME_DIR) || !Files.isSymbolicLink(MODULE_DIR))
+                    && !Files.isSymbolicLink(path.getParent()) && !Files.isSymbolicLink(path)
+                    && Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS);
+        }
+
+        private static String readSetting(Path path, String fallback) {
+            try {
+                if (!adminFile(path) || Files.size(path) > 128 * 1024) return fallback;
+                String value = Files.readString(path, StandardCharsets.UTF_8).trim();
+                return value.isEmpty() ? fallback : value;
+            } catch (IOException | SecurityException e) {
+                return fallback;
+            }
+        }
+
+        private static Map<String, String> readSettings(Path path) {
+            Map<String, String> fields = new LinkedHashMap<>();
+            for (String line : readSetting(path, "").split("\\r?\\n")) {
+                int eq = line.indexOf('=');
+                if (eq > 0) fields.put(line.substring(0, eq), line.substring(eq + 1).trim());
+            }
+            return fields;
+        }
+
+        private static Object unsignedNumber(String value, Object fallback) {
+            if (value != null && value.matches("[0-9]+")) {
+                try { return Long.parseLong(value); } catch (NumberFormatException ignored) { }
+            }
+            return fallback;
+        }
+
+        private static long logBytes(Path path) {
+            try {
+                return adminFile(path) ? Files.size(path) : 0;
+            } catch (IOException | SecurityException e) {
+                return 0;
+            }
+        }
+
+        private JSONObject adminInfo() throws Exception {
+            Map<String, String> module = readSettings(MODULE_DIR.resolve("module.prop"));
+            String version = module.getOrDefault("version", "");
+            Map<String, String> state = readSettings(RUNTIME_DIR.resolve("supervisor.state"));
+            JSONObject supervisor = new JSONObject();
+            for (String key : List.of("boot_started_at", "bridge_restarts", "bridge_last_exit", "bridge_last_exit_at",
+                    "web_restarts", "web_last_exit", "web_last_exit_at", "panel_recoveries", "last_log_rotate_at")) {
+                supervisor.put(key, unsignedNumber(state.get(key), 0));
+            }
+            JSONObject logs = new JSONObject();
+            for (String name : LOG_NAMES) {
+                logs.put(name + "_bytes", logBytes(RUNTIME_DIR.resolve(name + ".log")));
+            }
+            // Copy only the requested fields from one system and workspace snapshot.
+            JSONObject status = statusAll();
+            return new JSONObject(status, new String[]{"bridge_version", "lock_policy", "unattended", "health",
+                    "touch_guard", "wake_lease_held", "workspaces"})
+                    .put("module_version", version.matches("[A-Za-z0-9._+-]+") ? version : "unknown")
+                    .put("version_code", unsignedNumber(module.get("versionCode"), JSONObject.NULL))
+                    .put("listen", readSetting(CONFIG_DIR.resolve("listen"), "127.0.0.1"))
+                    .put("public_origin", readSetting(CONFIG_DIR.resolve("public-origin"), ""))
+                    .put("startup_black_configured", "1".equals(readSetting(CONFIG_DIR.resolve("startup-black"), "")) ? "on" : "off")
+                    .put("startup_black_state", status.get("startup_black"))
+                    .put("supervisor", supervisor)
+                    .put("logs", logs);
+        }
+
+        private static void startPanelLease(int sec) throws IOException {
+            if (Files.isSymbolicLink(MODULE_DIR) || Files.isSymbolicLink(RUNTIME_DIR)) {
+                throw new IOException("Unsafe panel runtime directory");
+            }
+            Path log = RUNTIME_DIR.resolve("panel.log");
+            File devNull = new File("/dev/null");
+            File output = Files.isSymbolicLink(log) || (Files.exists(log) && !Files.isRegularFile(log))
+                    ? devNull : log.toFile();
+            new ProcessBuilder("/data/adb/ksu/bin/busybox", "nohup", "/system/bin/sh",
+                    MODULE_DIR.resolve("bin/panel-lease.sh").toString(), Integer.toString(sec))
+                    .redirectInput(devNull)
+                    .redirectOutput(ProcessBuilder.Redirect.appendTo(output))
+                    .redirectErrorStream(true)
+                    .start();
+        }
+
+        // A byte limit may split a UTF-8 character. Skip incomplete sequences without expanding the result.
+        private static String decodeTail(byte[] bytes, int limit) throws IOException {
+            int start = Math.max(0, bytes.length - limit);
+            return StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.IGNORE)
+                    .decode(ByteBuffer.wrap(bytes, start, bytes.length - start)).toString();
+        }
+
+        private static String readLogs(String target, int lines) throws IOException {
+            boolean all = "all".equals(target);
+            ByteArrayOutputStream text = new ByteArrayOutputStream();
+            for (String name : LOG_NAMES) {
+                if (!all && !name.equals(target)) continue;
+                Path file = RUNTIME_DIR.resolve(name + ".log");
+                if (!adminFile(file)) continue;
+                try (var channel = Files.newByteChannel(file, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
+                    // Even a single unterminated line can be larger than the whole response budget.
+                    long size = channel.size();
+                    int length = (int) Math.min(size, MAX_LOG_BYTES);
+                    channel.position(size - length);
+                    ByteBuffer buffer = ByteBuffer.allocate(length);
+                    while (buffer.hasRemaining() && channel.read(buffer) > 0) { }
+                    int end = buffer.position();
+                    if (end == 0) continue;
+                    byte[] data = buffer.array();
+                    int start = data[end - 1] == '\n' ? end - 1 : end;
+                    int remaining = lines;
+                    while (start > 0) {
+                        if (data[start - 1] == '\n' && --remaining == 0) break;
+                        start--;
+                    }
+                    if (all) text.write(("=== " + name + ".log ===\n").getBytes(StandardCharsets.UTF_8));
+                    text.write(data, start, end - start);
+                    if (all && data[end - 1] != '\n') text.write('\n');
+                }
+            }
+            return decodeTail(text.toByteArray(), MAX_LOG_BYTES);
+        }
+
+        private static String rotateLogs() throws Exception {
+            Process child = new ProcessBuilder("/system/bin/sh", MODULE_DIR.resolve("service.sh").toString(), "--rotate-logs")
+                    .redirectInput(new File("/dev/null")).redirectErrorStream(true).start();
+            try {
+                long deadline = SystemClock.elapsedRealtime() + 5000;
+                FutureTask<String> output = new FutureTask<>(() -> {
+                    try (InputStream stream = child.getInputStream()) {
+                        byte[] bytes = stream.readNBytes(4096);
+                        // Keep draining after the limit so the child cannot block on a full pipe.
+                        byte[] discard = new byte[4096];
+                        while (stream.read(discard) != -1) { }
+                        return decodeTail(bytes, 4096);
+                    }
+                });
+                Thread drain = new Thread(output, "abolt-rotate-logs");
+                drain.setDaemon(true);
+                drain.start();
+                if (!child.waitFor(5, TimeUnit.SECONDS)) throw new IOException("Log rotation timed out");
+                String out = output.get(Math.max(0, deadline - SystemClock.elapsedRealtime()), TimeUnit.MILLISECONDS);
+                if (child.exitValue() != 0) {
+                    throw new IOException("Log rotation failed (" + child.exitValue() + "): " + out.trim());
+                }
+                return out;
+            } finally {
+                if (child.isAlive()) child.destroyForcibly();
+            }
+        }
+
         private Map<String, ResolveInfo> launcherComponents() {
             Intent query = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
             Map<String, ResolveInfo> results = new LinkedHashMap<>();
@@ -1071,7 +1335,7 @@ public final class Main {
         private JSONObject baseSystemStatus() throws Exception {
             Display primary = displays.getDisplay(Display.DEFAULT_DISPLAY);
             return new JSONObject()
-                    .put("bridge_version", "p4")
+                    .put("bridge_version", "p4.1")
                     .put("health", healthStatus())
                     .put("startup_black", startupPanel.state())
                     .put("unattended", unattended.status())

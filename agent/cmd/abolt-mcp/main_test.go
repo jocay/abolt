@@ -2,14 +2,42 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"io"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
+
+func TestPhoneTransportWithoutCertificate(t *testing.T) {
+	t.Setenv("ABOLT_MCP_TOKEN", strings.Repeat("a", 64))
+	t.Setenv("ABOLT_MCP_CERT", "")
+	t.Setenv("ABOLT_MCP_URL", "https://phone.example.org/mcp")
+	transport, err := phoneTransport()
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := transport.HTTPClient.Transport.(authenticated).RoundTripper.(*http.Transport)
+	cfg := client.TLSClientConfig
+	if cfg.RootCAs != nil || cfg.InsecureSkipVerify || cfg.MinVersion < tls.VersionTLS12 {
+		t.Fatal("domain transport must verify TLS with system roots")
+	}
+	for _, host := range []string{"192.168.1.2:8443", "[::1]:8443"} {
+		t.Setenv("ABOLT_MCP_URL", "https://"+host+"/mcp")
+		if _, err := phoneTransport(); err == nil || !strings.Contains(err.Error(), "ABOLT_MCP_CERT") {
+			t.Errorf("%s must require an explicit certificate, got %v", host, err)
+		}
+	}
+	t.Setenv("ABOLT_MCP_URL", "https://phone.example.org/mcp")
+	t.Setenv("ABOLT_MCP_CERT", t.TempDir()+"/missing.pem")
+	if _, err := phoneTransport(); err == nil {
+		t.Fatal("missing explicit PEM silently fell back to system roots")
+	}
+}
 
 type fakeInvoker struct {
 	calls  int

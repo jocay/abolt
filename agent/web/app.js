@@ -5,6 +5,8 @@ const screen = $("screen");
 const typing = $("typing");
 const controls = document.querySelectorAll("[data-key], [data-orient]");
 const workspaceButtons = document.querySelectorAll("[data-ws]");
+const screenLayout = document.querySelector("#console .layout");
+const streamConnection = document.querySelector("#console .connection");
 const presets = {
   default: { size: 720, fps: 30, bitrate: 2_000_000 },
   eco: { size: 540, fps: 30, bitrate: 1_500_000 },
@@ -21,7 +23,7 @@ if (!canDecode) {
 }
 const savedModes = { human: loadMode("human"), ai: loadMode("ai") };
 const state = {
-  paired: false, suspended: document.hidden, workspace: "human", tab: "",
+  paired: false, suspended: document.hidden, view: "screen", workspace: "human", tab: "",
   generation: 0, peer: null, ref: null, abort: null, geometry: null,
   streamReadOnly: false, watchFallback: false,
   connected: false, connecting: false, frame: false, busy: false, status: null, statusFresh: false, statusError: null,
@@ -296,7 +298,7 @@ function deviceRestrictionInfo(workspace = state.workspace) {
   if (status.interactive === false) {
     return {
       kind: "asleep",
-      message: "手机已进入普通休眠，虚拟屏已暂停。请在手机上唤醒，或开启无人值守模式。",
+      message: "手机已进入普通休眠，虚拟屏已暂停。可点击右上角「唤醒手机」，或在设备管理中开启无人值守模式。",
       conn: "手机已休眠",
     };
   }
@@ -432,7 +434,7 @@ async function refreshPreview() {
 }
 
 async function changeOwner() {
-  if ($("owner-button").disabled) return;
+  if (state.view !== "screen" || $("owner-button").disabled) return;
   const ws = state.workspace;
   const owner = ownerOf(ws);
   const mode = owner.mode === "manual" ? "managed" : "manual";
@@ -473,11 +475,21 @@ function canPoint() {
 function render() {
   $("pair").hidden = state.paired;
   $("console").hidden = !state.paired;
+  const admin = state.view === "admin";
+  $("admin-panel").hidden = !admin;
+  screenLayout.hidden = streamConnection.hidden = admin;
+  $("admin-tab").disabled = state.changingOwner;
+  $("admin-tab").setAttribute("aria-pressed", String(admin));
+  for (const button of workspaceButtons) button.setAttribute("aria-pressed", String(!admin && button.dataset.ws === state.workspace));
+  if (admin) {
+    $("ownership").hidden = $("stream-tools").hidden = true;
+    syncStats();
+    return;
+  }
   renderOwnership();
   updateQuality();
   playbackStatus();
   syncStats();
-  for (const button of workspaceButtons) button.setAttribute("aria-pressed", String(button.dataset.ws === state.workspace));
   for (const button of controls) button.disabled = !canControl();
   typing.disabled = !canPoint();
   $("send").disabled = !canPoint();
@@ -487,6 +499,9 @@ function render() {
   const ws = state.status?.workspaces?.[state.workspace];
   const unavailable = !state.statusFresh ? statusUnavailableInfo() : null;
   const restrictionInfo = state.statusFresh ? deviceRestrictionInfo() : null;
+  const sleeping = restrictionInfo?.kind === "asleep" || restrictionInfo?.kind === "display_inactive";
+  $("wake-device").hidden = !sleeping;
+  $("wake-device").disabled = !state.paired || state.waking || navigator.onLine === false;
   const restriction = unavailable ? unavailable.device : (restrictionInfo?.message || "");
   const device = state.status?.keyguard_locked ? "主屏滑动锁屏" : "设备已解锁";
   const unattended = state.status?.unattended;
@@ -590,6 +605,7 @@ function disconnect(beacon = false) {
 }
 
 function requirePairing() {
+  leaveAdmin();
   state.paired = false;
   state.status = null;
   state.statusFresh = false;
@@ -796,7 +812,7 @@ function attachDecoder(receiver, geometry, generation) {
 
 // HTTPS-only input is a single retry. Only manual streams negotiate a DataChannel.
 async function connect({ httpsOnly = false } = {}) {
-  if (!state.paired || state.suspended || state.blocked || state.changingOwner) return;
+  if (state.view !== "screen" || !state.paired || state.suspended || state.blocked || state.changingOwner) return;
   const stopped = disconnect();
   const generation = state.generation;
   const workspace = state.workspace;
@@ -816,7 +832,20 @@ async function connect({ httpsOnly = false } = {}) {
     if (!state.statusFresh) {
       throw state.statusError?.error || new APIError("无法连接到手机 HTTPS 服务", 0);
     }
-    const restricted = deviceRestrictionInfo();
+    let restricted = deviceRestrictionInfo();
+    if (restricted && (restricted.kind === "asleep" || restricted.kind === "display_inactive") &&
+        state.status?.unattended?.enabled) {
+      $("conn").textContent = "正在唤醒手机";
+      try {
+        await api("/api/admin/wake", { workspace }, { signal: abort.signal, timeout: 10000 });
+        if (generation !== state.generation) return;
+        await refreshStatus();
+        if (generation !== state.generation) return;
+        restricted = deviceRestrictionInfo();
+      } catch (wakeError) {
+        if (wakeError?.status === 401) throw wakeError;
+      }
+    }
     if (restricted) { $("conn").textContent = restricted.conn; render(); return; }
     const owner = ownerOf(workspace);
     if (!owner || owner.mode === "switching") {
@@ -967,7 +996,7 @@ function updateFrame() {
 
 // A single in-flight status read avoids an old response overwriting newer geometry.
 async function refreshStatus() {
-  if (!state.paired || state.suspended || state.changingOwner) return;
+  if (state.view !== "screen" || !state.paired || state.suspended || state.changingOwner) return;
   if (state.statusRequest) return state.statusRequest.promise;
   clearTimeout(state.statusTimer);
   const request = new AbortController();
@@ -1056,7 +1085,7 @@ async function refreshStatus() {
 }
 
 async function refreshApps() {
-  if (!state.paired || state.appsRequest) return;
+  if (state.view !== "screen" || !state.paired || state.appsRequest) return;
   const request = new AbortController();
   state.appsRequest = request;
   render();
@@ -1497,11 +1526,251 @@ $("quality").addEventListener("submit", async (event) => {
   void connect();
 });
 
+// Each visit owns its requests. A late response must never redisplay a token.
+let adminSession = null;
+let overviewRevision = 0;
+
+function clearAdminSecret() {
+  $("admin-secret-value").textContent = "";
+  $("admin-secret-box").hidden = true;
+}
+
+function clearAdminSession() {
+  adminSession?.abort();
+  adminSession = null;
+  clearAdminSecret();
+  $("admin-log-output").textContent = "";
+  $("admin-log-summary").textContent = "";
+  $("admin-notice").textContent = "";
+}
+
+function leaveAdmin() {
+  if (state.view !== "admin") return;
+  clearAdminSession();
+  state.view = "screen";
+}
+
+function adminError(error) {
+  if (error.status === 401) {
+    requirePairing();
+    showMessage(friendly(error));
+    return;
+  }
+  $("admin-notice").dataset.tone = "error";
+  $("admin-notice").textContent = classifyTransportError(error) === "bridge_offline"
+    ? "Android 桥接暂时离线，请稍后刷新状态。" : friendly(error);
+}
+
+function formatUptime(ms) {
+  if (!Number.isFinite(ms)) return "—";
+  const seconds = Math.floor(ms / 1000);
+  if (seconds < 60) return seconds + " 秒";
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return minutes + " 分钟";
+  const hours = Math.floor(minutes / 60);
+  return (hours >= 24 ? Math.floor(hours / 24) + " 天 " : "") + (hours % 24) + " 小时 " + (minutes % 60) + " 分钟";
+}
+
+function renderAdminOverview(info) {
+  const { health, supervisor, logs, unattended, mcp } = info;
+  $("admin-bridge-badge").textContent = "桥接在线";
+  $("admin-bridge-badge").dataset.tone = "ok";
+  $("admin-version").textContent = `模块 ${info.module_version} · 桥接 ${info.bridge_version}`;
+  $("admin-listen").textContent = info.listen + ":8443";
+  const current = info.configured_public_origin;
+  const configured = info.public_origin.toLowerCase();
+  $("admin-public-origin").textContent = (current || "未配置") +
+    (configured !== current ? `（重启网页服务后${configured ? "切换至 " + configured : "关闭"}）` : "");
+  $("admin-temp").textContent = Number.isFinite(health.battery_temp_c) ? health.battery_temp_c.toFixed(1) + " °C" : "—";
+  $("admin-battery").textContent = Number.isFinite(health.battery_level) ? health.battery_level + "%" : "—";
+  $("admin-uptime").textContent = formatUptime(health.uptime_ms);
+  $("admin-rss").textContent = Number.isFinite(health.rss_kb) ? (health.rss_kb / 1024).toFixed(1) + " MiB" : "—";
+  $("admin-restarts").textContent = `桥接 ${supervisor.bridge_restarts} 次 · 网页 ${supervisor.web_restarts} 次`;
+  $("admin-recoveries").textContent = `桥接 ${health.panel_recoveries} 次 · 监护进程 ${supervisor.panel_recoveries} 次`;
+  const bytes = logs.agent_bytes + logs.bridge_bytes + logs.panel_bytes;
+  $("admin-log-size").textContent = bytes < 1024 ? bytes + " B" : (bytes / 1024).toFixed(1) + " KiB";
+
+  $("admin-unattended-state").textContent = unattended.enabled
+    ? `${unattended.active ? "保活中" : "待命中"} · 空闲 ${unattended.idle_timeout_sec} 秒后停止保活` : "已关闭";
+  if ([60, 180, 300, 600].includes(unattended.idle_timeout_sec)) {
+    $("admin-idle-sec").value = String(unattended.idle_timeout_sec);
+  }
+  const panelStates = { off: "未启动", waiting: "等待启动", active: "黑屏中", restoring: "恢复中", restored: "已恢复", failed: "启动或恢复失败" };
+  $("admin-black-state").textContent = (info.startup_black_configured === "on" ? "已开启" : "已关闭") +
+    " · " + (panelStates[info.startup_black_state] || "状态未知");
+  $("admin-lock-state").textContent = info.lock_policy === "swipe" ? "允许无密码的滑动锁屏" : "严格模式，锁屏时暂停操作";
+  $("admin-mcp-state").textContent = mcp.enabled ? "已启用" : "未启用";
+  $("admin-mcp-state").dataset.tone = mcp.enabled ? "ok" : "";
+  $("admin-mcp-url").textContent = mcp.url;
+  $("admin-mcp-public-url").textContent = mcp.public_url || "未配置";
+  $("admin-mcp-fp").textContent = mcp.tls_sha256;
+  const owners = { manual: "人工操作", managed: "AI 托管", switching: "交接中" };
+  $("admin-mcp-owners").textContent = `人工屏 · ${owners[mcp.human_owner]} / AI 屏 · ${owners[mcp.ai_owner]}`;
+  if (!mcp.enabled) clearAdminSecret();
+}
+
+async function refreshAdmin() {
+  const signal = adminSession.signal;
+  const revision = ++overviewRevision;
+  $("admin-refresh").disabled = true;
+  $("admin-bridge-badge").textContent = "读取中";
+  $("admin-bridge-badge").dataset.tone = "warn";
+  try {
+    const info = await api("/api/admin/overview", undefined, { signal });
+    if (!signal.aborted && revision === overviewRevision) renderAdminOverview(info);
+  } catch (error) {
+    if (signal.aborted || revision !== overviewRevision) return;
+    $("admin-bridge-badge").textContent = classifyTransportError(error) === "bridge_offline" ? "桥接离线" : "状态读取失败";
+    $("admin-bridge-badge").dataset.tone = "error";
+    adminError(error);
+  } finally {
+    if (!signal.aborted && revision === overviewRevision) $("admin-refresh").disabled = false;
+  }
+}
+
+async function adminTask(buttons, action) {
+  const signal = adminSession?.signal;
+  if (!signal || buttons.some(button => button.disabled)) return;
+  for (const button of buttons) button.disabled = true;
+  try {
+    await action(signal);
+  } catch (error) {
+    if (!signal.aborted) adminError(error);
+  } finally {
+    if (!signal.aborted) {
+      for (const button of buttons) button.disabled = false;
+    }
+  }
+}
+
+function loadAdminLogs(target, lines) {
+  return adminTask([$("admin-logs-load")], async signal => {
+    const query = new URLSearchParams({ target, lines });
+    const result = await api("/api/admin/logs?" + query, undefined, { signal });
+    if (signal.aborted) return;
+    const labels = { all: "全部日志", bridge: "桥接", agent: "网页服务", panel: "实体屏" };
+    $("admin-log-summary").textContent = `${labels[target]} · 每份最近 ${lines} 行`;
+    $("admin-log-output").textContent = result.content || "暂无日志";
+  });
+}
+
+function loadAdmin() {
+  adminSession = new AbortController();
+  for (const button of $("admin-panel").querySelectorAll("button")) button.disabled = false;
+  for (const field of $("admin-panel").querySelectorAll("dd, [id$='-state']")) field.textContent = "—";
+  void refreshAdmin();
+  void loadAdminLogs("all", 80);
+}
+
+$("admin-tab").addEventListener("click", () => {
+  if (!state.paired || state.changingOwner || state.view === "admin") return;
+  state.view = "admin";
+  state.statusRequest?.abort();
+  state.statusRequest = null;
+  state.appsRequest?.abort();
+  state.appsRequest = null;
+  clearTimeout(state.statusTimer);
+  state.statusFresh = false;
+  state.statusError = null;
+  showMessage();
+  void disconnect();
+  loadAdmin();
+});
+$("admin-refresh").addEventListener("click", () => {
+  $("admin-notice").textContent = "";
+  void refreshAdmin();
+});
+$("admin-logs-load").addEventListener("click", () => {
+  void loadAdminLogs($("admin-log-target").value, $("admin-log-lines").value);
+});
+
+function bindAdminAction(id, path, body, success, confirmation = "") {
+  const button = $("admin-" + id);
+  // Serialize opposite policy changes but keep emergency restore independent.
+  const buttons = ["unattended", "startup-black", "lock-policy"].includes(path)
+    ? [...button.parentElement.querySelectorAll("button")] : [button];
+  button.addEventListener("click", () => {
+    if (confirmation && !window.confirm(confirmation)) return;
+    void adminTask(buttons, async signal => {
+      $("admin-notice").dataset.tone = "";
+      $("admin-notice").textContent = "正在执行…";
+      await api("/api/admin/" + path, body(), { signal });
+      if (signal.aborted) return;
+      $("admin-notice").dataset.tone = "";
+      $("admin-notice").textContent = success;
+      if (path === "web-restart") {
+        clearAdminSecret();
+        return;
+      }
+      void refreshAdmin();
+      if (path === "logs/rotate") void loadAdminLogs($("admin-log-target").value, $("admin-log-lines").value);
+    });
+  });
+}
+
+bindAdminAction("unattended-on", "unattended", () => ({ enabled: true, idle_timeout_sec: Number($("admin-idle-sec").value) }), "已更新无人值守模式。");
+bindAdminAction("unattended-off", "unattended", () => ({ enabled: false }), "已关闭无人值守模式。");
+bindAdminAction("black-on", "startup-black", () => ({ enabled: true }), "已开启启动黑屏，下次启动桥接时生效。");
+bindAdminAction("black-off", "startup-black", () => ({ enabled: false }), "已关闭启动黑屏并请求恢复实体屏。");
+bindAdminAction("lock-strict", "lock-policy", () => ({ policy: "strict" }), "已启用严格锁屏策略。");
+bindAdminAction("lock-swipe", "lock-policy", () => ({ policy: "swipe" }), "已允许无密码的滑动锁屏。");
+bindAdminAction("wake", "wake", () => ({}), "已唤醒手机。");
+bindAdminAction("panel-off", "panel-off", () => ({ seconds: Number($("admin-panel-sec").value) }), "已请求黑屏测试。需要提前结束时，请点击紧急恢复实体屏。");
+bindAdminAction("panel-restore", "panel-restore", () => ({}), "已请求紧急恢复实体屏。");
+bindAdminAction("logs-rotate", "logs/rotate", () => ({}), "已轮转日志。");
+bindAdminAction("web-restart", "web-restart", () => ({}), "已请求重启网页服务，请稍后刷新页面并重新登录。", "重启将断开当前会话，确定继续吗？");
+
+const mcpButtons = [$("admin-mcp-generate"), $("admin-mcp-revoke")];
+for (const button of mcpButtons) button.addEventListener("click", () => {
+  const generate = button === $("admin-mcp-generate");
+  if (!window.confirm(generate ? "新令牌会立即替换原有令牌，确定生成吗？" : "撤销后外部 AI 将无法继续接入，确定撤销吗？")) return;
+  void adminTask(mcpButtons, async signal => {
+    clearAdminSecret();
+    const result = await api(generate ? "/api/admin/mcp/token" : "/api/admin/mcp/revoke", {}, { signal });
+    if (signal.aborted) return;
+    if (generate) {
+      $("admin-secret-value").textContent = result.token;
+      $("admin-secret-box").hidden = false;
+      $("admin-mcp-url").textContent = result.url;
+      $("admin-mcp-public-url").textContent = result.public_url || "未配置";
+      $("admin-mcp-fp").textContent = result.tls_sha256;
+    }
+    $("admin-mcp-state").textContent = result.mcp_enabled ? "已启用" : "未启用";
+    $("admin-mcp-state").dataset.tone = result.mcp_enabled ? "ok" : "";
+    $("admin-notice").dataset.tone = "";
+    $("admin-notice").textContent = generate ? "已生成 MCP 令牌，请立即保存。" : "已撤销 MCP 令牌。";
+    void refreshAdmin();
+  });
+});
+$("admin-mcp-cert").addEventListener("click", () => {
+  const link = document.createElement("a");
+  link.href = "/api/admin/mcp/cert";
+  link.download = "abolt-cert.pem";
+  link.click();
+});
+$("admin-secret-copy").addEventListener("click", () => {
+  void adminTask([$("admin-secret-copy")], async signal => {
+    const value = $("admin-secret-value").textContent;
+    if (!value) return;
+    try {
+      await navigator.clipboard.writeText(value);
+      if (!signal.aborted) $("admin-notice").textContent = "令牌已复制到剪贴板。";
+    } catch {
+      if (!signal.aborted) $("admin-notice").textContent = "无法写入剪贴板，请手动复制令牌。";
+    }
+  });
+});
+$("admin-secret-clear").addEventListener("click", () => {
+  clearAdminSecret();
+  $("admin-notice").textContent = "已清空页面中的令牌。";
+});
+
 $("companion-open").addEventListener("click", () => {
   document.querySelector('[data-ws="' + otherScreen() + '"]').click();
 });
 for (const button of workspaceButtons) button.addEventListener("click", () => {
-  if (state.workspace === button.dataset.ws) return;
+  if (state.view === "screen" && state.workspace === button.dataset.ws) return;
+  leaveAdmin();
   state.workspace = button.dataset.ws;
   state.watchFallback = false;
   state.mode = savedModes[state.workspace];
@@ -1510,6 +1779,7 @@ for (const button of workspaceButtons) button.addEventListener("click", () => {
   state.attempts = 0;
   state.blocked = false;
   showMessage();
+  if (state.suspended) render();
   void connect();
 });
 document.querySelectorAll("[data-key]").forEach((button) => button.addEventListener("click", () => {
@@ -1521,6 +1791,24 @@ $("send").addEventListener("click", () => void control("text", { value: $("text"
 $("app").addEventListener("change", render);
 $("refresh").addEventListener("click", () => void refreshApps());
 $("owner-button").addEventListener("click", changeOwner);
+$("wake-device").addEventListener("click", async () => {
+  if (!state.paired || state.waking) return;
+  state.waking = true;
+  render();
+  $("conn").textContent = "正在唤醒手机";
+  showMessage();
+  try {
+    await api("/api/admin/wake", { workspace: state.workspace }, { timeout: 10000 });
+    await refreshStatus();
+    void connect();
+  } catch (error) {
+    if (error.status === 401) requirePairing();
+    showMessage(friendly(error));
+  } finally {
+    state.waking = false;
+    render();
+  }
+});
 $("reconnect").addEventListener("click", () => {
   state.blocked = false;
   state.watchFallback = false;
@@ -1592,15 +1880,26 @@ function suspend() {
 function resume() {
   if (document.hidden || !state.suspended) return;
   state.suspended = false;
+  if (state.view === "admin") {
+    if (!adminSession) loadAdmin();
+    return;
+  }
   if (state.paired) {
     void refreshStatus().then(() => { if (!useStaticPreview() && !state.peer && !state.ref && !state.retry) void connect(); });
   }
 }
 document.addEventListener("visibilitychange", () => { document.hidden ? suspend() : resume(); });
-window.addEventListener("pagehide", suspend);
+window.addEventListener("pagehide", () => {
+  clearAdminSession();
+  suspend();
+});
 window.addEventListener("pageshow", resume);
 window.addEventListener("offline", () => {
   if (!state.paired || state.suspended) return;
+  if (state.view === "admin") {
+    $("admin-notice").textContent = "浏览器已离线，请检查本机网络连接。";
+    return;
+  }
   clearTimeout(state.retry);
   state.retry = null;
   state.statusFresh = false;
@@ -1612,6 +1911,11 @@ window.addEventListener("offline", () => {
   render();
 });
 window.addEventListener("online", () => {
+  if (state.view === "admin" && adminSession) {
+    $("admin-notice").textContent = "";
+    void refreshAdmin();
+    return;
+  }
   if (!state.paired || state.suspended || state.blocked) return;
   state.attempts = 0;
   state.statusError = null;

@@ -181,39 +181,56 @@ func (a *workspaces) authorized(h http.Header) bool {
 	return subtle.ConstantTimeCompare(hash[:], a.digest) == 1
 }
 
+// Both management paths hold console.mu through invalidation and persistence.
+// Only the digest reaches the pre-opened file. A failed write leaves MCP disabled.
+func (s *console) updateMCPTokenLocked(actor, command string) (string, error) {
+	a := s.screens
+	var token string
+	var digest []byte
+	switch command {
+	case "mcp-token":
+		var err error
+		token, err = randomHex(32)
+		if err != nil {
+			log.Printf("audit actor=%s action=%s result=generation_error", actor, command)
+			return "", errors.New("token generation failed")
+		}
+		hash := sha256.Sum256([]byte(token))
+		digest = hash[:]
+	case "mcp-revoke":
+		// Persist an empty record.
+	default:
+		return "", errors.New("unknown MCP token command")
+	}
+	a.ai.invalidate()
+	a.human.invalidate()
+	a.digest = nil
+	a.ai.notifyLocked()
+	a.human.notifyLocked()
+	if err := storeState(a.credential, digest); err != nil {
+		log.Printf("audit actor=%s action=%s result=storage_error", actor, command)
+		return "", errors.New("MCP disabled in memory, could not persist change. Retry before restarting.")
+	}
+	a.digest = digest
+	log.Printf("audit actor=%s action=%s result=ok", actor, command)
+	return token, nil
+}
+
 // Called only from the root-authenticated local management socket.
 func (s *console) manageMCP(w io.Writer, command string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	a := s.screens
 	var token string
 	if command != "mcp-status" {
-		var digest []byte
-		if command == "mcp-token" {
-			var err error
-			token, err = randomHex(32)
-			if err != nil {
-				fmt.Fprintln(w, "error: token generation failed")
-				return
-			}
-			hash := sha256.Sum256([]byte(token))
-			digest = hash[:]
-		}
-		a.ai.invalidate()
-		a.human.invalidate()
-		a.digest = nil
-		a.ai.notifyLocked()
-		a.human.notifyLocked()
-		if err := storeState(a.credential, digest); err != nil {
-			fmt.Fprintln(w, "error: MCP disabled in memory, could not persist change. Retry before restarting.")
-			log.Printf("audit actor=root action=%s result=storage_error", command)
+		var err error
+		token, err = s.updateMCPTokenLocked("root", command)
+		if err != nil {
+			fmt.Fprintln(w, "error:", err)
 			return
 		}
-		a.digest = digest
-		log.Printf("audit actor=root action=%s result=ok", command)
 	}
 	fmt.Fprintf(w, "URL: https://%s/mcp\nTLS SHA-256: %s\nMCP enabled: %t\nWorkspace: ai (%s), human (%s)\n",
-		s.address, s.fingerprint, a.digest != nil, s.owner("ai").Mode, s.owner("human").Mode)
+		s.address, s.fingerprint, s.screens.digest != nil, s.owner("ai").Mode, s.owner("human").Mode)
 	if token != "" {
 		fmt.Fprintf(w, "Bearer token (shown once): %s\n", token)
 	}
